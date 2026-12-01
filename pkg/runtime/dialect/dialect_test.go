@@ -133,7 +133,7 @@ func TestTypeMapping(t *testing.T) {
 		{"Float", "DOUBLE PRECISION", "DOUBLE", "REAL"},
 		{"Decimal", "DECIMAL", "DECIMAL", "TEXT"},
 		{"Boolean", "BOOLEAN", "BOOLEAN", "INTEGER"},
-		{"DateTime", "TIMESTAMPTZ", "DATETIME(3)", "TEXT"},
+		{"DateTime", "TIMESTAMPTZ", "DATETIME(3)", "DATETIME"},
 		{"Bytes", "BYTEA", "LONGBLOB", "BLOB"},
 		{"Json", "JSONB", "JSON", "TEXT"},
 		{"UUID", "UUID", "VARCHAR(36)", "TEXT"},

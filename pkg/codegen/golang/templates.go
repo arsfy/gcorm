@@ -1089,6 +1089,76 @@ func parsePGArray(text string) ([]*string, error) {
 	}
 }
 
+// timeScanner scans a DateTime column into *time.Time or **time.Time. Besides
+// time.Time it accepts the text and Unix-seconds forms some drivers return,
+// e.g. modernc.org/sqlite for columns not declared DATE/DATETIME/TIMESTAMP.
+type timeScanner struct {
+	dest any
+}
+
+// Scan implements sql.Scanner.
+func (s timeScanner) Scan(src any) error {
+	if src == nil {
+		switch d := s.dest.(type) {
+		case **time.Time:
+			*d = nil
+			return nil
+		case *time.Time:
+			return fmt.Errorf("time scan: converting NULL to time.Time is unsupported")
+		}
+		return fmt.Errorf("time scan: unsupported destination %T", s.dest)
+	}
+	t, err := parseScannedTime(src)
+	if err != nil {
+		return err
+	}
+	switch d := s.dest.(type) {
+	case *time.Time:
+		*d = t
+	case **time.Time:
+		*d = &t
+	default:
+		return fmt.Errorf("time scan: unsupported destination %T", s.dest)
+	}
+	return nil
+}
+
+var scannedTimeLayouts = []string{
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02T15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999 -0700 MST",
+	"2006-01-02 15:04:05.999999999Z07",
+	"2006-01-02T15:04:05.999999999Z07",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04",
+	"2006-01-02T15:04",
+	"2006-01-02",
+}
+
+func parseScannedTime(src any) (time.Time, error) {
+	var text string
+	switch x := src.(type) {
+	case time.Time:
+		return x, nil
+	case string:
+		text = x
+	case []byte:
+		text = string(x)
+	case int64:
+		return time.Unix(x, 0).UTC(), nil
+	default:
+		return time.Time{}, fmt.Errorf("time scan: unsupported source type %T", src)
+	}
+	text = strings.TrimSpace(text)
+	for _, layout := range scannedTimeLayouts {
+		if t, err := time.Parse(layout, text); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("time scan: invalid timestamp %q", text)
+}
+
 var pgTimeLayouts = []string{
 	"2006-01-02 15:04:05.999999999Z07:00",
 	"2006-01-02 15:04:05.999999999Z07",
@@ -1185,7 +1255,11 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	return results, rows.Err()
 }
 
-var sqlScannerType = reflect.TypeFor[sql.Scanner]()
+var (
+	sqlScannerType = reflect.TypeFor[sql.Scanner]()
+	timeType       = reflect.TypeFor[time.Time]()
+	timePtrType    = reflect.TypeFor[*time.Time]()
+)
 
 func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 	cols, err := rows.Columns()
@@ -1237,6 +1311,8 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 					// database/sql.
 					if ft := field.Type(); ft.Kind() == reflect.Slice && ft.Elem().Kind() != reflect.Uint8 && !reflect.PointerTo(ft).Implements(sqlScannerType) {
 						dest[i] = listScanner{dialect: dialect, dest: dest[i]}
+					} else if ft == timeType || ft == timePtrType {
+						dest[i] = timeScanner{dest: dest[i]}
 					}
 					continue
 				}

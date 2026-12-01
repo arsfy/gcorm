@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPushSQLiteRebuildKeepsChildrenSequenceAndView(t *testing.T) {
@@ -203,4 +204,89 @@ func checkSQLiteInt(t *testing.T, db *sql.DB, query string, want int) {
 	if err := db.QueryRowContext(t.Context(), query).Scan(&got); err != nil || got != want {
 		t.Fatalf("%s returned %d, error = %v, want %d", query, got, err, want)
 	}
+}
+
+// TestPushSQLiteDateTimeColumnsDecodeAsTime checks DateTime columns are
+// declared DATETIME, which modernc.org/sqlite decodes into time.Time.
+func TestPushSQLiteDateTimeColumnsDecodeAsTime(t *testing.T) {
+	db, dsn := openTestSQLite(t)
+	schema := `datasource db { provider = "sqlite" url = "unused" }
+model Item {
+  id        Int      @id
+  createdAt DateTime @default(now()) @map("created_at")
+  @@map("items")
+}`
+	pushTriggerSchema(t, db, dsn, schema, false)
+	requireTriggerNoop(t, db, dsn, schema)
+	var declared string
+	if err := db.QueryRowContext(t.Context(), "SELECT type FROM pragma_table_info('items') WHERE name = 'created_at'").Scan(&declared); err != nil || declared != "DATETIME" {
+		t.Fatalf("created_at declared type = %q, err = %v, want DATETIME", declared, err)
+	}
+	execTriggerSQL(t, db, "INSERT INTO items (id) VALUES (1)")
+	var createdAt time.Time
+	if err := db.QueryRowContext(t.Context(), "SELECT created_at FROM items").Scan(&createdAt); err != nil || createdAt.IsZero() {
+		t.Fatalf("scan created_at into time.Time = %v, err = %v", createdAt, err)
+	}
+}
+
+// TestPushSQLiteLegacyTextDateTimeColumnIsNoop checks existing TEXT DateTime
+// columns are not rebuilt now that new columns are declared DATETIME.
+func TestPushSQLiteLegacyTextDateTimeColumnIsNoop(t *testing.T) {
+	db, dsn := openTestSQLite(t)
+	execTriggerSQL(t, db, "CREATE TABLE items (id INTEGER NOT NULL PRIMARY KEY, created_at TEXT NOT NULL)")
+	requireTriggerNoop(t, db, dsn, `datasource db { provider = "sqlite" url = "unused" }
+model Item {
+  id        Int      @id
+  createdAt DateTime @map("created_at")
+  @@map("items")
+}`)
+}
+
+func TestPushSQLiteNativeTypesConverge(t *testing.T) {
+	db, dsn := openTestSQLite(t)
+	schema := `datasource db { provider = "sqlite" url = "unused" }
+model Item {
+  id        Int      @id
+  createdAt DateTime @db.Timestamp(3) @map("created_at")
+  day       DateTime @db.Date
+  label     String   @db.VarChar(64)
+  data      Bytes    @db.Bytes
+  ref       UUID     @db.Uuid
+  @@map("items")
+}`
+	pushTriggerSchema(t, db, dsn, schema, false)
+	requireTriggerNoop(t, db, dsn, schema)
+
+	// Changing the @db annotation is still detected.
+	changed := strings.Replace(schema, "@db.VarChar(64)", "@db.VarChar(128)", 1)
+	if result := pushTriggerSchema(t, db, dsn, changed, true); result.Noop {
+		t.Fatalf("native type change was not detected: %+v", result)
+	}
+	requireTriggerNoop(t, db, dsn, changed)
+}
+
+func TestPushSQLiteDescendingIndexConverges(t *testing.T) {
+	db, dsn := openTestSQLite(t)
+	schema := func(sort string) string {
+		return fmt.Sprintf(`datasource db { provider = "sqlite" url = "unused" }
+model Item {
+  id        Int      @id
+  tenant    String
+  createdAt DateTime @map("created_at")
+  @@map("items")
+  @@index([createdAt], sort: [%[1]s], name: "idx_created")
+  @@index([tenant, createdAt], sort: [Asc, %[1]s], name: "idx_tenant_created")
+}`, sort)
+	}
+	desc := schema("Desc")
+	pushTriggerSchema(t, db, dsn, desc, false)
+	requireTriggerNoop(t, db, dsn, desc)
+	checkSQLiteInt(t, db, `SELECT "desc" FROM pragma_index_xinfo('idx_created') WHERE "key" = 1`, 1)
+
+	asc := schema("Asc")
+	if result := pushTriggerSchema(t, db, dsn, asc, true); result.Noop {
+		t.Fatalf("index sort change was not detected: %+v", result)
+	}
+	requireTriggerNoop(t, db, dsn, asc)
+	checkSQLiteInt(t, db, `SELECT "desc" FROM pragma_index_xinfo('idx_created') WHERE "key" = 1`, 0)
 }

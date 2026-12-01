@@ -107,7 +107,7 @@ func (SQLite) TypeMapping(schemaType string, isOptional bool) string {
 	case "Boolean":
 		t = "INTEGER"
 	case "DateTime":
-		t = "TEXT"
+		t = "DATETIME"
 	case "Bytes":
 		t = "BLOB"
 	case "Json":

@@ -758,6 +758,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -823,6 +824,67 @@ func TestSQLiteRawKeepsCustomSliceTypes(t *testing.T) {
 	}
 	if len(rows) != 1 || len(rows[0].Tags) != 1 || rows[0].Tags[0] != strings.ToUpper(` + "`" + `["a"]` + "`" + `) || string(rows[0].IP) != "10.0.0.1" {
 		t.Fatalf("Raw custom types = %#v", rows)
+	}
+}
+
+// TestSQLiteScansTextDateTimeColumns reads DateTime values from a column
+// declared TEXT, for which modernc.org/sqlite returns strings, not time.Time.
+func TestSQLiteScansTextDateTimeColumns(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "text.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ddl := strings.Replace(sqliteDDL, "created_at DATETIME", "created_at TEXT", 1)
+	if ddl == sqliteDDL {
+		t.Fatal("sqliteDDL no longer declares created_at DATETIME")
+	}
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(` + "`" + `INSERT INTO accounts (code, tenant, email, roles, tags, scores, created_at) VALUES
+		('c1', 't', 'a', '[]', '[]', '[]', '2024-05-06 07:08:09'),
+		('c2', 't', 'b', '[]', '[]', '[]', '2024-05-06T07:08:09.5+02:00'),
+		('c3', 't', 'c', '[]', '[]', '[]', '2024-05-06 07:08:09.25-07:00')` + "`" + `); err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(db)
+	if _, err := c.Account.BulkCreate([]query.AccountCreateInput{{Tenant: "t", Email: "d"}}).Do(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c.Account.Query().OrderBy(query.Account.Id.Asc()).Do(ctx)
+	if err != nil {
+		t.Fatalf("query TEXT DateTime column: %v", err)
+	}
+	want := []time.Time{
+		time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC),
+		time.Date(2024, 5, 6, 7, 8, 9, 5e8, time.FixedZone("", 2*3600)),
+		time.Date(2024, 5, 6, 7, 8, 9, 25e7, time.FixedZone("", -7*3600)),
+	}
+	if len(rows) != 4 {
+		t.Fatalf("rows = %d, want 4", len(rows))
+	}
+	for i, w := range want {
+		if !rows[i].CreatedAt.Equal(w) {
+			t.Errorf("row %d CreatedAt = %v, want %v", i, rows[i].CreatedAt, w)
+		}
+	}
+	if rows[3].CreatedAt.IsZero() {
+		t.Errorf("default CreatedAt is zero")
+	}
+
+	type rawTimes struct {
+		CreatedAt time.Time  ` + "`" + `db:"created_at"` + "`" + `
+		Seen      *time.Time ` + "`" + `db:"seen"` + "`" + `
+		Missing   *time.Time ` + "`" + `db:"missing"` + "`" + `
+	}
+	raw, err := client.Raw[rawTimes](ctx, c, "SELECT created_at, created_at AS seen, NULL AS missing FROM accounts WHERE code = 'c1'")
+	if err != nil {
+		t.Fatalf("Raw TEXT DateTime column: %v", err)
+	}
+	if len(raw) != 1 || !raw[0].CreatedAt.Equal(want[0]) || raw[0].Seen == nil || !raw[0].Seen.Equal(want[0]) || raw[0].Missing != nil {
+		t.Fatalf("Raw times = %#v", raw)
 	}
 }
 

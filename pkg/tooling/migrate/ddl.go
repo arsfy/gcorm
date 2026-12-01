@@ -1427,7 +1427,7 @@ func (g DDLGenerator) sqlType(scalarType string) string {
 		"Float":    "REAL",
 		"Decimal":  "TEXT",
 		"Boolean":  "INTEGER",
-		"DateTime": "TEXT",
+		"DateTime": "DATETIME",
 		"Bytes":    "BLOB",
 		"Json":     "TEXT",
 		"UUID":     "TEXT",
@@ -1599,6 +1599,11 @@ func (g DDLGenerator) columnSQLType(f *ir.Field) string {
 		base += "[]"
 	}
 	return g.sqlTypeSignature(base)
+}
+
+// NativeTypeSQL returns the column type DDL renders for a @db native type.
+func (g DDLGenerator) NativeTypeSQL(nt *ir.NativeType) string {
+	return g.nativeTypeSQL(nt)
 }
 
 func (g DDLGenerator) nativeTypeSQL(nt *ir.NativeType) string {

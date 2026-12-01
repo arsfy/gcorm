@@ -1605,20 +1605,19 @@ func loadSQLiteColumns(ctx context.Context, db sqlRunner, models map[string]*ir.
 					return err
 				}
 				targetField := findSQLiteTargetField(targetModel, columnName)
-				scalarType := sqliteScalarTypeForTarget(dataType, targetField)
-				def := sqliteDefaultValueForScalar(defaultValue.String, scalarType)
-				if pk > 0 && autoIncrementColumns[columnName] {
-					def = &ir.DefaultValue{IsFunction: true, FuncName: "autoincrement"}
-				}
 				field := &ir.Field{
 					Name:       columnName,
 					DBName:     columnName,
 					Type:       ir.FieldKindScalar,
-					ScalarType: scalarType,
+					ScalarType: sqliteScalarTypeForTarget(dataType, targetField),
 					IsList:     targetField != nil && targetField.IsList && sqliteTypeCompatibleWithTarget(dataType, targetField),
 					IsOptional: notNull == 0 && pk == 0,
 					IsID:       pk > 0,
-					Default:    def,
+				}
+				applySQLiteNativeType(field, dataType, targetField)
+				field.Default = sqliteDefaultValueForScalar(defaultValue.String, field.ScalarType)
+				if pk > 0 && autoIncrementColumns[columnName] {
+					field.Default = &ir.DefaultValue{IsFunction: true, FuncName: "autoincrement"}
 				}
 				model.Fields = append(model.Fields, field)
 				if pk > 0 {
@@ -1637,6 +1636,30 @@ func loadSQLiteColumns(ctx context.Context, db sqlRunner, models map[string]*ir.
 		}
 	}
 	return nil
+}
+
+// applySQLiteNativeType restores the @db type of a column whose declared type
+// is exactly what DDL renders for the target field's @db annotation. SQLite
+// accepts any declared type name, so only this exact match identifies a
+// column created from that annotation; other columns keep a nil NativeType.
+func applySQLiteNativeType(field *ir.Field, dataType string, targetField *ir.Field) {
+	if targetField == nil || targetField.NativeType == nil || targetField.Type != ir.FieldKindScalar {
+		return
+	}
+	want := migrate.DDLGenerator{Dialect: "sqlite"}.NativeTypeSQL(targetField.NativeType)
+	if normalizeSQLiteDeclaredType(dataType) != normalizeSQLiteDeclaredType(want) {
+		return
+	}
+	clone := *targetField.NativeType
+	clone.Args = append([]string(nil), targetField.NativeType.Args...)
+	field.NativeType = &clone
+	// Names such as BYTES or UUID do not map back to the declared scalar.
+	field.ScalarType = targetField.ScalarType
+	field.IsList = targetField.IsList
+}
+
+func normalizeSQLiteDeclaredType(dataType string) string {
+	return strings.ToUpper(strings.Join(strings.Fields(dataType), ""))
 }
 
 func loadSQLiteAutoIncrementColumns(ctx context.Context, db sqlRunner, tableName string) (map[string]bool, error) {
@@ -1835,7 +1858,7 @@ func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.
 		}
 
 		for _, idx := range indexes {
-			fields, err := loadSQLiteIndexColumns(ctx, db, idx.name)
+			fields, columns, err := loadSQLiteIndexColumns(ctx, db, idx.name)
 			if err != nil {
 				return err
 			}
@@ -1848,7 +1871,7 @@ func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.
 				if where == "" {
 					return fmt.Errorf("cannot read SQLite partial index %q predicate", idx.name)
 				}
-				model.Indexes = append(model.Indexes, &ir.Index{Name: idx.name, Fields: fields, IsUnique: idx.unique, Where: where})
+				model.Indexes = append(model.Indexes, &ir.Index{Name: idx.name, Fields: fields, Columns: columns, IsUnique: idx.unique, Where: where})
 				continue
 			}
 			if idx.unique {
@@ -1860,32 +1883,51 @@ func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.
 				model.UniqueConstraints = append(model.UniqueConstraints, &ir.UniqueConstraint{Name: idx.name, Fields: fields})
 				continue
 			}
-			model.Indexes = append(model.Indexes, &ir.Index{Name: idx.name, Fields: fields})
+			model.Indexes = append(model.Indexes, &ir.Index{Name: idx.name, Fields: fields, Columns: columns})
 		}
 	}
 	return nil
 }
 
-func loadSQLiteIndexColumns(ctx context.Context, db sqlRunner, indexName string) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT seqno, cid, name FROM pragma_index_info(?)`, indexName)
+// loadSQLiteIndexColumns returns the key columns of an index. columns carries
+// per-column sort order and is nil when every column is ascending, so plain
+// indexes keep the Fields-only shape. pragma_index_info has no sort order;
+// pragma_index_xinfo reports it in desc (key = 0 rows are auxiliary rowid
+// columns, not part of the index key).
+func loadSQLiteIndexColumns(ctx context.Context, db sqlRunner, indexName string) ([]string, []ir.IndexColumn, error) {
+	rows, err := db.QueryContext(ctx, `SELECT seqno, cid, name, "desc" FROM pragma_index_xinfo(?) WHERE "key" = 1 ORDER BY seqno`, indexName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
 	var fields []string
+	var columns []ir.IndexColumn
+	hasDesc := false
 	for rows.Next() {
-		var seqno, cid int
+		var seqno, cid, desc int
 		var columnName sql.NullString
-		if err := rows.Scan(&seqno, &cid, &columnName); err != nil {
-			return nil, err
+		if err := rows.Scan(&seqno, &cid, &columnName, &desc); err != nil {
+			return nil, nil, err
 		}
 		if !columnName.Valid {
-			return nil, fmt.Errorf("SQLite expression index %q is not supported; cannot safely plan schema changes", indexName)
+			return nil, nil, fmt.Errorf("SQLite expression index %q is not supported; cannot safely plan schema changes", indexName)
 		}
 		fields = append(fields, columnName.String)
+		col := ir.IndexColumn{Field: columnName.String, Sort: "ASC"}
+		if desc != 0 {
+			col.Sort = "DESC"
+			hasDesc = true
+		}
+		columns = append(columns, col)
 	}
-	return fields, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	if !hasDesc {
+		columns = nil
+	}
+	return fields, columns, nil
 }
 
 func loadSQLiteForeignKeys(ctx context.Context, db sqlRunner, models map[string]*ir.Model) error {

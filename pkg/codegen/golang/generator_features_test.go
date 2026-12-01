@@ -204,7 +204,8 @@ func TestPKColumnsLiteral(t *testing.T) {
 
 func TestScanDestsWrapListFields(t *testing.T) {
 	got := scanDestsStr(featureSchema("postgresql").Models[0])
-	if !strings.Contains(got, "listScanner{dialect: c.dialect, dest: &item.Tags}") || !strings.Contains(got, "&item.Slug") {
+	if !strings.Contains(got, "listScanner{dialect: c.dialect, dest: &item.Tags}") || !strings.Contains(got, "&item.Slug") ||
+		!strings.Contains(got, "timeScanner{dest: &item.CreatedAt}") {
 		t.Errorf("scanDestsStr = %s", got)
 	}
 }

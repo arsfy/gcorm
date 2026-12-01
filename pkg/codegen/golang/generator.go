@@ -728,14 +728,18 @@ func createInputGoType(f *ir.Field) string {
 }
 
 // scanDestsStr returns the Scan destinations for a model row in the client
-// package; list fields scan through the dialect-aware listScanner.
+// package; list fields scan through the dialect-aware listScanner and DateTime
+// fields through timeScanner, which also accepts drivers that return text.
 func scanDestsStr(m *ir.Model) string {
 	fields := m.ScalarFields()
 	refs := make([]string, len(fields))
 	for i, f := range fields {
 		ref := "&item." + toUpperFirst(f.Name)
-		if f.IsList {
+		switch {
+		case f.IsList:
 			ref = "listScanner{dialect: c.dialect, dest: " + ref + "}"
+		case f.Type == ir.FieldKindScalar && f.ScalarType == "DateTime":
+			ref = "timeScanner{dest: " + ref + "}"
 		}
 		refs[i] = ref
 	}
