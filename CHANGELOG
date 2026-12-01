@@ -1,3 +1,35 @@
+## v0.2.3
+
+### Added
+
+- `migrate.DDLGenerator.NativeTypeSQL` returns the column type that DDL
+  renders for a `@db.*` native type.
+
+### Changed
+
+- On SQLite, `DateTime` columns are now created as `DATETIME` instead of
+  `TEXT`. SQLite drivers such as `modernc.org/sqlite` decode values into
+  `time.Time` only for columns declared `DATE`, `DATETIME`, or `TIMESTAMP`.
+  Existing `TEXT` columns are kept: `db push` does not plan a change or rebuild
+  the table for them, and only newly created columns use `DATETIME`.
+
+### Fixed
+
+- The generated client can read SQLite `DateTime` columns declared `TEXT`.
+  Before, every query on such a column failed with `unsupported Scan, storing
+  driver.Value type string into type *time.Time`. `DateTime` and `DateTime?`
+  fields, and `time.Time` / `*time.Time` fields in `Raw`, now accept
+  `time.Time`, text timestamps (space or `T` separator, optional fractional
+  seconds and zone offset, or a date alone), and Unix seconds.
+- `db push` on SQLite now reaches a no-op after the first push for fields with
+  `@db.*` native types such as `@db.Timestamp(3)`. Before, the native type was
+  not read back from the database, so every push planned a column type change.
+  Changing a `@db` annotation is still detected.
+- `db push` on SQLite no longer drops and recreates indexes declared with
+  `sort: [Desc]` on every run. Index columns are now read with
+  `pragma_index_xinfo`, which reports sort order, so `Desc` columns are no
+  longer treated as `Asc`.
+
 ## v0.2.2
 
 ### Added
