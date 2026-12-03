@@ -1,3 +1,98 @@
+## v0.2.4
+
+### Added
+
+- Migration execution and tracking engine (`migrate.Deploy`, `migrate.Status`,
+  `migrate.Resolve`) backed by the `__gco_migrations` metadata table with
+  checksum drift detection, failed-migration gating, and recovery.
+- `gco migrate status` subcommand, plus live database connection support for
+  `gco migrate dev`, `gco migrate deploy`, and `gco migrate resolve` across
+  PostgreSQL, MySQL (including `mysql://` URI normalization), and SQLite.
+- Batched eager loading for `Query().Include(...Fetch())` on generated clients:
+  1:N, N:1, and 1:1 relations are now fetched in a single batched `IN (...)`
+  query per relation (avoiding N+1 queries) instead of being ignored.
+- `@updatedAt` lifecycle support across DDL and generated clients: columns with
+  `@updatedAt` now receive a database `now()` default in DDL (kept idempotent
+  by the migration planner) and are automatically populated and refreshed with
+  `time.Now().UTC()` on `CreateOne`, `BulkCreate`, `UpdateOne`, `UpdateMany`,
+  and `UpsertOne`.
+- `Client.TxWithOptions(ctx, opts, fn)` on generated clients to configure
+  isolation levels and read-only transactions.
+- `sqlbuilder`: parenthesized boolean grouping (`WhereGroup`, `AndGroup`,
+  `OrGroup`), safe empty-slice `IN`/`NOT IN` helpers (`WhereIn`, `AndIn`,
+  `WhereNotIn`, `AndNotIn`), and upsert clauses (`OnConflictDoNothing`,
+  `OnConflictDoUpdate`, `OnDuplicateKeyUpdate`).
+- `logging.AsRuntimeLogger` adapter and `Logger()` getters on `runtime.DB` and
+  `runtime.Tx` so structured `pkg/runtime/logging` loggers work directly with
+  `runtime.WithLogger`.
+- `gco generate --output <dir>` flag to override the schema's generator output
+  path from the CLI.
+
+### Changed
+
+- Performance optimizations:
+  - `pkg/runtime/sqlbuilder`: replaced per-clause intermediate string slices
+    and `fmt.Sprintf` calls with an inline stack buffer, direct byte buffer
+    appends, `strconv.AppendInt`, and a cached `$1..$64` placeholder table
+    (cutting query-building latency by ~44–64% and heap allocations by
+    ~64–75%).
+  - `pkg/codegen/golang`: cached parsed built-in Go templates once via
+    `sync.Once`, pre-sized template buffers, and trimmed redundant comments on
+    unexported field helper methods (reducing `BenchmarkCodegen` allocations by
+    ~19% and generated code line bloat from 108.8x to 107.2x despite new
+    features).
+- `WhereUniqueInput` now includes fields participating in composite `@@id` and
+  `@@unique` constraints, not only single-field `@id`/`@unique` fields.
+- Tightened schema validation: rejects optional/list/relation `@id` and `@@id`
+  fields, relation `@unique` fields, list `@updatedAt` fields, invalid enum or
+  `UUID`/`DateTime`/`Json` `@default` literals, `@relation(fields: ...)` on
+  list fields, `onUpdate: SetNull` on non-optional foreign keys,
+  `onDelete`/`onUpdate: SetDefault` without `@default`, and unsupported MySQL
+  index options (`where`, `nulls`, `opclass`).
+
+### Fixed
+
+- Eliminated two transaction concurrency data races detected by `-race`:
+  - `clientTx.savepoints` in generated clients now uses `atomic.Int64`.
+  - `runtime.Tx.done` is now guarded by `sync.Mutex` and `atomic.Bool`, and a
+    failed `Commit()` (other than `sql.ErrTxDone`) no longer blocks a subsequent
+    `Rollback()`. Both `runtime.DB.TxWithOptions` and generated
+    `Client.TxWithOptions` also roll back on `runtime.Goexit()`.
+- Fixed SQLite and MySQL single-row write return semantics:
+  - SQLite now uses `RETURNING` for `CreateOne`, `UpdateOne`, `UpsertOne`,
+    `DeleteOne`, `BulkCreate.DoReturning`, and `BulkCreate.DoReturningValues`,
+    returning populated model rows instead of `(nil, nil)`.
+  - MySQL `CreateOne` now reloads created rows via the provided primary key or
+    `LastInsertId()`, and `UpsertOne` reloads via `FindUnique`.
+  - Generated client methods now check `errors.Is(err, sql.ErrNoRows)` instead
+    of direct equality.
+- Fixed SQLite `singleRowWhere` on `WITHOUT ROWID` tables by targeting single or
+  composite primary key columns when present and falling back to `rowid` only
+  for tables without a primary key.
+- Fixed MySQL `LIKE` wildcard escaping in `Contains`/`StartsWith`/`EndsWith` to
+  emit `ESCAPE '\\'` (compatible with MySQL's default `NO_BACKSLASH_ESCAPES=OFF`
+  mode) while keeping `ESCAPE '\'` for PostgreSQL and SQLite.
+- Fixed `db push` idempotency for schemas with `enum` fields on both SQLite and
+  MySQL (`introspectSQLiteWithTarget` and `introspectMySQLWithTarget` now
+  reconstruct enum columns and labels, so repeated pushes reach a no-op).
+- Fixed SQLite `gco introspect` mapping `INTEGER ... DEFAULT false` back as
+  `Boolean @default(false)` and omitting redundant `@@unique` entries for
+  `sqlite_autoindex_*` single-column constraints.
+- Fixed false positives in MySQL and SQLite `Dialect.ClassifyError`: both now
+  prefer structured driver error codes (`Number` via reflection without adding
+  driver imports; `Code() int` for SQLite) instead of matching bare numbers in
+  arbitrary error strings, and classify `context.DeadlineExceeded`,
+  `driver.ErrBadConn`, MySQL `3819`, SQLite `1555`, and PostgreSQL
+  `55P03`/`57P01`–`57P03`.
+- Fixed `runtime.WithLogger` being ignored during execution: `runtime.DB` and
+  `runtime.Tx` now log queries and transaction lifecycle actions (with a
+  zero-overhead fast path when no logger is configured), `logging.NewStdLogger`
+  guards against a `nil` `*slog.Logger`, and an unused allocation in
+  `StdLogger.Log` was removed.
+- Fixed `sqlbuilder.Builder.Build()` placing `LIMIT`/`OFFSET` after `RETURNING`
+  and returning an uncopied alias of the internal `args` slice; fixed slice
+  aliasing in generated `FindFirst` and `BulkCreate`.
+
 ## v0.2.3
 
 ### Added
