@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	gcoerr "github.com/arsfy/gcorm/pkg/runtime/errors"
@@ -581,5 +583,74 @@ func TestMockExecutorSatisfiesInterface(t *testing.T) {
 	_, _ = exec.ExecContext(context.Background(), "SELECT 1")
 	if !called {
 		t.Error("execFn was not invoked")
+	}
+}
+
+type atomicSpyLogger struct {
+	calls atomic.Int32
+}
+
+func (l *atomicSpyLogger) Log(_ context.Context, _ LogLevel, _ string, _ ...any) {
+	l.calls.Add(1)
+}
+
+func TestLoggerInvokedOnDBAndTx(t *testing.T) {
+	rawDB := openFakeDB(t)
+	defer rawDB.Close()
+
+	spy := &atomicSpyLogger{}
+	db := NewDB(rawDB, &mockDialect{name: "test"}, WithLogger(spy))
+	if db.Logger() != spy {
+		t.Fatal("DB.Logger() mismatch")
+	}
+
+	ctx := context.Background()
+	_, _ = db.ExecContext(ctx, "SELECT 1")
+	rows, _ := db.QueryContext(ctx, "SELECT 1")
+	if rows != nil {
+		_ = rows.Close()
+	}
+	_ = db.QueryRowContext(ctx, "SELECT 1")
+
+	if err := db.Tx(ctx, func(tx *Tx) error {
+		if tx.Logger() != spy {
+			t.Error("Tx.Logger() mismatch")
+		}
+		_, err := tx.ExecContext(ctx, "SELECT 1")
+		return err
+	}); err != nil {
+		t.Fatalf("Tx() error = %v", err)
+	}
+
+	if got := spy.calls.Load(); got < 6 {
+		t.Fatalf("expected >= 6 logger calls (3 DB ops + tx begin/exec/commit), got %d", got)
+	}
+}
+
+func TestTxConcurrentRollbackNoRace(t *testing.T) {
+	rawDB := openFakeDB(t)
+	defer rawDB.Close()
+
+	db := NewDB(rawDB, &mockDialect{name: "test"})
+	err := db.Tx(context.Background(), func(tx *Tx) error {
+		var wg sync.WaitGroup
+		var okCount atomic.Int32
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := tx.Rollback(); err == nil {
+					okCount.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if okCount.Load() != 1 {
+			t.Errorf("expected exactly 1 successful rollback, got %d", okCount.Load())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Tx() error = %v", err)
 	}
 }

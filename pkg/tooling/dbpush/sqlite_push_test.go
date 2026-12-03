@@ -290,3 +290,22 @@ model Item {
 	requireTriggerNoop(t, db, dsn, asc)
 	checkSQLiteInt(t, db, `SELECT "desc" FROM pragma_index_xinfo('idx_created') WHERE "key" = 1`, 0)
 }
+
+func TestPushSQLiteEnumAndUpdatedAtIdempotent(t *testing.T) {
+	db, dsn := openTestSQLite(t)
+	schema := `datasource db { provider = "sqlite" url = "unused" }
+enum Role {
+  ADMIN @map("admin")
+  MEMBER
+}
+model User {
+  id        String   @id
+  email     String   @unique
+  role      Role     @default(MEMBER)
+  published Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}`
+	pushTriggerSchema(t, db, dsn, schema, false)
+	requireTriggerNoop(t, db, dsn, schema)
+}

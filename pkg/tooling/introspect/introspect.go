@@ -349,7 +349,16 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 		}
 
 		// Model-level indexes.
+		uniqueCols := make(map[string]bool)
+		for _, col := range t.Columns {
+			if col.IsUnique && !(col.IsPrimaryKey && pkCount == 1) {
+				uniqueCols[col.Name] = true
+			}
+		}
 		for _, idx := range t.Indexes {
+			if idx.IsUnique && len(idx.Columns) == 1 && !hasIndexExpressions(idx.Expressions) && !indexHasColumnOptions(idx) && idx.Where == "" && strings.HasPrefix(idx.Name, "sqlite_autoindex_") && uniqueCols[idx.Columns[0]] {
+				continue
+			}
 			if idx.IsUnique && idx.Where != "" {
 				fmt.Fprintf(&b, "\n  // WARNING: partial unique index %q requires custom SQL\n", idx.Name)
 				continue

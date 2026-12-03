@@ -650,3 +650,46 @@ func TestDialectNames(t *testing.T) {
 		t.Error("SQLite name wrong")
 	}
 }
+
+func TestClassifyErrorNoFalsePositives(t *testing.T) {
+	my := MySQL{}
+	for _, msg := range []string{
+		"invalid input for order #1062",
+		"failed to connect to port 2002",
+		"constraint 1451 check failed",
+	} {
+		if got := my.ClassifyError(fmt.Errorf("%s", msg)); got != nil {
+			t.Errorf("MySQL.ClassifyError(%q) = %+v, want nil", msg, got)
+		}
+	}
+
+	sl := SQLite{}
+	for _, msg := range []string{
+		"row (5) validation failed",
+		"item (10) not ready",
+		"user id 2067 invalid",
+		"batch 1299 aborted",
+	} {
+		if got := sl.ClassifyError(fmt.Errorf("%s", msg)); got != nil {
+			t.Errorf("SQLite.ClassifyError(%q) = %+v, want nil", msg, got)
+		}
+	}
+}
+
+type fakeSQLiteCodedErr struct {
+	code int
+	msg  string
+}
+
+func (e fakeSQLiteCodedErr) Error() string { return e.msg }
+func (e fakeSQLiteCodedErr) Code() int     { return e.code }
+
+func TestSQLiteClassifyStructuredCode(t *testing.T) {
+	sl := SQLite{}
+	if got := sl.ClassifyError(fakeSQLiteCodedErr{code: 1555, msg: "pk violation"}); got == nil || got.Code != gcoerr.CodeUniqueViolation {
+		t.Errorf("code 1555 -> %+v, want CodeUniqueViolation", got)
+	}
+	if got := sl.ClassifyError(fakeSQLiteCodedErr{code: 5, msg: "busy"}); got == nil || got.Code != gcoerr.CodeDeadlock {
+		t.Errorf("code 5 -> %+v, want CodeDeadlock", got)
+	}
+}

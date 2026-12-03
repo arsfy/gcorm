@@ -1,9 +1,12 @@
 package dialect
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	stderrors "errors"
-	"fmt"
+	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/arsfy/gcorm/pkg/runtime"
@@ -32,7 +35,8 @@ func (MySQL) SupportsSchemas() bool { return true }
 func (MySQL) RewriteLimitOffset(limit, offset *int) string {
 	var sb strings.Builder
 	if limit != nil {
-		sb.WriteString(fmt.Sprintf("LIMIT %d", *limit))
+		sb.WriteString("LIMIT ")
+		sb.WriteString(strconv.Itoa(*limit))
 	} else if offset != nil {
 		// MySQL does not allow OFFSET without LIMIT. The documented maximum
 		// unsigned BIGINT value represents an effectively unbounded limit.
@@ -42,7 +46,8 @@ func (MySQL) RewriteLimitOffset(limit, offset *int) string {
 		if sb.Len() > 0 {
 			sb.WriteByte(' ')
 		}
-		sb.WriteString(fmt.Sprintf("OFFSET %d", *offset))
+		sb.WriteString("OFFSET ")
+		sb.WriteString(strconv.Itoa(*offset))
 	}
 	return sb.String()
 }
@@ -55,44 +60,174 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 	if stderrors.Is(err, sql.ErrNoRows) {
 		return gcoerr.Wrap(err, gcoerr.CodeNotFound, "record not found")
 	}
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		return gcoerr.Wrap(err, gcoerr.CodeTimeout, "query timeout")
+	}
+	if stderrors.Is(err, driver.ErrBadConn) {
+		return gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
+	}
+
+	// Prefer structured MySQL driver error numbers (*mysql.MySQLError.Number)
+	// without importing a specific MySQL driver into pkg/runtime/dialect.
+	if code, msg, ok := mysqlErrorFromDriver(err); ok {
+		return classifyMySQLCode(err, code, msg)
+	}
 
 	msg := err.Error()
+	if code, ok := extractMySQLErrorNumber(msg); ok {
+		return classifyMySQLCode(err, code, msg)
+	}
 
 	switch {
-	case containsAny(msg, "1062", "duplicate entry"):
+	case containsAny(msg, "duplicate entry"):
 		e := gcoerr.Wrap(err, gcoerr.CodeUniqueViolation, "unique constraint violated")
 		if k := extractBetweenQuotes(msg, "for key"); k != "" {
 			e = e.WithMeta("constraint", k)
 		}
 		return e
 
-	case containsAny(msg, "1451", "1452"):
+	case containsAny(msg, "foreign key constraint fails"):
 		e := gcoerr.Wrap(err, gcoerr.CodeForeignKeyViolation, "foreign key constraint violated")
 		if c := extractBetweenQuotes(msg, "constraint"); c != "" {
 			e = e.WithMeta("constraint", c)
 		}
 		return e
 
-	case containsAny(msg, "1048", "column cannot be null"):
+	case containsAny(msg, "cannot be null"):
 		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
 
-	case containsAny(msg, "1644", "check constraint"):
+	case containsAny(msg, "check constraint"):
 		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
 
-	case containsAny(msg, "1213", "deadlock"):
+	case containsAny(msg, "deadlock found when trying to get lock", "deadlock detected"):
 		return gcoerr.Wrap(err, gcoerr.CodeDeadlock, "deadlock detected")
 
-	case containsAny(msg, "1205", "lock wait timeout"):
+	case containsAny(msg, "lock wait timeout"):
 		return gcoerr.Wrap(err, gcoerr.CodeTimeout, "lock wait timeout")
 
-	case containsAny(msg, "1406", "data too long"):
+	case containsAny(msg, "data too long"):
 		return gcoerr.Wrap(err, gcoerr.CodeDataTruncation, "data truncation")
 
-	case containsAny(msg, "2002", "2003", "2006"):
+	case containsAny(msg, "out of range value"):
+		return gcoerr.Wrap(err, gcoerr.CodeNumericOutOfRange, "numeric value out of range")
+
+	case containsAny(msg, "incorrect integer value", "incorrect datetime value", "incorrect string value"):
+		return gcoerr.Wrap(err, gcoerr.CodeInvalidTextRepresentation, "invalid input value")
+
+	case containsAny(msg, "mysql server has gone away", "can't connect to mysql server", "can't connect to local mysql server", "lost connection to mysql server"):
 		return gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
 	}
 
 	return nil
+}
+
+func mysqlErrorFromDriver(err error) (uint16, string, bool) {
+	var code uint16
+	var msg string
+	found := walkErrorChain(err, func(e error) bool {
+		rv := reflect.ValueOf(e)
+		for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
+			if rv.IsNil() {
+				return false
+			}
+			rv = rv.Elem()
+		}
+		if !rv.IsValid() || rv.Kind() != reflect.Struct {
+			return false
+		}
+		numField := rv.FieldByName("Number")
+		if !numField.IsValid() {
+			return false
+		}
+		switch numField.Kind() {
+		case reflect.Uint16, reflect.Uint32, reflect.Uint, reflect.Uint64:
+			v := numField.Uint()
+			if v == 0 || v > 0xFFFF {
+				return false
+			}
+			code = uint16(v)
+		case reflect.Int, reflect.Int16, reflect.Int32, reflect.Int64:
+			v := numField.Int()
+			if v <= 0 || v > 0xFFFF {
+				return false
+			}
+			code = uint16(v)
+		default:
+			return false
+		}
+		if msgField := rv.FieldByName("Message"); msgField.IsValid() && msgField.Kind() == reflect.String {
+			msg = msgField.String()
+		}
+		return true
+	})
+	return code, msg, found
+}
+
+func classifyMySQLCode(err error, code uint16, msg string) *runtime.DBError {
+	switch code {
+	case 1062:
+		e := gcoerr.Wrap(err, gcoerr.CodeUniqueViolation, "unique constraint violated")
+		if k := extractBetweenQuotes(msg, "for key"); k != "" {
+			e = e.WithMeta("constraint", k)
+		}
+		return e
+	case 1451, 1452:
+		e := gcoerr.Wrap(err, gcoerr.CodeForeignKeyViolation, "foreign key constraint violated")
+		if c := extractBetweenQuotes(msg, "constraint"); c != "" {
+			e = e.WithMeta("constraint", c)
+		}
+		return e
+	case 1048:
+		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
+	case 1644, 3819:
+		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
+	case 1213:
+		return gcoerr.Wrap(err, gcoerr.CodeDeadlock, "deadlock detected")
+	case 1205, 1317, 3024:
+		return gcoerr.Wrap(err, gcoerr.CodeTimeout, "lock wait timeout")
+	case 1406:
+		return gcoerr.Wrap(err, gcoerr.CodeDataTruncation, "data truncation")
+	case 1264, 1690:
+		return gcoerr.Wrap(err, gcoerr.CodeNumericOutOfRange, "numeric value out of range")
+	case 1292, 1366:
+		return gcoerr.Wrap(err, gcoerr.CodeInvalidTextRepresentation, "invalid input value")
+	case 1040, 1045, 2002, 2003, 2006, 2013:
+		return gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
+	default:
+		return nil
+	}
+}
+
+// extractMySQLErrorNumber parses MySQL driver error prefixes such as
+// "Error 1062: ..." or "Error 1062 (23000): ...", avoiding false positives on
+// arbitrary numbers embedded in user data or identifiers.
+func extractMySQLErrorNumber(msg string) (uint16, bool) {
+	lower := asciiLower(msg)
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], "error ")
+		if idx < 0 {
+			return 0, false
+		}
+		pos := offset + idx + len("error ")
+		if pos > len("error ") {
+			prev := lower[pos-len("error ")-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				offset = pos
+				continue
+			}
+		}
+		start := pos
+		for pos < len(lower) && lower[pos] >= '0' && lower[pos] <= '9' {
+			pos++
+		}
+		if pos > start && pos-start <= 5 && pos < len(lower) && (lower[pos] == ':' || lower[pos] == ' ') {
+			if n, err := strconv.ParseUint(lower[start:pos], 10, 16); err == nil {
+				return uint16(n), true
+			}
+		}
+		offset = pos
+	}
 }
 
 func (MySQL) TypeMapping(schemaType string, isOptional bool) string {

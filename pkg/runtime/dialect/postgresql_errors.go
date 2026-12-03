@@ -102,9 +102,9 @@ func classifyPostgresSQLState(err error, details postgresErrorDetails) *runtime.
 		e = gcoerr.Wrap(err, gcoerr.CodeSerializationFailure, "serialization failure")
 	case code == "40P01":
 		e = gcoerr.Wrap(err, gcoerr.CodeDeadlock, "deadlock detected")
-	case code == "57014":
+	case code == "57014", code == "55P03":
 		e = gcoerr.Wrap(err, gcoerr.CodeTimeout, "query canceled")
-	case code == "53300", strings.HasPrefix(code, "08"):
+	case code == "53300", code == "57P01", code == "57P02", code == "57P03", strings.HasPrefix(code, "08"):
 		e = gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
 	default:
 		return nil

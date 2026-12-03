@@ -204,6 +204,7 @@ type validator struct {
 	result     *ValidationResult
 	modelNames map[string]ast.Position
 	enumNames  map[string]ast.Position
+	enumValues map[string]map[string]bool
 	typeKinds  map[string]string
 	// provider is the datasource provider, or "" when the schema has no
 	// datasource (provider-specific checks are then skipped).
@@ -217,6 +218,7 @@ func newValidator() *validator {
 		result:     &ValidationResult{},
 		modelNames: make(map[string]ast.Position),
 		enumNames:  make(map[string]ast.Position),
+		enumValues: make(map[string]map[string]bool),
 		typeKinds:  make(map[string]string),
 	}
 }
@@ -267,6 +269,11 @@ func (v *validator) collectTypes(doc *ast.Document) {
 	for _, e := range doc.Enums {
 		v.registerTypeName(e.Name, "enum", e.Span.Start)
 		v.enumNames[e.Name] = e.Span.Start
+		vals := make(map[string]bool, len(e.Values))
+		for _, ev := range e.Values {
+			vals[ev.Name] = true
+		}
+		v.enumValues[e.Name] = vals
 	}
 }
 
@@ -481,9 +488,25 @@ func (v *validator) validateFieldAttribute(a ast.Attribute, f ast.FieldDecl, m a
 		return
 	}
 	switch a.Name {
-	case "id", "unique":
+	case "id":
 		if len(a.Args) != 0 {
-			v.addError(a.Span.Start, "@"+a.Name+" does not accept arguments")
+			v.addError(a.Span.Start, "@id does not accept arguments")
+		}
+		if f.Type.IsOptional {
+			v.addError(a.Span.Start, "@id field cannot be optional")
+		}
+		if f.Type.IsList {
+			v.addError(a.Span.Start, "@id field cannot be a list")
+		}
+		if v.typeKinds[f.Type.Name] == "model" {
+			v.addError(a.Span.Start, "@id cannot be used on relation fields")
+		}
+	case "unique":
+		if len(a.Args) != 0 {
+			v.addError(a.Span.Start, "@unique does not accept arguments")
+		}
+		if v.typeKinds[f.Type.Name] == "model" {
+			v.addError(a.Span.Start, "@unique cannot be used on relation fields")
 		}
 	case "default":
 		if len(a.Args) != 1 {
@@ -503,8 +526,8 @@ func (v *validator) validateFieldAttribute(a ast.Attribute, f ast.FieldDecl, m a
 		if len(a.Args) != 0 {
 			v.addError(a.Span.Start, "@updatedAt does not accept arguments")
 		}
-		if f.Type.Name != "DateTime" {
-			v.addError(a.Span.Start, "@updatedAt is only valid on DateTime fields")
+		if f.Type.Name != "DateTime" || f.Type.IsList {
+			v.addError(a.Span.Start, "@updatedAt is only valid on DateTime fields (non-list)")
 		}
 	default:
 		v.addError(a.Span.Start, fmt.Sprintf("unknown field attribute @%s", a.Name))
@@ -609,6 +632,22 @@ func (v *validator) validateDefaultArg(arg ast.AttributeArg, f ast.FieldDecl) {
 			v.addError(arg.Span.Start,
 				"@default value for Boolean field must be a boolean or function call")
 		}
+	case "UUID", "DateTime", "Json":
+		if _, ok := arg.Value.(ast.StringLiteral); !ok {
+			v.addError(arg.Span.Start, fmt.Sprintf(
+				"@default value for %s field must be a string or function call", f.Type.Name))
+		}
+	default:
+		if v.typeKinds[f.Type.Name] == "enum" {
+			id, ok := arg.Value.(ast.Identifier)
+			if !ok {
+				v.addError(arg.Span.Start, fmt.Sprintf(
+					"@default value for enum %s must be an enum value identifier or function call", f.Type.Name))
+			} else if vals := v.enumValues[f.Type.Name]; vals != nil && !vals[id.Name] {
+				v.addError(arg.Span.Start, fmt.Sprintf(
+					"@default value %q is not a member of enum %s", id.Name, f.Type.Name))
+			}
+		}
 	}
 }
 
@@ -706,6 +745,9 @@ func (v *validator) validateRelation(a ast.Attribute, f ast.FieldDecl, m ast.Mod
 		seenArgs[key] = true
 		switch arg.Name {
 		case "fields":
+			if f.Type.IsList {
+				v.addError(arg.Span.Start, "@relation on list fields cannot specify fields")
+			}
 			hasFields = true
 			if arr, ok := arg.Value.(ast.ArrayLiteral); ok {
 				fmap := make(map[string]bool)
@@ -867,6 +909,10 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 			}
 		}
 	}
+	fieldsByName := make(map[string]ast.FieldDecl, len(m.Fields))
+	for _, mf := range m.Fields {
+		fieldsByName[mf.Name] = mf
+	}
 	expressions := attributeIndexExpressions(a, len(arr.Elements))
 	for i, elem := range arr.Elements {
 		id, ok := elem.(ast.Identifier)
@@ -876,6 +922,17 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 		}
 		if !fieldNames[id.Name] {
 			v.addError(id.Span.Start, fmt.Sprintf("%s references unknown field %q in model %q", label, id.Name, m.Name))
+		} else if mf, exists := fieldsByName[id.Name]; exists {
+			if v.typeKinds[mf.Type.Name] == "model" {
+				v.addError(id.Span.Start, fmt.Sprintf("%s cannot reference relation field %q", label, id.Name))
+			} else if label == "@@id" {
+				if mf.Type.IsOptional {
+					v.addError(id.Span.Start, fmt.Sprintf("@@id field %q cannot be optional", id.Name))
+				}
+				if mf.Type.IsList {
+					v.addError(id.Span.Start, fmt.Sprintf("@@id field %q cannot be a list", id.Name))
+				}
+			}
 		}
 		isExpressionItem := i < len(expressions) && strings.TrimSpace(expressions[i]) != ""
 		if seenFields[id.Name] && !isExpressionItem {
@@ -951,11 +1008,22 @@ func (v *validator) validateIndexOptions(a ast.Attribute, fieldCount int) {
 			if _, ok := arg.Value.(ast.StringLiteral); !ok {
 				v.addError(arg.Span.Start, "@@index "+arg.Name+" must be a string")
 			}
+			if arg.Name == "where" && v.provider == "mysql" {
+				v.addError(arg.Span.Start, "@@index where (partial index) is not supported by mysql")
+			}
 		case "sort", "order":
 			v.validateIndexOptionValues(arg, fieldCount, map[string]bool{"ASC": true, "DESC": true}, "@@index "+arg.Name+" values must be Asc or Desc")
 		case "nulls":
+			if v.provider == "mysql" {
+				v.addError(arg.Span.Start, "@@index nulls is not supported by mysql")
+			}
 			v.validateIndexOptionValues(arg, fieldCount, map[string]bool{"FIRST": true, "LAST": true}, "@@index nulls values must be First or Last")
-		case "opclass", "opclasses", "ops", "collate", "collation":
+		case "opclass", "opclasses", "ops":
+			if v.provider == "mysql" || v.provider == "sqlite" {
+				v.addError(arg.Span.Start, "@@index "+arg.Name+" is only supported by postgresql")
+			}
+			v.validateIndexOptionValues(arg, fieldCount, nil, "")
+		case "collate", "collation":
 			v.validateIndexOptionValues(arg, fieldCount, nil, "")
 		case "expression", "expressions":
 			v.validateIndexExpressionArg(arg, fieldCount, "@@index")
@@ -1149,10 +1217,13 @@ func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
 						continue
 					}
 					var localNames, refNames []string
-					var onDelete string
+					var onDelete, onUpdate string
 					for _, arg := range a.Args {
 						if arg.Name == "onDelete" {
 							onDelete = indexOptionValue(arg.Value)
+						}
+						if arg.Name == "onUpdate" {
+							onUpdate = indexOptionValue(arg.Value)
 						}
 						if arg.Name != "references" && arg.Name != "fields" {
 							continue
@@ -1184,11 +1255,26 @@ func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
 					for i := 0; i < len(localNames) && i < len(refNames); i++ {
 						lf, lok := modelFields[m.Name][localNames[i]]
 						rf, rok := refFields[refNames[i]]
+						if lok && v.typeKinds[lf.Type.Name] == "model" {
+							v.addError(a.Span.Start, fmt.Sprintf("@relation field %q must be a scalar or enum field, not a relation", localNames[i]))
+						}
+						if rok && v.typeKinds[rf.Type.Name] == "model" {
+							v.addError(a.Span.Start, fmt.Sprintf("@relation referenced field %q must be a scalar or enum field, not a relation", refNames[i]))
+						}
 						if lok && rok && (lf.Type.Name != rf.Type.Name || lf.Type.IsList || rf.Type.IsList) {
 							v.addError(a.Span.Start, fmt.Sprintf("@relation field %q type %s does not match referenced field %q type %s", localNames[i], lf.Type.String(), refNames[i], rf.Type.String()))
 						}
 						if strings.EqualFold(strings.ReplaceAll(onDelete, "_", ""), "SetNull") && lok && !lf.Type.IsOptional {
 							v.addError(a.Span.Start, "onDelete: SetNull requires optional relation fields")
+						}
+						if strings.EqualFold(strings.ReplaceAll(onUpdate, "_", ""), "SetNull") && lok && !lf.Type.IsOptional {
+							v.addError(a.Span.Start, "onUpdate: SetNull requires optional relation fields")
+						}
+						if strings.EqualFold(strings.ReplaceAll(onDelete, "_", ""), "SetDefault") && lok && !fieldHasAttr(lf, "default") {
+							v.addError(a.Span.Start, "onDelete: SetDefault requires @default on relation fields")
+						}
+						if strings.EqualFold(strings.ReplaceAll(onUpdate, "_", ""), "SetDefault") && lok && !fieldHasAttr(lf, "default") {
+							v.addError(a.Span.Start, "onUpdate: SetDefault requires @default on relation fields")
 						}
 					}
 					if len(refNames) > 0 && !modelUnique[refModel][strings.Join(refNames, ",")] {
@@ -1228,4 +1314,13 @@ func (v *validator) validateExpressionIndexProvider(ds *ast.DocumentSet) {
 			}
 		}
 	}
+}
+
+func fieldHasAttr(f ast.FieldDecl, name string) bool {
+	for _, a := range f.Attributes {
+		if a.Name == name {
+			return true
+		}
+	}
+	return false
 }

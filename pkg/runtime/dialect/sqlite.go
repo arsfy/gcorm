@@ -1,9 +1,11 @@
 package dialect
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	stderrors "errors"
-	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/arsfy/gcorm/pkg/runtime"
@@ -32,7 +34,8 @@ func (SQLite) SupportsSchemas() bool { return false }
 func (SQLite) RewriteLimitOffset(limit, offset *int) string {
 	var sb strings.Builder
 	if limit != nil {
-		sb.WriteString(fmt.Sprintf("LIMIT %d", *limit))
+		sb.WriteString("LIMIT ")
+		sb.WriteString(strconv.Itoa(*limit))
 	}
 	if offset != nil {
 		if sb.Len() > 0 {
@@ -42,7 +45,8 @@ func (SQLite) RewriteLimitOffset(limit, offset *int) string {
 		if limit == nil {
 			sb.WriteString("LIMIT -1 ")
 		}
-		sb.WriteString(fmt.Sprintf("OFFSET %d", *offset))
+		sb.WriteString("OFFSET ")
+		sb.WriteString(strconv.Itoa(*offset))
 	}
 	return sb.String()
 }
@@ -55,38 +59,82 @@ func (SQLite) ClassifyError(err error) *runtime.DBError {
 	if stderrors.Is(err, sql.ErrNoRows) {
 		return gcoerr.Wrap(err, gcoerr.CodeNotFound, "record not found")
 	}
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		return gcoerr.Wrap(err, gcoerr.CodeTimeout, "query timeout")
+	}
+	if stderrors.Is(err, driver.ErrBadConn) {
+		return gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
+	}
 
 	msg := err.Error()
 
-	switch {
-	case containsAny(msg, "unique constraint failed", "2067"):
-		e := gcoerr.Wrap(err, gcoerr.CodeUniqueViolation, "unique constraint violated")
-		// SQLite format: "UNIQUE constraint failed: table.column"
-		if idx := strings.Index(msg, "UNIQUE constraint failed:"); idx >= 0 {
-			detail := strings.TrimSpace(msg[idx+len("UNIQUE constraint failed:"):])
-			if detail != "" {
-				e = e.WithMeta("constraint", detail)
-			}
+	// Prefer structured SQLite driver error codes (e.g. modernc.org/sqlite *sqlite.Error).
+	var coder interface{ Code() int }
+	if stderrors.As(err, &coder) {
+		if classified := classifySQLiteCode(err, coder.Code(), msg); classified != nil {
+			return classified
 		}
-		return e
+	}
 
-	case containsAny(msg, "foreign key constraint failed", "787"):
+	switch {
+	case containsAny(msg, "unique constraint failed", "primary key constraint failed"):
+		return wrapSQLiteUnique(err, msg)
+
+	case containsAny(msg, "foreign key constraint failed"):
 		return gcoerr.Wrap(err, gcoerr.CodeForeignKeyViolation, "foreign key constraint violated")
 
-	case containsAny(msg, "not null constraint failed", "1299"):
+	case containsAny(msg, "not null constraint failed"):
 		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
 
-	case containsAny(msg, "check constraint failed", "275"):
+	case containsAny(msg, "check constraint failed"):
 		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
 
-	case containsAny(msg, "database is locked", "database table is locked", "(5)", "(6)"):
+	case containsAny(msg, "database is locked", "database table is locked"):
 		return gcoerr.Wrap(err, gcoerr.CodeDeadlock, "database locked")
 
-	case containsAny(msg, "disk i/o error", "unable to open database", "(10)"):
+	case containsAny(msg, "interrupted"):
+		return gcoerr.Wrap(err, gcoerr.CodeTimeout, "query interrupted")
+
+	case containsAny(msg, "disk i/o error", "unable to open database"):
 		return gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
 	}
 
 	return nil
+}
+
+func classifySQLiteCode(err error, code int, msg string) *runtime.DBError {
+	switch code {
+	case 2067, 1555: // SQLITE_CONSTRAINT_UNIQUE, SQLITE_CONSTRAINT_PRIMARYKEY
+		return wrapSQLiteUnique(err, msg)
+	case 787: // SQLITE_CONSTRAINT_FOREIGNKEY
+		return gcoerr.Wrap(err, gcoerr.CodeForeignKeyViolation, "foreign key constraint violated")
+	case 1299: // SQLITE_CONSTRAINT_NOTNULL
+		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
+	case 275: // SQLITE_CONSTRAINT_CHECK
+		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
+	}
+	switch code & 0xFF {
+	case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+		return gcoerr.Wrap(err, gcoerr.CodeDeadlock, "database locked")
+	case 9: // SQLITE_INTERRUPT
+		return gcoerr.Wrap(err, gcoerr.CodeTimeout, "query interrupted")
+	case 10, 14: // SQLITE_IOERR, SQLITE_CANTOPEN
+		return gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
+	default:
+		return nil
+	}
+}
+
+func wrapSQLiteUnique(err error, msg string) *runtime.DBError {
+	e := gcoerr.Wrap(err, gcoerr.CodeUniqueViolation, "unique constraint violated")
+	// SQLite format: "UNIQUE constraint failed: table.column"
+	if idx := strings.Index(msg, "UNIQUE constraint failed:"); idx >= 0 {
+		detail := strings.TrimSpace(msg[idx+len("UNIQUE constraint failed:"):])
+		if detail != "" {
+			e = e.WithMeta("constraint", detail)
+		}
+	}
+	return e
 }
 
 func (SQLite) TypeMapping(schemaType string, isOptional bool) string {

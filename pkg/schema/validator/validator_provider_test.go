@@ -130,3 +130,18 @@ func TestValidateDBGeneratedArguments(t *testing.T) {
 	requireErrors(t, validateSource(t, base+"model M {\n  id Int @id\n  s String @default(dbgenerated(\"  \"))\n}\n"), "dbgenerated() argument must be a non-empty SQL expression")
 	requireNoErrors(t, validateSource(t, base+"model M {\n  id Int @id\n  s String @default(dbgenerated(\"gen_random_uuid()::text\"))\n}\n"))
 }
+
+func TestValidateTightenedRules(t *testing.T) {
+	requireErrors(t, validateSource(t, datasourceBlock("postgresql", "")+"model M {\n  id String? @id\n}\n"),
+		"@id field cannot be optional")
+	requireErrors(t, validateSource(t, datasourceBlock("postgresql", "")+"model M {\n  id String @id\n  ts DateTime[] @updatedAt\n}\n"),
+		"@updatedAt is only valid on DateTime fields")
+	requireErrors(t, validateSource(t, datasourceBlock("postgresql", "")+"enum Role {\n  ADMIN\n}\nmodel M {\n  id String @id\n  role Role @default(UNKNOWN)\n}\n"),
+		`is not a member of enum Role`)
+	requireErrors(t, validateSource(t, datasourceBlock("postgresql", "")+"model A {\n  id String @id\n}\nmodel B {\n  id String @id\n  aId String\n  a A @relation(fields: [aId], references: [id], onUpdate: SetNull)\n}\n"),
+		"onUpdate: SetNull requires optional relation fields")
+	requireErrors(t, validateSource(t, datasourceBlock("postgresql", "")+"model A {\n  id String @id\n}\nmodel B {\n  id String @id\n  aId String\n  a A @relation(fields: [aId], references: [id], onDelete: SetDefault)\n}\n"),
+		"onDelete: SetDefault requires @default on relation fields")
+	requireErrors(t, validateSource(t, datasourceBlock("mysql", "")+"model M {\n  id String @id\n  email String\n  @@index([email], where: \"email IS NOT NULL\")\n}\n"),
+		"@@index where (partial index) is not supported by mysql")
+}

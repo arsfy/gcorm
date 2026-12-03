@@ -95,6 +95,56 @@ func TestUpdateSetWhere(t *testing.T) {
 	}
 }
 
+func TestReturningBeforeLimitOrdering(t *testing.T) {
+	q, args := New("postgresql").
+		Update("users").
+		Set("active", false).
+		Where("id = ?", 1).
+		Returning("id").
+		Limit(1).
+		Build()
+
+	want := "UPDATE users SET active = $1 WHERE id = $2 LIMIT 1 RETURNING id"
+	if q != want {
+		t.Errorf("SQL = %q, want %q", q, want)
+	}
+	if len(args) != 2 {
+		t.Errorf("len(args) = %d, want 2", len(args))
+	}
+}
+
+func TestWhereGroupAndEmptyIn(t *testing.T) {
+	q, args := New("postgresql").
+		Select("id").
+		From("users").
+		Where("active = ?", true).
+		AndGroup(func(g *Builder) {
+			g.Where("role = ?", "admin").Or("role = ?", "owner")
+		}).
+		AndIn("id").
+		AndNotIn("status").
+		Build()
+
+	want := "SELECT id FROM users WHERE active = $1 AND (role = $2 OR role = $3) AND 1 = 0 AND 1 = 1"
+	if q != want {
+		t.Errorf("SQL = %q, want %q", q, want)
+	}
+	wantArgs := []any{true, "admin", "owner"}
+	if !reflect.DeepEqual(args, wantArgs) {
+		t.Errorf("args = %v, want %v", args, wantArgs)
+	}
+}
+
+func TestBuildDefensiveArgsCopy(t *testing.T) {
+	b := New("postgresql").Select("*").From("users").Where("id = ?", 1)
+	_, args1 := b.Build()
+	args1[0] = 999
+	_, args2 := b.Build()
+	if args2[0] != 1 {
+		t.Fatalf("mutating returned args corrupted builder: got %v, want 1", args2[0])
+	}
+}
+
 // ---------------------------------------------------------------------------
 // DELETE with WHERE
 // ---------------------------------------------------------------------------

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/arsfy/gcorm/pkg/runtime"
 )
 
 // Level represents the severity of a log message.
@@ -123,7 +125,11 @@ func WithArgs(enable bool) StdOption {
 }
 
 // NewStdLogger creates a StdLogger that delegates to the given slog.Logger.
+// If logger is nil, slog.Default() is used.
 func NewStdLogger(logger *slog.Logger, opts ...StdOption) *StdLogger {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	l := &StdLogger{
 		logger:        logger,
 		level:         LevelDebug,
@@ -153,16 +159,12 @@ func levelToSlog(l Level) slog.Level {
 
 // Log implements the Logger interface.
 func (l *StdLogger) Log(ctx context.Context, level Level, msg string, attrs ...Attr) {
-	if level < l.level {
+	if l == nil || l.logger == nil || level < l.level {
 		return
 	}
 	slogAttrs := make([]slog.Attr, 0, len(attrs))
 	for _, a := range attrs {
 		slogAttrs = append(slogAttrs, slog.Any(a.Key, a.Value))
-	}
-	args := make([]any, len(slogAttrs))
-	for i, a := range slogAttrs {
-		args[i] = a
 	}
 	l.logger.LogAttrs(ctx, levelToSlog(level), msg, slogAttrs...)
 }
@@ -217,3 +219,38 @@ func (l *StdLogger) LogTx(ctx context.Context, event TxEvent) {
 
 	l.Log(ctx, level, "transaction", attrs...)
 }
+
+// RuntimeAdapter adapts a structured logging.Logger so it can be passed to
+// runtime.WithLogger.
+type RuntimeAdapter struct {
+	Logger Logger
+}
+
+// AsRuntimeLogger wraps l as a runtime.Logger. If l is nil, NopLogger is used.
+func AsRuntimeLogger(l Logger) runtime.Logger {
+	if l == nil {
+		l = NopLogger{}
+	}
+	return RuntimeAdapter{Logger: l}
+}
+
+// Log implements runtime.Logger by converting alternating key/value pairs into
+// structured logging.Attr values.
+func (a RuntimeAdapter) Log(ctx context.Context, level runtime.LogLevel, msg string, args ...any) {
+	if a.Logger == nil {
+		return
+	}
+	attrs := make([]Attr, 0, (len(args)+1)/2)
+	for i := 0; i < len(args); {
+		if k, ok := args[i].(string); ok && i+1 < len(args) {
+			attrs = append(attrs, Attr{Key: k, Value: args[i+1]})
+			i += 2
+			continue
+		}
+		attrs = append(attrs, Attr{Key: fmt.Sprintf("arg%d", i), Value: args[i]})
+		i++
+	}
+	a.Logger.Log(ctx, Level(level), msg, attrs...)
+}
+
+var _ runtime.Logger = RuntimeAdapter{}

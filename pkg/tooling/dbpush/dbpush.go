@@ -1250,6 +1250,12 @@ func introspectSQLiteWithTarget(ctx context.Context, db sqlRunner, targetSchema 
 		return nil, err
 	}
 
+	if targetSchema != nil && len(targetSchema.Enums) > 0 {
+		// SQLite has no native enum catalog; enum columns are stored as TEXT.
+		// Carry target enums onto the live schema so db push stays idempotent.
+		schema.Enums = append(schema.Enums, targetSchema.Enums...)
+	}
+
 	appendSortedModels(schema, models)
 	return schema, nil
 }
@@ -1614,8 +1620,22 @@ func loadSQLiteColumns(ctx context.Context, db sqlRunner, models map[string]*ir.
 					IsOptional: notNull == 0 && pk == 0,
 					IsID:       pk > 0,
 				}
+				if targetField != nil && targetField.Type == ir.FieldKindEnum && sqliteTypeCompatibleWithTarget(dataType, targetField) {
+					field.Type = ir.FieldKindEnum
+					field.EnumType = targetField.EnumType
+					field.ScalarType = ""
+				} else if targetField == nil && field.ScalarType == "Int" && defaultValue.Valid {
+					lowerDef := strings.ToLower(trimDefaultParens(strings.TrimSpace(defaultValue.String)))
+					if lowerDef == "true" || lowerDef == "false" {
+						field.ScalarType = "Boolean"
+					}
+				}
 				applySQLiteNativeType(field, dataType, targetField)
 				field.Default = sqliteDefaultValueForScalar(defaultValue.String, field.ScalarType)
+				if field.Type == ir.FieldKindEnum && field.Default != nil && field.Default.IsString {
+					field.Default.Value = resolveTargetEnumMemberName(targetSchema, field.EnumType, field.Default.Value)
+					field.Default.IsString = false
+				}
 				if pk > 0 && autoIncrementColumns[columnName] {
 					field.Default = &ir.DefaultValue{IsFunction: true, FuncName: "autoincrement"}
 				}
@@ -2314,6 +2334,11 @@ func sqliteTypeCompatibleWithTarget(dataType string, targetField *ir.Field) bool
 	if targetField.IsList {
 		return strings.Contains(upperType, "TEXT")
 	}
+	if targetField.Type == ir.FieldKindEnum {
+		return strings.Contains(upperType, "TEXT") ||
+			strings.Contains(upperType, "CHAR") ||
+			strings.Contains(upperType, "CLOB")
+	}
 
 	switch targetField.ScalarType {
 	case "String", "Decimal", "DateTime", "Json", "UUID":
@@ -2340,6 +2365,23 @@ func sqliteTypeCompatibleWithTarget(dataType string, targetField *ir.Field) bool
 
 func sqliteDefaultValue(def string) *ir.DefaultValue {
 	return sqliteDefaultValueForScalar(def, "")
+}
+
+func resolveTargetEnumMemberName(target *ir.Schema, enumName, dbVal string) string {
+	if target == nil {
+		return dbVal
+	}
+	for _, e := range target.Enums {
+		if e.Name != enumName {
+			continue
+		}
+		for _, v := range e.Values {
+			if v.DBName == dbVal || v.Name == dbVal {
+				return v.Name
+			}
+		}
+	}
+	return dbVal
 }
 
 func sqliteDefaultValueForScalar(def, scalarType string) *ir.DefaultValue {

@@ -358,11 +358,11 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 		{"sqlite", func(c *client.Client) error {
 			_, err := c.Account.UpdateOne(ctx, query.Account.Tenant.Equals("t1"), query.Account.Note.Set("n"))
 			return err
-		}, "UPDATE \"accounts\" SET \"note\" = ? WHERE rowid IN (SELECT rowid FROM \"accounts\" WHERE \"tenant\" = ? LIMIT 1)"},
+		}, "UPDATE \"accounts\" SET \"note\" = ? WHERE \"id\" IN (SELECT \"id\" FROM \"accounts\" WHERE \"tenant\" = ? LIMIT 1) RETURNING \"id\","},
 		{"sqlite", func(c *client.Client) error {
 			_, err := c.Event.DeleteOne(ctx, query.Event.Name.Equals("dup"))
 			return err
-		}, "DELETE FROM \"events\" WHERE rowid IN (SELECT rowid FROM \"events\" WHERE \"name\" = ? LIMIT 1)"},
+		}, "DELETE FROM \"events\" WHERE rowid IN (SELECT rowid FROM \"events\" WHERE \"name\" = ? LIMIT 1) RETURNING \"name\", \"n\""},
 	}
 	for _, tt := range tests {
 		c := openFeatureClient(t, tt.dialect)
@@ -373,7 +373,7 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 		if len(stmts) != 1 || !strings.HasPrefix(stmts[0].query, tt.wantPrefix) {
 			t.Fatalf("%s: statements = %#v\nwant prefix %q", tt.dialect, stmts, tt.wantPrefix)
 		}
-		if tt.dialect != "postgresql" && stmts[0].query != tt.wantPrefix {
+		if tt.dialect == "mysql" && stmts[0].query != tt.wantPrefix {
 			t.Fatalf("%s: query = %q, want %q", tt.dialect, stmts[0].query, tt.wantPrefix)
 		}
 	}
@@ -504,18 +504,19 @@ func TestGeneratedColumnsAreNotWritable(t *testing.T) {
 func TestCreateOneGeneratesCUIDWhenOmitted(t *testing.T) {
 	ctx := context.Background()
 	c := openFeatureClient(t, "sqlite")
-	if _, err := c.Account.Create().Set(query.Account.Tenant.Set("t"), query.Account.Email.Set("e")).Do(ctx); err != nil {
-		t.Fatal(err)
+	if _, err := c.Account.Create().Set(query.Account.Tenant.Set("t"), query.Account.Email.Set("e")).Do(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("CreateOne on empty capture rows error = %v, want sql.ErrNoRows", err)
 	}
 	stmt := captured()[0]
-	if stmt.query != "INSERT INTO \"accounts\" (\"tenant\", \"email\", \"code\") VALUES (?, ?, ?)" {
-		t.Fatalf("query = %q", stmt.query)
+	wantPrefix := "INSERT INTO \"accounts\" (\"tenant\", \"email\", \"code\") VALUES (?, ?, ?) RETURNING \"id\","
+	if !strings.HasPrefix(stmt.query, wantPrefix) {
+		t.Fatalf("query = %q, want prefix %q", stmt.query, wantPrefix)
 	}
 	assertCUID(t, stmt.args[2])
 
 	resetCapture()
-	if _, err := c.Account.CreateOne(ctx, query.Account.Code.Set("mine"), query.Account.Tenant.Set("t")); err != nil {
-		t.Fatal(err)
+	if _, err := c.Account.CreateOne(ctx, query.Account.Code.Set("mine"), query.Account.Tenant.Set("t")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("CreateOne with explicit code error = %v, want sql.ErrNoRows", err)
 	}
 	if stmt := captured()[0]; len(stmt.args) != 2 || stmt.args[0] != "mine" {
 		t.Fatalf("explicit code must be kept: %#v", stmt)

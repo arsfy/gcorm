@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"text/template"
 	"unicode"
 
@@ -272,6 +273,7 @@ func (g *Generator) generateClient() (*GeneratedFile, error) {
 	content, err := g.renderTemplate("client", clientTmpl, map[string]any{
 		"Package":    g.pkg,
 		"Models":     models,
+		"Includes":   buildModelIncludes(g.schema),
 		"BaseImport": g.baseImportPath(),
 		"Dialect":    g.dialect,
 	})
@@ -284,8 +286,120 @@ func (g *Generator) generateClient() (*GeneratedFile, error) {
 	}, nil
 }
 
-func (g *Generator) renderTemplate(name, tmplSrc string, data any) ([]byte, error) {
-	funcMap := template.FuncMap{
+type includeSpec struct {
+	RelationName   string
+	GoField        string
+	RemoteModel    string
+	LocalGoField   string
+	LocalOptional  bool
+	RemoteCol      string
+	RemoteGoField  string
+	RemoteOptional bool
+	IsList         bool
+}
+
+func isComparableKeyField(f *ir.Field) bool {
+	if f == nil || f.IsList || f.Type == ir.FieldKindRelation {
+		return false
+	}
+	if f.Type == ir.FieldKindScalar && (f.ScalarType == "Bytes" || f.ScalarType == "Json") {
+		return false
+	}
+	return true
+}
+
+func buildModelIncludes(schema *ir.Schema) map[string][]includeSpec {
+	result := make(map[string][]includeSpec, len(schema.Models))
+	if schema == nil {
+		return result
+	}
+	modelByName := make(map[string]*ir.Model, len(schema.Models))
+	for _, m := range schema.Models {
+		modelByName[m.Name] = m
+	}
+
+	fieldByName := func(m *ir.Model, name string) *ir.Field {
+		for _, f := range m.ScalarFields() {
+			if f.Name == name {
+				return f
+			}
+		}
+		return nil
+	}
+
+	for _, m := range schema.Models {
+		var specs []includeSpec
+		for _, f := range m.Fields {
+			if f.Type != ir.FieldKindRelation {
+				continue
+			}
+			target := modelByName[f.ModelType]
+			if target == nil {
+				continue
+			}
+
+			// Case 1: Owning side — m declares @relation(fields: [local], references: [remote]).
+			var owned *ir.Relation
+			for _, rel := range m.Relations {
+				if rel.Field != nil && rel.Field.Name == f.Name && len(rel.Fields) == 1 && len(rel.References) == 1 {
+					owned = rel
+					break
+				}
+			}
+			if owned != nil {
+				localF := fieldByName(m, owned.Fields[0])
+				remoteF := fieldByName(target, owned.References[0])
+				if isComparableKeyField(localF) && isComparableKeyField(remoteF) {
+					specs = append(specs, includeSpec{
+						RelationName:   f.Name,
+						GoField:        toUpperFirst(f.Name),
+						RemoteModel:    target.Name,
+						LocalGoField:   toUpperFirst(localF.Name),
+						LocalOptional:  localF.IsOptional,
+						RemoteCol:      columnName(remoteF),
+						RemoteGoField:  toUpperFirst(remoteF.Name),
+						RemoteOptional: remoteF.IsOptional,
+						IsList:         f.IsList,
+					})
+				}
+				continue
+			}
+
+			// Case 2: Inverse side — target declares @relation pointing to m.
+			var inverseMatches []*ir.Relation
+			for _, rel := range target.Relations {
+				if rel.ToModel == m.Name && len(rel.Fields) == 1 && len(rel.References) == 1 {
+					inverseMatches = append(inverseMatches, rel)
+				}
+			}
+			if len(inverseMatches) == 1 {
+				inv := inverseMatches[0]
+				localF := fieldByName(m, inv.References[0])
+				remoteF := fieldByName(target, inv.Fields[0])
+				if isComparableKeyField(localF) && isComparableKeyField(remoteF) {
+					specs = append(specs, includeSpec{
+						RelationName:   f.Name,
+						GoField:        toUpperFirst(f.Name),
+						RemoteModel:    target.Name,
+						LocalGoField:   toUpperFirst(localF.Name),
+						LocalOptional:  localF.IsOptional,
+						RemoteCol:      columnName(remoteF),
+						RemoteGoField:  toUpperFirst(remoteF.Name),
+						RemoteOptional: remoteF.IsOptional,
+						IsList:         f.IsList,
+					})
+				}
+			}
+		}
+		if len(specs) > 0 {
+			result[m.Name] = specs
+		}
+	}
+	return result
+}
+
+var (
+	baseFuncMap = template.FuncMap{
 		"goType":            goTypeForField,
 		"queryGoType":       queryGoTypeForField,
 		"setGoType":         setGoTypeForField,
@@ -298,9 +412,7 @@ func (g *Generator) renderTemplate(name, tmplSrc string, data any) ([]byte, erro
 		"quote":             func(s string) string { return fmt.Sprintf("%q", s) },
 		"quoteTagValue":     func(s string) string { return strings.ReplaceAll(fmt.Sprintf("%q", s), "`", `\x60`) },
 		"tableName":         func(m *ir.Model) string { return m.TableName() },
-		"quotedTableName":   func(m *ir.Model) string { return quotedGeneratedTable(g.schema.Datasource, m) },
 		"columnCSV":         columnCSV,
-		"quotedColumnCSV":   func(m *ir.Model) string { return quotedColumnCSV(g.schema.Datasource, m) },
 		"scanFields":        scanFieldsStr,
 		"columnName":        columnName,
 		"isNumeric":         isNumericField,
@@ -316,6 +428,11 @@ func (g *Generator) renderTemplate(name, tmplSrc string, data any) ([]byte, erro
 		"listFields":        listFields,
 		"cuidFields":        cuidFields,
 		"isCUID":            isCUIDField,
+		"updatedAtFields":   updatedAtFields,
+		"isUpdatedAt":       isUpdatedAtField,
+		"hasAutoFillFields": hasAutoFillFields,
+		"singlePKField":     singlePKField,
+		"isIntScalar":       isIntScalar,
 		"hasDBDefault":      hasDBDefault,
 		"createInputGoType": createInputGoType,
 		"scanDests":         scanDestsStr,
@@ -323,12 +440,65 @@ func (g *Generator) renderTemplate(name, tmplSrc string, data any) ([]byte, erro
 		"enumDBValue":       enumDBValue,
 	}
 
-	tmpl, err := template.New(name).Funcs(funcMap).Parse(tmplSrc)
+	defaultEnumsTmplSrc  = enumsTmpl
+	defaultModelsTmplSrc = modelsTmpl
+	defaultQueryTmplSrc  = queryTmpl
+	defaultClientTmplSrc = clientTmpl
+
+	tmplCacheOnce sync.Once
+	tmplCache     map[string]*template.Template
+	tmplCacheErr  error
+)
+
+func getBuiltinTemplate(tmplSrc string) (*template.Template, bool, error) {
+	if tmplSrc != defaultEnumsTmplSrc && tmplSrc != defaultModelsTmplSrc && tmplSrc != defaultQueryTmplSrc && tmplSrc != defaultClientTmplSrc {
+		return nil, false, nil
+	}
+	tmplCacheOnce.Do(func() {
+		tmplCache = make(map[string]*template.Template, 4)
+		for _, entry := range []struct {
+			name string
+			src  string
+		}{
+			{"enums", defaultEnumsTmplSrc},
+			{"models", defaultModelsTmplSrc},
+			{"query", defaultQueryTmplSrc},
+			{"client", defaultClientTmplSrc},
+		} {
+			t, err := template.New(entry.name).Funcs(baseFuncMap).Parse(entry.src)
+			if err != nil {
+				tmplCacheErr = fmt.Errorf("parse template %s: %w", entry.name, err)
+				return
+			}
+			tmplCache[entry.src] = t
+		}
+	})
+	if tmplCacheErr != nil {
+		return nil, true, tmplCacheErr
+	}
+	return tmplCache[tmplSrc], true, nil
+}
+
+func (g *Generator) renderTemplate(name, tmplSrc string, data any) ([]byte, error) {
+	tmpl, cached, err := getBuiltinTemplate(tmplSrc)
 	if err != nil {
-		return nil, fmt.Errorf("parse template %s: %w", name, err)
+		return nil, err
+	}
+	if !cached {
+		funcMap := make(template.FuncMap, len(baseFuncMap)+2)
+		for k, v := range baseFuncMap {
+			funcMap[k] = v
+		}
+		funcMap["quotedTableName"] = func(m *ir.Model) string { return quotedGeneratedTable(g.schema.Datasource, m) }
+		funcMap["quotedColumnCSV"] = func(m *ir.Model) string { return quotedColumnCSV(g.schema.Datasource, m) }
+		tmpl, err = template.New(name).Funcs(funcMap).Parse(tmplSrc)
+		if err != nil {
+			return nil, fmt.Errorf("parse template %s: %w", name, err)
+		}
 	}
 
 	var buf bytes.Buffer
+	buf.Grow(len(tmplSrc))
 	if err := tmpl.Execute(&buf, data); err != nil {
 		return nil, fmt.Errorf("execute template %s: %w", name, err)
 	}
@@ -620,9 +790,22 @@ func isNumericField(f *ir.Field) bool {
 
 // uniqueFields returns fields that are ID or unique.
 func uniqueFields(m *ir.Model) []*ir.Field {
+	inComposite := make(map[string]bool)
+	if m.PrimaryKey != nil {
+		for _, f := range m.PrimaryKey.Fields {
+			inComposite[f] = true
+		}
+	}
+	for _, idx := range m.Indexes {
+		if idx.IsUnique {
+			for _, f := range idx.Fields {
+				inComposite[f] = true
+			}
+		}
+	}
 	var result []*ir.Field
 	for _, f := range m.ScalarFields() {
-		if f.IsID || f.IsUnique {
+		if f.IsID || f.IsUnique || inComposite[f.Name] {
 			result = append(result, f)
 		}
 	}
@@ -711,6 +894,46 @@ func isCUIDField(f *ir.Field) bool {
 	return f != nil && f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "cuid"
 }
 
+// isUpdatedAtField reports whether the field is annotated with @updatedAt.
+func isUpdatedAtField(f *ir.Field) bool {
+	return f != nil && f.IsUpdatedAt && !f.IsGenerated
+}
+
+// updatedAtFields returns writable @updatedAt fields of a model.
+func updatedAtFields(m *ir.Model) []*ir.Field {
+	var out []*ir.Field
+	for _, f := range writableFields(m) {
+		if isUpdatedAtField(f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// hasAutoFillFields reports whether a model has client-managed cuid() or @updatedAt fields.
+func hasAutoFillFields(m *ir.Model) bool {
+	return len(cuidFields(m)) > 0 || len(updatedAtFields(m)) > 0
+}
+
+// singlePKField returns the model's primary key field when it has a single-column PK.
+func singlePKField(m *ir.Model) *ir.Field {
+	if m.PrimaryKey == nil || len(m.PrimaryKey.Fields) != 1 {
+		return nil
+	}
+	name := m.PrimaryKey.Fields[0]
+	for _, f := range m.ScalarFields() {
+		if f.Name == name {
+			return f
+		}
+	}
+	return nil
+}
+
+// isIntScalar reports whether f is an integer scalar suitable for LastInsertId.
+func isIntScalar(f *ir.Field) bool {
+	return f != nil && f.Type == ir.FieldKindScalar && (f.ScalarType == "Int" || f.ScalarType == "SmallInt" || f.ScalarType == "BigInt")
+}
+
 // hasDBDefault reports whether the database fills the column when it is
 // omitted: any @default except cuid() (which is generated client-side).
 func hasDBDefault(f *ir.Field) bool {
@@ -718,10 +941,10 @@ func hasDBDefault(f *ir.Field) bool {
 }
 
 // createInputGoType returns the CreateInput field type. Fields with a database
-// default use a pointer so nil means "use the column DEFAULT".
+// default or @updatedAt use a pointer so nil means "use the default / current time".
 func createInputGoType(f *ir.Field) string {
 	t := queryGoTypeForField(f)
-	if hasDBDefault(f) && !strings.HasPrefix(t, "*") {
+	if (hasDBDefault(f) || isUpdatedAtField(f)) && !strings.HasPrefix(t, "*") {
 		return "*" + t
 	}
 	return t

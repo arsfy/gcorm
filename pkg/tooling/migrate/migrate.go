@@ -2,6 +2,7 @@
 package migrate
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -54,7 +55,7 @@ type MigrationRecord struct {
 // Run executes the migrate subcommand.
 func Run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("missing migrate subcommand (diff, dev, deploy, resolve, init-sql)")
+		return fmt.Errorf("missing migrate subcommand (diff, dev, deploy, status, resolve, init-sql)")
 	}
 
 	switch args[0] {
@@ -66,6 +67,8 @@ func Run(args []string) error {
 		return runDev(args[1:])
 	case "deploy":
 		return runDeploy(args[1:])
+	case "status":
+		return runStatus(args[1:])
 	case "resolve":
 		return runResolve(args[1:])
 	default:
@@ -300,6 +303,8 @@ func runDev(args []string) error {
 	migrationDir := "migrations"
 	schemaPath := ""
 	configPath := ""
+	connURL := ""
+	provider := ""
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -323,6 +328,16 @@ func runDev(args []string) error {
 				configPath = args[i+1]
 				i++
 			}
+		case "--url":
+			if i+1 < len(args) {
+				connURL = args[i+1]
+				i++
+			}
+		case "--provider":
+			if i+1 < len(args) {
+				provider = args[i+1]
+				i++
+			}
 		}
 	}
 
@@ -339,17 +354,58 @@ func runDev(args []string) error {
 		return err
 	}
 
-	fmt.Println("Would apply migration to dev database.")
-	fmt.Println("Note: actual database execution requires a driver connection.")
+	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if !ok {
+		fmt.Println("No database URL configured; generated migration without applying.")
+		return nil
+	}
+	db, dialect, err := openMigrateDB(resolvedProvider, resolvedURL)
+	if err != nil {
+		return fmt.Errorf("connect dev database: %w", err)
+	}
+	defer db.Close()
+
+	res, err := Deploy(context.Background(), db, dialect, migrationDir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Applied %d migration(s) to dev database (%d skipped).\n", len(res.Applied), len(res.Skipped))
 	return nil
 }
 
 func runDeploy(args []string) error {
 	migrationDir := "migrations"
+	schemaPath := ""
+	configPath := ""
+	connURL := ""
+	provider := ""
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--dir" && i+1 < len(args) {
-			migrationDir = args[i+1]
-			i++
+		switch args[i] {
+		case "--dir":
+			if i+1 < len(args) {
+				migrationDir = args[i+1]
+				i++
+			}
+		case "--schema":
+			if i+1 < len(args) {
+				schemaPath = args[i+1]
+				i++
+			}
+		case "--config":
+			if i+1 < len(args) {
+				configPath = args[i+1]
+				i++
+			}
+		case "--url":
+			if i+1 < len(args) {
+				connURL = args[i+1]
+				i++
+			}
+		case "--provider":
+			if i+1 < len(args) {
+				provider = args[i+1]
+				i++
+			}
 		}
 	}
 
@@ -360,6 +416,29 @@ func runDeploy(args []string) error {
 			return nil
 		}
 		return err
+	}
+
+	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if ok {
+		db, dialect, err := openMigrateDB(resolvedProvider, resolvedURL)
+		if err != nil {
+			return fmt.Errorf("connect database: %w", err)
+		}
+		defer db.Close()
+
+		res, err := Deploy(context.Background(), db, dialect, migrationDir)
+		if err != nil {
+			return err
+		}
+		for _, id := range res.Applied {
+			fmt.Printf("  applied  %s\n", id)
+		}
+		if len(res.Applied) == 0 {
+			fmt.Printf("No pending migrations (%d already applied).\n", len(res.Skipped))
+		} else {
+			fmt.Printf("Applied %d migration(s) (%d already applied).\n", len(res.Applied), len(res.Skipped))
+		}
+		return nil
 	}
 
 	count := 0
@@ -378,7 +457,67 @@ func runDeploy(args []string) error {
 	if count == 0 {
 		fmt.Println("No pending migrations.")
 	} else {
-		fmt.Printf("Found %d migration(s). Apply requires database connection.\n", count)
+		fmt.Printf("Found %d migration(s). Pass --url or configure datasource URL to apply.\n", count)
+	}
+	return nil
+}
+
+func runStatus(args []string) error {
+	migrationDir := "migrations"
+	schemaPath := ""
+	configPath := ""
+	connURL := ""
+	provider := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--dir":
+			if i+1 < len(args) {
+				migrationDir = args[i+1]
+				i++
+			}
+		case "--schema":
+			if i+1 < len(args) {
+				schemaPath = args[i+1]
+				i++
+			}
+		case "--config":
+			if i+1 < len(args) {
+				configPath = args[i+1]
+				i++
+			}
+		case "--url":
+			if i+1 < len(args) {
+				connURL = args[i+1]
+				i++
+			}
+		case "--provider":
+			if i+1 < len(args) {
+				provider = args[i+1]
+				i++
+			}
+		}
+	}
+
+	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if !ok {
+		return fmt.Errorf("migrate status requires a database connection (--url or schema datasource)")
+	}
+	db, dialect, err := openMigrateDB(resolvedProvider, resolvedURL)
+	if err != nil {
+		return fmt.Errorf("connect database: %w", err)
+	}
+	defer db.Close()
+
+	statuses, err := Status(context.Background(), db, dialect, migrationDir)
+	if err != nil {
+		return err
+	}
+	if len(statuses) == 0 {
+		fmt.Println("No migrations found.")
+		return nil
+	}
+	for _, st := range statuses {
+		fmt.Printf("  %-18s %s\n", st.State, st.ID)
 	}
 	return nil
 }
@@ -387,6 +526,10 @@ func runResolve(args []string) error {
 	migrationDir := "migrations"
 	action := ""
 	migrationId := ""
+	schemaPath := ""
+	configPath := ""
+	connURL := ""
+	provider := ""
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -407,11 +550,31 @@ func runResolve(args []string) error {
 				migrationDir = args[i+1]
 				i++
 			}
+		case "--schema":
+			if i+1 < len(args) {
+				schemaPath = args[i+1]
+				i++
+			}
+		case "--config":
+			if i+1 < len(args) {
+				configPath = args[i+1]
+				i++
+			}
+		case "--url":
+			if i+1 < len(args) {
+				connURL = args[i+1]
+				i++
+			}
+		case "--provider":
+			if i+1 < len(args) {
+				provider = args[i+1]
+				i++
+			}
 		}
 	}
 
 	if action == "" || migrationId == "" {
-		return fmt.Errorf("usage: gco migrate resolve --applied|--rolled-back <migration_id> [--dir <path>]")
+		return fmt.Errorf("usage: gco migrate resolve --applied|--rolled-back <migration_id> [--dir <path>] [--url <url>]")
 	}
 
 	migPath := filepath.Join(migrationDir, migrationId)
@@ -419,8 +582,23 @@ func runResolve(args []string) error {
 		return fmt.Errorf("migration %q not found in %s", migrationId, migrationDir)
 	}
 
+	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if ok {
+		db, dialect, err := openMigrateDB(resolvedProvider, resolvedURL)
+		if err != nil {
+			return fmt.Errorf("connect database: %w", err)
+		}
+		defer db.Close()
+
+		if err := Resolve(context.Background(), db, dialect, migrationDir, migrationId, action); err != nil {
+			return err
+		}
+		fmt.Printf("Resolved migration %s as %s in database.\n", migrationId, action)
+		return nil
+	}
+
 	fmt.Printf("Resolved migration %s as %s\n", migrationId, action)
-	fmt.Println("Note: metadata update requires database connection.")
+	fmt.Println("Note: pass --url or configure datasource URL to persist metadata in database.")
 	return nil
 }
 

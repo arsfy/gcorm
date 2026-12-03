@@ -373,8 +373,8 @@ func compareField(cs *Changeset, model string, of, nf *ir.Field) {
 	if generated {
 		return
 	}
-	od := databaseDefaultSignature(of.Default)
-	nd := databaseDefaultSignature(nf.Default)
+	od := fieldDefaultSignature(of)
+	nd := fieldDefaultSignature(nf)
 	if od != nd && !equivalentJSONDefaults(of, nf) {
 		cs.add(Change{
 			Type: AlterDefault, Model: model, Field: columnName(nf),
@@ -413,6 +413,18 @@ func databaseDefaultSignature(d *ir.DefaultValue) string {
 		return ""
 	}
 	return formatDefault(d)
+}
+
+// fieldDefaultSignature returns the effective database default signature for f,
+// treating @updatedAt fields without an explicit @default as defaulting to now().
+func fieldDefaultSignature(f *ir.Field) string {
+	if f == nil {
+		return ""
+	}
+	if f.Default == nil && f.IsUpdatedAt && !f.IsGenerated {
+		return "now()"
+	}
+	return databaseDefaultSignature(f.Default)
 }
 
 func isCUIDDefault(d *ir.DefaultValue) bool {

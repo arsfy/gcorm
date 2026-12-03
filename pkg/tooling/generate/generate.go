@@ -52,6 +52,7 @@ func flagValue(args []string, i *int, name, value string, hasValue bool) (string
 func Run(args []string) error {
 	schemaPath := ""
 	configPath := ""
+	outputOverride := ""
 	dryRun := false
 
 	for i := 0; i < len(args); i++ {
@@ -69,6 +70,12 @@ func Run(args []string) error {
 				return err
 			}
 			configPath = v
+		case "--output", "-output":
+			v, err := flagValue(args, &i, name, value, hasValue)
+			if err != nil {
+				return err
+			}
+			outputOverride = v
 		case "--dry-run", "-dry-run":
 			if hasValue {
 				return fmt.Errorf("flag %s does not take a value", name)
@@ -144,6 +151,14 @@ func Run(args []string) error {
 			fmt.Fprintf(os.Stderr, "  %v\n", e)
 		}
 		return fmt.Errorf("schema validation failed with %d error(s)", len(result.Validation.Errors))
+	}
+
+	if outputOverride != "" {
+		if len(result.Schema.Generators) == 0 {
+			result.Schema.Generators = []*ir.Generator{{Name: "client", Provider: "gco-go", Output: outputOverride}}
+		} else {
+			result.Schema.Generators[0].Output = outputOverride
+		}
 	}
 
 	// Generate code.

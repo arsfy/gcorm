@@ -1,9 +1,11 @@
 package dialect
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	stderrors "errors"
-	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/arsfy/gcorm/pkg/runtime"
@@ -15,7 +17,7 @@ type PostgreSQL struct{}
 
 func (PostgreSQL) Name() string { return "postgresql" }
 
-func (PostgreSQL) Placeholder(n int) string { return fmt.Sprintf("$%d", n) }
+func (PostgreSQL) Placeholder(n int) string { return "$" + strconv.Itoa(n) }
 
 func (PostgreSQL) QuoteIdent(parts ...string) string {
 	quoted := make([]string, len(parts))
@@ -32,13 +34,15 @@ func (PostgreSQL) SupportsSchemas() bool { return true }
 func (PostgreSQL) RewriteLimitOffset(limit, offset *int) string {
 	var sb strings.Builder
 	if limit != nil {
-		sb.WriteString(fmt.Sprintf("LIMIT %d", *limit))
+		sb.WriteString("LIMIT ")
+		sb.WriteString(strconv.Itoa(*limit))
 	}
 	if offset != nil {
 		if sb.Len() > 0 {
 			sb.WriteByte(' ')
 		}
-		sb.WriteString(fmt.Sprintf("OFFSET %d", *offset))
+		sb.WriteString("OFFSET ")
+		sb.WriteString(strconv.Itoa(*offset))
 	}
 	return sb.String()
 }
@@ -54,6 +58,12 @@ func (PostgreSQL) ClassifyError(err error) *runtime.DBError {
 
 	if stderrors.Is(err, sql.ErrNoRows) {
 		return gcoerr.Wrap(err, gcoerr.CodeNotFound, "record not found")
+	}
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		return gcoerr.Wrap(err, gcoerr.CodeTimeout, "query timeout")
+	}
+	if stderrors.Is(err, driver.ErrBadConn) {
+		return gcoerr.Wrap(err, gcoerr.CodeConnectionError, "connection error")
 	}
 
 	if details, ok := postgresErrorDetailsFromDriver(err); ok {

@@ -1517,9 +1517,16 @@ func (g DDLGenerator) columnDefInternal(model *ir.Model, f *ir.Field, allowInlin
 
 // hasDatabaseDefault reports whether the column carries a DEFAULT clause.
 // Identity columns, client-generated cuid() values, and generated columns
-// have none.
+// have none. @updatedAt fields default to the dialect's current timestamp so
+// raw inserts satisfy NOT NULL constraints.
 func (g DDLGenerator) hasDatabaseDefault(f *ir.Field) bool {
-	return f != nil && f.Default != nil && !f.IsGenerated && !g.isAutoIncrementField(f) && !isCUIDDefault(f.Default)
+	if f == nil || f.IsGenerated || g.isAutoIncrementField(f) {
+		return false
+	}
+	if f.Default != nil {
+		return !isCUIDDefault(f.Default)
+	}
+	return f.IsUpdatedAt
 }
 
 // generatedColumnExpr returns the expression of a generated column.
@@ -1669,7 +1676,13 @@ func enumValueDBLabel(schema *ir.Schema, enumName, value string) string {
 }
 
 func (g DDLGenerator) defaultExprForField(f *ir.Field) string {
-	if f == nil || f.Default == nil {
+	if f == nil {
+		return "''"
+	}
+	if f.Default == nil {
+		if f.IsUpdatedAt {
+			return g.functionDefaultExpr("now", nil)
+		}
 		return "''"
 	}
 	d := f.Default

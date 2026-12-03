@@ -250,20 +250,13 @@ func ({{.Model.Name}}Query) Cursor(field string, value any) {{.Model.Name}}Where
 
 {{range $field := .Model.Fields}}
 {{- if ne $field.Type 2}}
-// {{upper $field.Name}}Field provides query operations for the {{$field.Name}} field.
 type {{lower $.Model.Name}}{{upper $field.Name}}Field struct{}
-
-// Equals creates an equality condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Equals(v {{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "=", Value: v}
 }
-
-// Not creates a not-equal condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Not(v {{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "!=", Value: v}
 }
-
-// In creates an IN condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) In(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	iVals := make([]any, len(vals))
 	for i, v := range vals {
@@ -271,8 +264,6 @@ func ({{lower $.Model.Name}}{{upper $field.Name}}Field) In(vals ...{{queryGoType
 	}
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IN", Value: iVals}
 }
-
-// NotIn creates a NOT IN condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) NotIn(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	iVals := make([]any, len(vals))
 	for i, v := range vals {
@@ -280,87 +271,55 @@ func ({{lower $.Model.Name}}{{upper $field.Name}}Field) NotIn(vals ...{{queryGoT
 	}
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "NOT IN", Value: iVals}
 }
-
 {{- if or (eq $field.ScalarType "Int") (eq $field.ScalarType "SmallInt") (eq $field.ScalarType "BigInt") (eq $field.ScalarType "Float") (eq $field.ScalarType "Decimal") (eq $field.ScalarType "DateTime")}}
-
-// Lt creates a less-than condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Lt(v {{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "<", Value: v}
 }
-
-// Lte creates a less-than-or-equal condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Lte(v {{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "<=", Value: v}
 }
-
-// Gt creates a greater-than condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Gt(v {{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: ">", Value: v}
 }
-
-// Gte creates a greater-than-or-equal condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Gte(v {{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: ">=", Value: v}
 }
-{{end}}
-
+{{- end}}
 {{- if eq $field.ScalarType "String"}}
-
-// Contains creates a LIKE '%v%' condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Contains(v string) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "CONTAINS", Value: v}
 }
-
-// StartsWith creates a LIKE 'v%' condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) StartsWith(v string) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "STARTS_WITH", Value: v}
 }
-
-// EndsWith creates a LIKE '%v' condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) EndsWith(v string) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "ENDS_WITH", Value: v}
 }
-{{end}}
-
+{{- end}}
 {{- if $field.IsOptional}}
-
-// IsNull creates an IS NULL condition.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) IsNull() {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IS NULL", Value: nil}
 }
-{{end}}
-
+{{- end}}
 {{- if not $field.IsGenerated}}
-
-// Set creates a set operation for create/update.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Set(v {{if $field.IsOptional}}{{setGoType $field}}{{else}}{{queryGoType $field}}{{end}}) {{$.Model.Name}}SetClause {
 	return {{$.Model.Name}}SetClause{Field: {{quote (columnName $field)}}, Value: v}
 }
-
 {{- if $field.IsOptional}}
-
-// SetNull sets the field to NULL.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) SetNull() {{$.Model.Name}}SetClause {
 	return {{$.Model.Name}}SetClause{Field: {{quote (columnName $field)}}, Value: nil}
 }
-{{end}}
 {{- end}}
-
-// Asc returns an ascending order clause for this field.
+{{- end}}
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Asc() {{$.Model.Name}}OrderByClause {
 	return {{$.Model.Name}}OrderByClause{Field: {{quote (columnName $field)}}, Direction: "ASC"}
 }
-
-// Desc returns a descending order clause for this field.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Desc() {{$.Model.Name}}OrderByClause {
 	return {{$.Model.Name}}OrderByClause{Field: {{quote (columnName $field)}}, Direction: "DESC"}
 }
 {{end}}
 {{- if eq $field.Type 2}}
-// {{upper $field.Name}}Relation provides relation query helpers for {{$field.Name}}.
 type {{lower $.Model.Name}}{{upper $field.Name}}Relation struct{}
-
-// Fetch creates an include clause to fetch related {{$field.Name}}.
 func ({{lower $.Model.Name}}{{upper $field.Name}}Relation) Fetch() {{$.Model.Name}}IncludeClause {
 	return {{$.Model.Name}}IncludeClause{Relation: "{{$field.Name}}"}
 }
@@ -427,10 +386,8 @@ type {{.Model.Name}}CreateNestedInput struct {
 
 // {{.Model.Name}}WhereUniqueInput identifies a unique {{.Model.Name}} record.
 type {{.Model.Name}}WhereUniqueInput struct {
-{{- range scalarCols .Model}}
-{{- if or .IsID .IsUnique}}
+{{- range uniqueFields .Model}}
 	{{upper .Name}} *{{setGoType .}}
-{{- end}}
 {{- end}}
 }
 `
@@ -450,6 +407,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 {{- end}}
 	"fmt"
 {{- if .Models}}
@@ -458,7 +416,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+{{- end}}
 	"sync/atomic"
+{{- if .Models}}
 	"time"
 
 	"{{.BaseImport}}/model"
@@ -494,7 +454,7 @@ type Client struct {
 // savepoint clients.
 type clientTx struct {
 	sqlTx      *sql.Tx
-	savepoints int
+	savepoints atomic.Int64
 }
 
 // New creates a new Client from a database connection.
@@ -748,6 +708,18 @@ func (c *Client) singleRowWhere(table string, pkColumns []string, whereSQL strin
 	case "mysql":
 		return filter + " LIMIT 1"
 	case "sqlite":
+		if len(pkColumns) == 1 {
+			col := c.quoteIdentifier(pkColumns[0])
+			return " WHERE " + col + " IN (SELECT " + col + " FROM " + table + filter + " LIMIT 1)"
+		}
+		if len(pkColumns) > 1 {
+			quoted := make([]string, len(pkColumns))
+			for i, col := range pkColumns {
+				quoted[i] = c.quoteIdentifier(col)
+			}
+			key := strings.Join(quoted, ", ")
+			return " WHERE (" + key + ") IN (SELECT " + key + " FROM " + table + filter + " LIMIT 1)"
+		}
 		return " WHERE rowid IN (SELECT rowid FROM " + table + filter + " LIMIT 1)"
 	default:
 		return filter
@@ -798,6 +770,9 @@ func (c *Client) buildLeafCondition(field, operator string, value any, encode fu
 			pattern = "%" + pattern
 		}
 		*argIdx++
+		if c.dialect == "mysql" {
+			return field + " LIKE " + c.placeholder(*argIdx) + " ESCAPE '\\\\'", []any{pattern}, nil
+		}
 		return field + " LIKE " + c.placeholder(*argIdx) + " ESCAPE '\\'", []any{pattern}, nil
 	case "=", "!=", "<>", "<", "<=", ">", ">=":
 		ph, arg := bind(value)
@@ -1373,27 +1348,39 @@ func (c *Client) RawExec(ctx context.Context, query string, args ...any) (int64,
 // Calling Tx on a transaction client runs fn inside a SAVEPOINT of the
 // enclosing transaction, so an error rolls back only the nested work.
 func (c *Client) Tx(ctx context.Context, fn func(tx *Client) error) error {
+	return c.TxWithOptions(ctx, nil, fn)
+}
+
+// TxWithOptions executes a function within a database transaction configured
+// with opts (isolation level, read-only). When called on an active transaction
+// client, it opens a nested SAVEPOINT instead.
+func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Client) error) error {
 	if c.tx != nil {
 		return c.savepointTx(ctx, fn)
 	}
-	sqlTx, err := c.db.BeginTx(ctx, nil)
+	sqlTx, err := c.db.BeginTx(ctx, opts)
 	if err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
 
 	txClient := c.withTx(&clientTx{sqlTx: sqlTx})
+	completed := false
 
 	defer func() {
-		if p := recover(); p != nil {
+		if !completed {
 			_ = sqlTx.Rollback()
+		}
+		if p := recover(); p != nil {
 			panic(p)
 		}
 	}()
 
 	if err := fn(txClient); err != nil {
+		completed = true
 		_ = sqlTx.Rollback()
 		return err
 	}
+	completed = true
 	return {{if .Models}}c.dbError(sqlTx.Commit()){{else}}sqlTx.Commit(){{end}}
 }
 
@@ -1407,27 +1394,32 @@ func (c *Client) withTx(state *clientTx) *Client {
 
 // savepointTx runs fn inside a SAVEPOINT of the enclosing transaction.
 func (c *Client) savepointTx(ctx context.Context, fn func(tx *Client) error) error {
-	c.tx.savepoints++
-	name := fmt.Sprintf("gco_sp_%d", c.tx.savepoints)
+	spID := c.tx.savepoints.Add(1)
+	name := fmt.Sprintf("gco_sp_%d", spID)
 	if _, err := c.tx.sqlTx.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
+	completed := false
 
 	defer func() {
-		if p := recover(); p != nil {
+		if !completed {
 			_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name)
+		}
+		if p := recover(); p != nil {
 			panic(p)
 		}
 	}()
 
 	if err := fn(c.withTx(c.tx)); err != nil {
+		completed = true
 		if _, rbErr := c.tx.sqlTx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name); rbErr != nil {
 			return fmt.Errorf("%w (rollback to savepoint: %w)", err, {{if .Models}}c.dbError(rbErr){{else}}rbErr{{end}})
 		}
 		_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+name)
 		return err
 	}
+	completed = true
 	if _, err := c.tx.sqlTx.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
@@ -1491,13 +1483,18 @@ func scan{{$model.Name}}Dest(c *Client, item *model.{{$model.Name}}) []any {
 	return []any{ {{scanDests $model}} }
 }
 
-// fill{{$model.Name}}CUIDs adds client-generated cuid() values for cuid columns missing from sets.
+// fill{{$model.Name}}CUIDs adds client-generated cuid() and @updatedAt values missing from sets.
 func fill{{$model.Name}}CUIDs(sets []query.{{$model.Name}}SetClause) []query.{{$model.Name}}SetClause {
-{{- with cuidFields $model}}
+{{- if hasAutoFillFields $model}}
 	out := append([]query.{{$model.Name}}SetClause(nil), sets...)
-{{- range .}}
+{{- range cuidFields $model}}
 	if !has{{$model.Name}}Set(out, {{quote (columnName .)}}) {
 		out = append(out, query.{{$model.Name}}SetClause{Field: {{quote (columnName .)}}, Value: newCUID()})
+	}
+{{- end}}
+{{- range updatedAtFields $model}}
+	if !has{{$model.Name}}Set(out, {{quote (columnName .)}}) {
+		out = append(out, query.{{$model.Name}}SetClause{Field: {{quote (columnName .)}}, Value: time.Now().UTC()})
 	}
 {{- end}}
 	return out
@@ -1506,7 +1503,20 @@ func fill{{$model.Name}}CUIDs(sets []query.{{$model.Name}}SetClause) []query.{{$
 {{- end}}
 }
 
-{{- if cuidFields $model}}
+{{- if updatedAtFields $model}}
+
+func fill{{$model.Name}}UpdatedAt(sets []query.{{$model.Name}}SetClause) []query.{{$model.Name}}SetClause {
+	out := append([]query.{{$model.Name}}SetClause(nil), sets...)
+{{- range updatedAtFields $model}}
+	if !has{{$model.Name}}Set(out, {{quote (columnName .)}}) {
+		out = append(out, query.{{$model.Name}}SetClause{Field: {{quote (columnName .)}}, Value: time.Now().UTC()})
+	}
+{{- end}}
+	return out
+}
+{{- end}}
+
+{{- if hasAutoFillFields $model}}
 
 func has{{$model.Name}}Set(sets []query.{{$model.Name}}SetClause, field string) bool {
 	for _, s := range sets {
@@ -1537,6 +1547,13 @@ func {{lower $model.Name}}CreateInputRow(c *Client, d query.{{$model.Name}}Creat
 		values[{{$i}}] = newCUID()
 	}
 {{- end}}
+	provided[{{$i}}] = true
+{{- else if isUpdatedAt $f}}
+	if d.{{upper $f.Name}} != nil {
+		values[{{$i}}] = *d.{{upper $f.Name}}
+	} else {
+		values[{{$i}}] = time.Now().UTC()
+	}
 	provided[{{$i}}] = true
 {{- else if hasDBDefault $f}}
 	if d.{{upper $f.Name}} != nil {
@@ -1706,7 +1723,7 @@ type {{$model.Name}}CreateManyBuilder struct {
 
 // BulkCreate starts a staged bulk {{$model.Name}} insert operation.
 func (a {{$model.Name}}Actions) BulkCreate(data []query.{{$model.Name}}CreateInput) {{$model.Name}}CreateManyBuilder {
-	return {{$model.Name}}CreateManyBuilder{action: a, data: data}
+	return {{$model.Name}}CreateManyBuilder{action: a, data: append([]query.{{$model.Name}}CreateInput(nil), data...)}
 }
 
 // OnConflictDoNothing makes duplicate rows no-op instead of failing.
@@ -1766,8 +1783,8 @@ func (b {{$model.Name}}CreateManyBuilder) Do(ctx context.Context) (int64, error)
 // DoReturning executes the bulk insert and returns inserted rows.
 func (b {{$model.Name}}CreateManyBuilder) DoReturning(ctx context.Context) ([]model.{{$model.Name}}, error) {
 	c := b.action.client
-	if c.dialect != "postgresql" {
-		return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturning: RETURNING is only supported for postgresql")
+	if c.dialect != "postgresql" && c.dialect != "sqlite" {
+		return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturning: RETURNING is only supported for postgresql and sqlite")
 	}
 	if len(b.returningColumns) > 0 {
 		return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturning: custom returning columns require DoReturningValues")
@@ -1803,8 +1820,8 @@ func (b {{$model.Name}}CreateManyBuilder) DoReturning(ctx context.Context) ([]mo
 // DoReturningValues executes the bulk insert and returns selected column values.
 func (b {{$model.Name}}CreateManyBuilder) DoReturningValues(ctx context.Context) ([]map[string]any, error) {
 	c := b.action.client
-	if c.dialect != "postgresql" {
-		return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturningValues: RETURNING is only supported for postgresql")
+	if c.dialect != "postgresql" && c.dialect != "sqlite" {
+		return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturningValues: RETURNING is only supported for postgresql and sqlite")
 	}
 	if len(b.data) == 0 {
 		return nil, nil
@@ -2061,13 +2078,102 @@ func (a {{$model.Name}}Actions) FindMany(ctx context.Context, opts ...query.{{$m
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.FindMany: %w", a.client.dbError(err))
 	}
+	if len(cfg.Includes) > 0 && len(results) > 0 {
+		if err := a.loadIncludes(ctx, results, cfg.Includes); err != nil {
+			return nil, fmt.Errorf("{{$model.Name}}.FindMany include: %w", err)
+		}
+	}
 	return results, nil
+}
+
+func (a {{$model.Name}}Actions) loadIncludes(ctx context.Context, results []model.{{$model.Name}}, includes []query.{{$model.Name}}IncludeClause) error {
+{{- $incSpecs := index $.Includes $model.Name}}
+	for _, inc := range includes {
+		switch inc.Relation {
+{{- range $inc := $incSpecs}}
+		case {{quote $inc.RelationName}}:
+			keys := make([]any, 0, len(results))
+			seen := make(map[any]struct{}, len(results))
+			for i := range results {
+{{- if $inc.LocalOptional}}
+				if results[i].{{$inc.LocalGoField}} == nil {
+					continue
+				}
+				k := *results[i].{{$inc.LocalGoField}}
+{{- else}}
+				k := results[i].{{$inc.LocalGoField}}
+{{- end}}
+				if _, ok := seen[k]; !ok {
+					seen[k] = struct{}{}
+					keys = append(keys, k)
+				}
+			}
+			if len(keys) == 0 {
+				continue
+			}
+			related, err := a.client.{{$inc.RemoteModel}}.FindMany(ctx, query.{{$inc.RemoteModel}}WhereClause{Field: {{quote $inc.RemoteCol}}, Operator: "IN", Value: keys})
+			if err != nil {
+				return err
+			}
+{{- if $inc.IsList}}
+			grouped := make(map[any][]*model.{{$inc.RemoteModel}}, len(keys))
+			for i := range related {
+{{- if $inc.RemoteOptional}}
+				if related[i].{{$inc.RemoteGoField}} == nil {
+					continue
+				}
+				rk := *related[i].{{$inc.RemoteGoField}}
+{{- else}}
+				rk := related[i].{{$inc.RemoteGoField}}
+{{- end}}
+				grouped[rk] = append(grouped[rk], &related[i])
+			}
+			for i := range results {
+{{- if $inc.LocalOptional}}
+				if results[i].{{$inc.LocalGoField}} != nil {
+					results[i].{{$inc.GoField}} = grouped[*results[i].{{$inc.LocalGoField}}]
+				}
+{{- else}}
+				results[i].{{$inc.GoField}} = grouped[results[i].{{$inc.LocalGoField}}]
+{{- end}}
+			}
+{{- else}}
+			byKey := make(map[any]*model.{{$inc.RemoteModel}}, len(related))
+			for i := range related {
+{{- if $inc.RemoteOptional}}
+				if related[i].{{$inc.RemoteGoField}} == nil {
+					continue
+				}
+				rk := *related[i].{{$inc.RemoteGoField}}
+{{- else}}
+				rk := related[i].{{$inc.RemoteGoField}}
+{{- end}}
+				byKey[rk] = &related[i]
+			}
+			for i := range results {
+{{- if $inc.LocalOptional}}
+				if results[i].{{$inc.LocalGoField}} != nil {
+					results[i].{{$inc.GoField}} = byKey[*results[i].{{$inc.LocalGoField}}]
+				}
+{{- else}}
+				results[i].{{$inc.GoField}} = byKey[results[i].{{$inc.LocalGoField}}]
+{{- end}}
+			}
+{{- end}}
+{{- end}}
+		default:
+			return fmt.Errorf("unsupported include relation %q on {{$model.Name}}", inc.Relation)
+		}
+	}
+	return nil
 }
 
 // FindFirst retrieves the first matching {{$model.Name}} record.
 func (a {{$model.Name}}Actions) FindFirst(ctx context.Context, opts ...query.{{$model.Name}}QueryOption) (*model.{{$model.Name}}, error) {
-	opts = append(opts, query.{{$model.Name}}TakeOption{N: 1})
-	results, err := a.FindMany(ctx, opts...)
+	firstOpts := make([]query.{{$model.Name}}QueryOption, len(opts)+1)
+	copy(firstOpts, opts)
+	firstOpts[len(opts)] = query.{{$model.Name}}TakeOption{N: 1}
+	results, err := a.FindMany(ctx, firstOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -2092,7 +2198,7 @@ func (a {{$model.Name}}Actions) FindUnique(ctx context.Context, where query.{{$m
 	row := a.client.executor.QueryRowContext(ctx, q, args...)
 	var item model.{{$model.Name}}
 	if err := row.Scan(scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("{{$model.Name}}.FindUnique: %w", a.client.dbError(err))
@@ -2100,8 +2206,8 @@ func (a {{$model.Name}}Actions) FindUnique(ctx context.Context, where query.{{$m
 	return &item, nil
 }
 
-// CreateOne creates a single {{$model.Name}} record. Missing cuid() fields get
-// a client-generated id; omitted defaulted columns use the database DEFAULT.
+// CreateOne creates a single {{$model.Name}} record. Missing cuid() and @updatedAt
+// fields are populated client-side; omitted defaulted columns use the database DEFAULT.
 func (a {{$model.Name}}Actions) CreateOne(ctx context.Context, sets ...query.{{$model.Name}}SetClause) (*model.{{$model.Name}}, error) {
 	if len(sets) == 0 {
 		return nil, fmt.Errorf("{{$model.Name}}.CreateOne: no fields provided")
@@ -2118,7 +2224,7 @@ func (a {{$model.Name}}Actions) CreateOne(ctx context.Context, sets ...query.{{$
 		phs[i] = a.client.placeholder(i + 1)
 	}
 	q := "INSERT INTO " + quoted{{$model.Name}}Table(a.client) + " (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(phs, ", ") + ")"
-	if a.client.dialect == "postgresql" {
+	if a.client.dialect == "postgresql" || a.client.dialect == "sqlite" {
 		q += " RETURNING " + quoted{{$model.Name}}Columns(a.client)
 		row := a.client.executor.QueryRowContext(ctx, q, vals...)
 		var item model.{{$model.Name}}
@@ -2127,9 +2233,26 @@ func (a {{$model.Name}}Actions) CreateOne(ctx context.Context, sets ...query.{{$
 		}
 		return &item, nil
 	}
-	if _, err := a.client.executor.ExecContext(ctx, q, vals...); err != nil {
+	res, err := a.client.executor.ExecContext(ctx, q, vals...)
+	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.CreateOne: %w", a.client.dbError(err))
 	}
+{{- with $pk := singlePKField $model}}
+	for _, s := range sets {
+		if s.Field == {{quote (columnName $pk)}} && s.Value != nil {
+			return a.FindUnique(ctx, query.{{$model.Name}}WhereClause{Field: {{quote (columnName $pk)}}, Operator: "=", Value: s.Value})
+		}
+	}
+{{- if isIntScalar $pk}}
+	if id, idErr := res.LastInsertId(); idErr == nil && id > 0 {
+		return a.FindUnique(ctx, query.{{$model.Name}}WhereClause{Field: {{quote (columnName $pk)}}, Operator: "=", Value: id})
+	}
+{{- else}}
+	_ = res
+{{- end}}
+{{- else}}
+	_ = res
+{{- end}}
 	return nil, nil
 }
 
@@ -2143,6 +2266,9 @@ func (a {{$model.Name}}Actions) UpdateOne(ctx context.Context, where query.{{$mo
 	if len(sets) == 0 {
 		return nil, fmt.Errorf("{{$model.Name}}.UpdateOne: no fields to update")
 	}
+{{- if updatedAtFields $model}}
+	sets = fill{{$model.Name}}UpdatedAt(sets)
+{{- end}}
 	argIdx := 0
 	setSQL, args, err := build{{$model.Name}}Set(a.client, sets, &argIdx)
 	if err != nil {
@@ -2155,12 +2281,12 @@ func (a {{$model.Name}}Actions) UpdateOne(ctx context.Context, where query.{{$mo
 	args = append(args, whereArgs...)
 	table := quoted{{$model.Name}}Table(a.client)
 	q := "UPDATE " + table + " SET " + setSQL + a.client.singleRowWhere(table, {{pkColumnsLiteral $model}}, whereSQL)
-	if a.client.dialect == "postgresql" {
+	if a.client.dialect == "postgresql" || a.client.dialect == "sqlite" {
 		q += " RETURNING " + quoted{{$model.Name}}Columns(a.client)
 		row := a.client.executor.QueryRowContext(ctx, q, args...)
 		var item model.{{$model.Name}}
 		if err := row.Scan(scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
-			if err == sql.ErrNoRows {
+			if errors.Is(err, sql.ErrNoRows) {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("{{$model.Name}}.UpdateOne: %w", a.client.dbError(err))
@@ -2178,6 +2304,9 @@ func (a {{$model.Name}}Actions) UpdateMany(ctx context.Context, wheres []query.{
 	if len(sets) == 0 {
 		return 0, fmt.Errorf("{{$model.Name}}.UpdateMany: no fields to update")
 	}
+{{- if updatedAtFields $model}}
+	sets = fill{{$model.Name}}UpdatedAt(sets)
+{{- end}}
 	argIdx := 0
 	setSQL, args, err := build{{$model.Name}}Set(a.client, sets, &argIdx)
 	if err != nil {
@@ -2205,13 +2334,17 @@ func (a {{$model.Name}}Actions) UpdateMany(ctx context.Context, wheres []query.{
 
 // UpsertOne creates or updates a single {{$model.Name}} record. where must be an
 // equality, or an AND of equalities, over a unique key; it is the conflict
-// target. With no update fields an existing row is left unchanged (and
-// returned on postgresql).
+// target. With no update fields an existing row is left unchanged and returned.
 func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$model.Name}}WhereClause, create []query.{{$model.Name}}SetClause, update []query.{{$model.Name}}SetClause) (*model.{{$model.Name}}, error) {
 	if len(create) == 0 {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: no create fields provided")
 	}
 	create = fill{{$model.Name}}CUIDs(create)
+{{- if updatedAtFields $model}}
+	if len(update) > 0 {
+		update = fill{{$model.Name}}UpdatedAt(update)
+	}
+{{- end}}
 	argIdx := 0
 	cols := make([]string, len(create))
 	phs := make([]string, len(create))
@@ -2245,12 +2378,12 @@ func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$mo
 			q += " NOTHING"
 		}
 	}
-	if a.client.dialect == "postgresql" {
+	if a.client.dialect == "postgresql" || a.client.dialect == "sqlite" {
 		q += " RETURNING " + quoted{{$model.Name}}Columns(a.client)
 		row := a.client.executor.QueryRowContext(ctx, q, args...)
 		var item model.{{$model.Name}}
 		if err := row.Scan(scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
-			if err != sql.ErrNoRows || len(update) > 0 {
+			if !errors.Is(err, sql.ErrNoRows) || len(update) > 0 {
 				return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", a.client.dbError(err))
 			}
 			// ON CONFLICT DO NOTHING returns no row for an existing record.
@@ -2268,7 +2401,7 @@ func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$mo
 	if _, err := a.client.executor.ExecContext(ctx, q, args...); err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", a.client.dbError(err))
 	}
-	return nil, nil
+	return a.FindUnique(ctx, where)
 }
 
 // DeleteOne deletes at most one {{$model.Name}} record matching the where clause.
@@ -2280,12 +2413,12 @@ func (a {{$model.Name}}Actions) DeleteOne(ctx context.Context, where query.{{$mo
 	}
 	table := quoted{{$model.Name}}Table(a.client)
 	q := "DELETE FROM " + table + a.client.singleRowWhere(table, {{pkColumnsLiteral $model}}, whereSQL)
-	if a.client.dialect == "postgresql" {
+	if a.client.dialect == "postgresql" || a.client.dialect == "sqlite" {
 		q += " RETURNING " + quoted{{$model.Name}}Columns(a.client)
 		row := a.client.executor.QueryRowContext(ctx, q, args...)
 		var item model.{{$model.Name}}
 		if err := row.Scan(scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
-			if err == sql.ErrNoRows {
+			if errors.Is(err, sql.ErrNoRows) {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("{{$model.Name}}.DeleteOne: %w", a.client.dbError(err))
