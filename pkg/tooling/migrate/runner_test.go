@@ -145,3 +145,20 @@ model User {
 		t.Fatalf("Deploy after resolve = %+v", res3)
 	}
 }
+
+func TestNormalizeMySQLMigrateURL(t *testing.T) {
+	got, err := normalizeMySQLMigrateURL("mysql://root:secret@127.0.0.1:13306/app?parseTime=true")
+	if err != nil {
+		t.Fatalf("normalizeMySQLMigrateURL error = %v", err)
+	}
+	want := "root:secret@tcp(127.0.0.1:13306)/app?parseTime=true"
+	if got != want {
+		t.Fatalf("normalizeMySQLMigrateURL = %q, want %q", got, want)
+	}
+	// Driver DSN passes through unchanged.
+	dsn := "root:secret@tcp(127.0.0.1:3306)/app"
+	got2, err := normalizeMySQLMigrateURL(dsn)
+	if err != nil || got2 != dsn {
+		t.Fatalf("passthrough = (%q, %v), want %q", got2, err, dsn)
+	}
+}

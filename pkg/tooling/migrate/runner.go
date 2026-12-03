@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -480,6 +481,40 @@ func isWordChar(c byte) bool {
 	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
+func normalizeMySQLMigrateURL(raw string) (string, error) {
+	if !strings.HasPrefix(strings.ToLower(raw), "mysql://") {
+		return raw, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid mysql URL: %w", err)
+	}
+	var b strings.Builder
+	if u.User != nil {
+		b.WriteString(u.User.Username())
+		if pw, ok := u.User.Password(); ok {
+			b.WriteByte(':')
+			b.WriteString(pw)
+		}
+		b.WriteByte('@')
+	}
+	host := u.Host
+	if host == "" {
+		host = "localhost:3306"
+	}
+	b.WriteString("tcp(")
+	b.WriteString(host)
+	b.WriteString(")")
+	dbName := strings.TrimPrefix(u.Path, "/")
+	b.WriteByte('/')
+	b.WriteString(dbName)
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	return b.String(), nil
+}
+
 func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	if p == "" {
@@ -502,7 +537,11 @@ func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 		driverName = "pgx"
 	case "mysql":
 		driverName = "mysql"
-		dsn = strings.TrimPrefix(dsn, "mysql://")
+		normalized, err := normalizeMySQLMigrateURL(dsn)
+		if err != nil {
+			return nil, "", err
+		}
+		dsn = normalized
 	case "sqlite":
 		driverName = "sqlite"
 		dsn = strings.TrimPrefix(dsn, "sqlite://")

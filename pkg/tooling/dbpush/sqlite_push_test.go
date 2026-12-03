@@ -309,3 +309,16 @@ model User {
 	pushTriggerSchema(t, db, dsn, schema, false)
 	requireTriggerNoop(t, db, dsn, schema)
 }
+
+func TestParseMySQLEnumValues(t *testing.T) {
+	got := parseMySQLEnumValues("enum('ADMIN','MEMBER','O''Brien')")
+	want := []string{"ADMIN", "MEMBER", "O'Brien"}
+	if len(got) != len(want) {
+		t.Fatalf("parseMySQLEnumValues = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

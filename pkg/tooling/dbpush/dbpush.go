@@ -1188,7 +1188,7 @@ func introspectDatabase(ctx context.Context, db sqlRunner, provider string, targ
 	case "postgresql":
 		return introspectPostgresWithTarget(ctx, db, resolveSchemaName(targetSchema, dsn), targetSchema)
 	case "mysql":
-		return introspectMySQL(ctx, db)
+		return introspectMySQLWithTarget(ctx, db, targetSchema)
 	case "sqlite":
 		return introspectSQLiteWithTarget(ctx, db, targetSchema)
 	default:
@@ -1197,13 +1197,17 @@ func introspectDatabase(ctx context.Context, db sqlRunner, provider string, targ
 }
 
 func introspectMySQL(ctx context.Context, db sqlRunner) (*ir.Schema, error) {
+	return introspectMySQLWithTarget(ctx, db, nil)
+}
+
+func introspectMySQLWithTarget(ctx context.Context, db sqlRunner, targetSchema *ir.Schema) (*ir.Schema, error) {
 	schema := &ir.Schema{Datasource: &ir.Datasource{Provider: "mysql"}}
 
 	models, err := loadMySQLTables(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	if err := loadMySQLColumns(ctx, db, models); err != nil {
+	if err := loadMySQLColumns(ctx, db, models, schema, targetSchema); err != nil {
 		return nil, err
 	}
 	if err := loadMySQLPrimaryKeys(ctx, db, models); err != nil {
@@ -1344,7 +1348,7 @@ ORDER BY table_name`)
 	return models, rows.Err()
 }
 
-func loadMySQLColumns(ctx context.Context, db sqlRunner, models map[string]*ir.Model) error {
+func loadMySQLColumns(ctx context.Context, db sqlRunner, models map[string]*ir.Model, schema, targetSchema *ir.Schema) error {
 	rows, err := db.QueryContext(ctx, `
 SELECT table_name, column_name, is_nullable, data_type, column_type, column_default, extra
 FROM information_schema.columns
@@ -1355,6 +1359,7 @@ ORDER BY table_name, ordinal_position`)
 	}
 	defer rows.Close()
 
+	seenEnums := make(map[string]bool)
 	for rows.Next() {
 		var tableName, columnName, isNullable, dataType, columnType, extra string
 		var columnDefault sql.NullString
@@ -1365,6 +1370,12 @@ ORDER BY table_name, ordinal_position`)
 		if model == nil {
 			continue
 		}
+		var targetField *ir.Field
+		if targetSchema != nil {
+			if targetModel := findSQLiteTargetModel(targetSchema, tableName); targetModel != nil {
+				targetField = findSQLiteTargetField(targetModel, columnName)
+			}
+		}
 		field := &ir.Field{
 			Name:       columnName,
 			DBName:     columnName,
@@ -1373,10 +1384,76 @@ ORDER BY table_name, ordinal_position`)
 			IsOptional: isNullable == "YES",
 			Default:    mysqlDefaultValue(columnDefault.String, extra),
 		}
-		field.NativeType = mysqlNativeType(columnType, field.ScalarType)
+		if strings.EqualFold(dataType, "enum") && targetField != nil && targetField.Type == ir.FieldKindEnum {
+			field.Type = ir.FieldKindEnum
+			field.EnumType = targetField.EnumType
+			field.ScalarType = ""
+			if field.Default != nil && field.Default.IsString {
+				field.Default.Value = resolveTargetEnumMemberName(targetSchema, field.EnumType, field.Default.Value)
+				field.Default.IsString = false
+			}
+			if !seenEnums[targetField.EnumType] {
+				seenEnums[targetField.EnumType] = true
+				liveLabels := parseMySQLEnumValues(columnType)
+				liveEnum := &ir.Enum{Name: targetField.EnumType}
+				for _, label := range liveLabels {
+					memberName := resolveTargetEnumMemberName(targetSchema, targetField.EnumType, label)
+					ev := &ir.EnumValue{Name: memberName}
+					if memberName != label {
+						ev.DBName = label
+					}
+					liveEnum.Values = append(liveEnum.Values, ev)
+				}
+				schema.Enums = append(schema.Enums, liveEnum)
+			}
+		} else {
+			field.NativeType = mysqlNativeType(columnType, field.ScalarType)
+		}
 		model.Fields = append(model.Fields, field)
 	}
 	return rows.Err()
+}
+
+// parseMySQLEnumValues parses labels from a MySQL column_type such as
+// "enum('ADMIN','MEMBER','O''Brien')".
+func parseMySQLEnumValues(columnType string) []string {
+	lower := strings.ToLower(strings.TrimSpace(columnType))
+	if !strings.HasPrefix(lower, "enum(") || !strings.HasSuffix(lower, ")") {
+		return nil
+	}
+	inner := columnType[strings.IndexByte(columnType, '(')+1 : strings.LastIndexByte(columnType, ')')]
+	var values []string
+	i := 0
+	for i < len(inner) {
+		for i < len(inner) && (inner[i] == ' ' || inner[i] == ',') {
+			i++
+		}
+		if i >= len(inner) || inner[i] != '\'' {
+			break
+		}
+		i++
+		var sb strings.Builder
+		for i < len(inner) {
+			if inner[i] == '\'' {
+				if i+1 < len(inner) && inner[i+1] == '\'' {
+					sb.WriteByte('\'')
+					i += 2
+					continue
+				}
+				i++
+				break
+			}
+			if inner[i] == '\\' && i+1 < len(inner) {
+				sb.WriteByte(inner[i+1])
+				i += 2
+				continue
+			}
+			sb.WriteByte(inner[i])
+			i++
+		}
+		values = append(values, sb.String())
+	}
+	return values
 }
 
 func loadMySQLPrimaryKeys(ctx context.Context, db sqlRunner, models map[string]*ir.Model) error {
