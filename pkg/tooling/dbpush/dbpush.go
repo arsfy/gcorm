@@ -1415,7 +1415,7 @@ ORDER BY table_name, ordinal_position`)
 }
 
 // parseMySQLEnumValues parses labels from a MySQL column_type such as
-// "enum('ADMIN','MEMBER','O''Brien')".
+// "enum('ADMIN','MEMBER','O”Brien')".
 func parseMySQLEnumValues(columnType string) []string {
 	lower := strings.ToLower(strings.TrimSpace(columnType))
 	if !strings.HasPrefix(lower, "enum(") || !strings.HasSuffix(lower, ")") {
