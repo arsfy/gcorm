@@ -322,11 +322,23 @@ model Post {
 	}
 }
 
+// TestGeneratedClientTemplateFallbackSQLite verifies that the text/template
+// fallback path in templates.go stays in sync with the direct emitter,
+// including zero-row query behavior.
+func TestGeneratedClientTemplateFallbackSQLite(t *testing.T) {
+	old := clientTmpl
+	clientTmpl = clientTmpl + "\n"
+	defer func() { clientTmpl = old }()
+	TestGeneratedClientEndToEndSQLite(t)
+}
+
 const generatedSQLiteE2ETestSource = `package client_test
 
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -420,14 +432,27 @@ func TestE2EFullCRUDAndBuilders(t *testing.T) {
 		t.Fatalf("FindUnique hit = (%#v, %v)", got, err)
 	}
 	miss, err := c.User.FindUnique(ctx, query.User.Email.Equals("nobody@example.com"))
-	if err != nil || miss != nil {
-		t.Fatalf("FindUnique miss = (%#v, %v), want (nil, nil)", miss, err)
+	if miss != nil || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("FindUnique miss = (%#v, %v), want (nil, wrapped sql.ErrNoRows)", miss, err)
+	}
+
+	// FindFirst & Query().First miss return wrapped sql.ErrNoRows.
+	firstMiss, err := c.User.Query().Where(query.User.Email.Equals("nobody@example.com")).First(ctx)
+	if firstMiss != nil || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("Query().First miss = (%#v, %v), want (nil, wrapped sql.ErrNoRows)", firstMiss, err)
+	}
+	findFirstMiss, err := c.User.FindFirst(ctx, query.User.Email.Equals("nobody@example.com"))
+	if findFirstMiss != nil || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("FindFirst miss = (%#v, %v), want (nil, wrapped sql.ErrNoRows)", findFirstMiss, err)
 	}
 
 	// Take(0), Skip without Take, First overriding Take while keeping Skip.
 	zeroRows, err := c.User.Query().Take(0).Do(ctx)
-	if err != nil || len(zeroRows) != 0 {
-		t.Fatalf("Take(0) = (%d rows, %v)", len(zeroRows), err)
+	if err != nil || zeroRows == nil || len(zeroRows) != 0 {
+		t.Fatalf("Take(0) = (%#v, %v), want non-nil empty slice", zeroRows, err)
+	}
+	if data, jerr := json.Marshal(zeroRows); jerr != nil || string(data) != "[]" {
+		t.Fatalf("json.Marshal(zeroRows) = (%q, %v), want \"[]\"", string(data), jerr)
 	}
 	skipped, err := c.User.Query().OrderBy(query.User.Email.Asc()).Skip(1).Do(ctx)
 	if err != nil || len(skipped) != 2 || skipped[0].Email != "bob@example.com" {
@@ -444,8 +469,8 @@ func TestE2EFullCRUDAndBuilders(t *testing.T) {
 		t.Fatalf("IsNull = (%#v, %v)", nullNameUsers, err)
 	}
 	emptyIn, err := c.User.Query().Where(query.User.Id.In()).Do(ctx)
-	if err != nil || len(emptyIn) != 0 {
-		t.Fatalf("empty In = (%d, %v)", len(emptyIn), err)
+	if err != nil || emptyIn == nil || len(emptyIn) != 0 {
+		t.Fatalf("empty In = (%#v, %v), want non-nil empty slice", emptyIn, err)
 	}
 	emptyNotIn, err := c.User.Query().Where(query.User.Id.NotIn()).Do(ctx)
 	if err != nil || len(emptyNotIn) != 3 {
@@ -528,6 +553,44 @@ func TestE2EFullCRUDAndBuilders(t *testing.T) {
 	)
 	if err != nil || len(gb) != 2 {
 		t.Fatalf("GroupByWhere = (%#v, %v)", gb, err)
+	}
+	emptyGB, err := c.User.GroupByWhere(ctx,
+		[]string{query.UserRoleColumn},
+		[]query.UserWhereClause{query.User.Email.Equals("nobody@example.com")},
+	)
+	if err != nil || emptyGB == nil || len(emptyGB) != 0 {
+		t.Fatalf("empty GroupByWhere = (%#v, %v), want non-nil empty slice", emptyGB, err)
+	}
+
+	// Empty Raw, RawRows, BulkCreate.DoReturning, BulkCreate.DoReturningValues return non-nil empty slices.
+	emptyRaw, err := client.Raw[model.User](ctx, c, "SELECT id, email FROM users WHERE 1 = 0")
+	if err != nil || emptyRaw == nil || len(emptyRaw) != 0 {
+		t.Fatalf("empty Raw = (%#v, %v), want non-nil empty slice", emptyRaw, err)
+	}
+	emptyRawMaps, err := c.RawRows(ctx, "SELECT id, email FROM users WHERE 1 = 0")
+	if err != nil || emptyRawMaps == nil || len(emptyRawMaps) != 0 {
+		t.Fatalf("empty RawRows = (%#v, %v), want non-nil empty slice", emptyRawMaps, err)
+	}
+	emptyBulkRet, err := c.User.BulkCreate(nil).DoReturning(ctx)
+	if err != nil || emptyBulkRet == nil || len(emptyBulkRet) != 0 {
+		t.Fatalf("empty BulkCreate.DoReturning = (%#v, %v), want non-nil empty slice", emptyBulkRet, err)
+	}
+	conflictBulkRet, err := c.User.BulkCreate([]query.UserCreateInput{{Email: "alice@example.com"}}).
+		OnConflictDoNothing(query.UserEmailColumn).
+		DoReturning(ctx)
+	if err != nil || conflictBulkRet == nil || len(conflictBulkRet) != 0 {
+		t.Fatalf("conflict BulkCreate.DoReturning = (%#v, %v), want non-nil empty slice", conflictBulkRet, err)
+	}
+	emptyBulkVals, err := c.User.BulkCreate(nil).DoReturningValues(ctx)
+	if err != nil || emptyBulkVals == nil || len(emptyBulkVals) != 0 {
+		t.Fatalf("empty BulkCreate.DoReturningValues = (%#v, %v), want non-nil empty slice", emptyBulkVals, err)
+	}
+	conflictBulkVals, err := c.User.BulkCreate([]query.UserCreateInput{{Email: "alice@example.com"}}).
+		OnConflictDoNothing(query.UserEmailColumn).
+		Returning(query.UserEmailColumn).
+		DoReturningValues(ctx)
+	if err != nil || conflictBulkVals == nil || len(conflictBulkVals) != 0 {
+		t.Fatalf("conflict BulkCreate.DoReturningValues = (%#v, %v), want non-nil empty slice", conflictBulkVals, err)
 	}
 
 	// DeleteOne & DeleteMany.
@@ -670,11 +733,11 @@ func TestE2EIncludesLikeBulkRawAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TxWithOptions error: %v", err)
 	}
-	if u, _ := c.User.FindUnique(ctx, query.User.Email.Equals("outer@example.com")); u == nil {
-		t.Fatal("outer tx row should have committed")
+	if u, err := c.User.FindUnique(ctx, query.User.Email.Equals("outer@example.com")); err != nil || u == nil {
+		t.Fatalf("outer tx row should have committed: (%#v, %v)", u, err)
 	}
-	if u, _ := c.User.FindUnique(ctx, query.User.Email.Equals("rolledback@example.com")); u != nil {
-		t.Fatal("inner savepoint row should have rolled back")
+	if u, err := c.User.FindUnique(ctx, query.User.Email.Equals("rolledback@example.com")); u != nil || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("inner savepoint row should have rolled back: (%#v, %v)", u, err)
 	}
 
 	// Concurrent shared QueryBuilder branching under -race.

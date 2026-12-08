@@ -2069,7 +2069,7 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var results []map[string]any
+	results := []map[string]any{}
 	values := make([]any, len(cols))
 	dest := make([]any, len(cols))
 	for i := range values {
@@ -2090,7 +2090,10 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 		}
 		results = append(results, row)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 var (
@@ -2163,7 +2166,7 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 		}
 	}
 
-	var results []T
+	results := []T{}
 	dest := make([]any, len(cols))
 	var discard any
 	for rows.Next() {
@@ -2191,7 +2194,10 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 		}
 		results = append(results, item)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func formatLikePattern(operator string, value any) string {
@@ -3239,10 +3245,13 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line(".BulkCreate.DoReturning: custom returning columns require DoReturningValues\")")
 	w.line("\t}")
 	w.line("\tif len(b.data) == 0 {")
-	w.line("\t\treturn nil, nil")
+	w.str("\t\treturn []model.")
+	w.str(name)
+	w.line("{}, nil")
 	w.line("\t}")
-	w.str("\tvar results []model.")
-	w.line(name)
+	w.str("\tresults := []model.")
+	w.str(name)
+	w.line("{}")
 	w.str("\tfor _, stmt := range b.statements([]string{")
 	w.str(mm.scalarColNamesCSV)
 	w.line("}) {")
@@ -3291,7 +3300,7 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line(".BulkCreate.DoReturningValues: RETURNING is only supported for postgresql and sqlite\")")
 	w.line("\t}")
 	w.line("\tif len(b.data) == 0 {")
-	w.line("\t\treturn nil, nil")
+	w.line("\t\treturn []map[string]any{}, nil")
 	w.line("\t}")
 	w.line("\treturningColumns := b.returningColumns")
 	w.line("\tif len(returningColumns) == 0 {")
@@ -3299,7 +3308,7 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(mm.scalarColNamesCSV)
 	w.line("}")
 	w.line("\t}")
-	w.line("\tvar results []map[string]any")
+	w.line("\tresults := []map[string]any{}")
 	w.line("\tfor _, stmt := range b.statements(returningColumns) {")
 	w.line("\t\trows, err := c.executor.QueryContext(ctx, stmt.query, stmt.args...)")
 	w.line("\t\tif err != nil {")
@@ -3436,8 +3445,13 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(", error) {")
 	w.line("\tresults, err := b.action.findMany(ctx, b.wheres, b.orderBys, b.includes, 1, true, b.skip, b.hasSkip)")
-	w.line("\tif err != nil || len(results) == 0 {")
+	w.line("\tif err != nil {")
 	w.line("\t\treturn nil, err")
+	w.line("\t}")
+	w.line("\tif len(results) == 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindFirst: %w\", b.action.client.dbError(sql.ErrNoRows))")
 	w.line("\t}")
 	w.line("\treturn &results[0], nil")
 	w.line("}")
@@ -3688,8 +3702,9 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line(".FindMany: %w\", a.client.dbError(err))")
 	w.line("\t}")
 	w.line("\tdefer rows.Close()")
-	w.str("\tvar results []model.")
-	w.line(name)
+	w.str("\tresults := []model.")
+	w.str(name)
+	w.line("{}")
 	w.line("\tfor rows.Next() {")
 	w.str("\t\tvar item model.")
 	w.line(name)
@@ -3867,8 +3882,13 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("Options(opts)")
 	w.line("\tskip, hasSkip := optInt(cfg.Skip)")
 	w.line("\tresults, err := a.findMany(ctx, cfg.Wheres, cfg.OrderBys, cfg.Includes, 1, true, skip, hasSkip)")
-	w.line("\tif err != nil || len(results) == 0 {")
+	w.line("\tif err != nil {")
 	w.line("\t\treturn nil, err")
+	w.line("\t}")
+	w.line("\tif len(results) == 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindFirst: %w\", a.client.dbError(sql.ErrNoRows))")
 	w.line("\t}")
 	w.line("\treturn &results[0], nil")
 	w.line("}")
@@ -3919,9 +3939,6 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str("\tif err := row.Scan(")
 	w.str(mm.scanDestsClient)
 	w.line("); err != nil {")
-	w.line("\t\tif errors.Is(err, sql.ErrNoRows) {")
-	w.line("\t\t\treturn nil, nil")
-	w.line("\t\t}")
 	w.str("\t\treturn nil, fmt.Errorf(\"")
 	w.str(name)
 	w.line(".FindUnique: %w\", a.client.dbError(err))")
@@ -4293,11 +4310,6 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(".UpsertOne: load existing row: %w\", findErr)")
 	w.line("\t\t\t}")
-	w.line("\t\t\tif existing == nil {")
-	w.str("\t\t\t\treturn nil, fmt.Errorf(\"")
-	w.str(name)
-	w.line(".UpsertOne: existing row not found by where clause: %w\", sql.ErrNoRows)")
-	w.line("\t\t\t}")
 	w.line("\t\t\treturn existing, nil")
 	w.line("\t\t}")
 	w.line("\t\treturn &item, nil")
@@ -4595,9 +4607,9 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line(".GroupBy: %w\", a.client.dbError(err))")
 	w.line("\t}")
 	w.line("\tdefer rows.Close()")
-	w.str("\tvar results []query.")
+	w.str("\tresults := []query.")
 	w.str(name)
-	w.line("GroupByResult")
+	w.line("GroupByResult{}")
 	w.line("\tfor rows.Next() {")
 	w.str("\t\tr := query.")
 	w.str(name)

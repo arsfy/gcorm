@@ -1,3 +1,23 @@
+## v0.2.8
+
+### Fixed
+
+- `pkg/codegen/golang`: eliminated `(nil, nil)` returns on zero-row queries in
+  both the direct Go emitter (`emitter.go`) and the `text/template` fallback
+  (`templates.go`):
+  - Single-record queries (`FindUnique`, `FindFirst`, and `Query().First`) now
+    return a wrapped `sql.ErrNoRows` routed through `WithErrorHandler` instead
+    of `(nil, nil)` when no row matches, allowing callers to check
+    `errors.Is(err, sql.ErrNoRows)` or classify it as `CodeNotFound` via
+    `dialect.ClassifyError`.
+  - List queries (`FindMany` / `Query().Do`, `GroupBy` / `GroupByWhere`,
+    `Raw[T]`, `RawRows`, `BulkCreate.DoReturning`, and
+    `BulkCreate.DoReturningValues`) now return a non-nil empty slice (`[]T{}`)
+    instead of `nil` when 0 rows match (avoiding `null` in JSON serialization),
+    while returning `(nil, err)` if `rows.Err()` fails.
+  - Updated `wiki/Querying.md` and added SQLite `-race` E2E coverage for both
+    the direct emitter and template fallback paths.
+
 ## v0.2.7
 
 ### Added

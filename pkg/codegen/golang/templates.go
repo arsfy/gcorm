@@ -1189,7 +1189,7 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var results []map[string]any
+	results := []map[string]any{}
 	for rows.Next() {
 		values := make([]any, len(cols))
 		dest := make([]any, len(cols))
@@ -1209,7 +1209,10 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 		}
 		results = append(results, row)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 var (
@@ -1252,7 +1255,7 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 		fieldByColumn[field.Name] = i
 	}
 
-	var results []T
+	results := []T{}
 	for rows.Next() {
 		var item T
 		value := reflect.ValueOf(&item).Elem()
@@ -1282,7 +1285,10 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 		}
 		results = append(results, item)
 	}
-	return results, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 var likePatternReplacer = strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
@@ -1772,9 +1778,9 @@ func (b {{$model.Name}}CreateManyBuilder) DoReturning(ctx context.Context) ([]mo
 		return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturning: custom returning columns require DoReturningValues")
 	}
 	if len(b.data) == 0 {
-		return nil, nil
+		return []model.{{$model.Name}}{}, nil
 	}
-	var results []model.{{$model.Name}}
+	results := []model.{{$model.Name}}{}
 	for _, stmt := range b.statements([]string{ {{scalarColNamesCSV $model}} }) {
 		rows, err := c.executor.QueryContext(ctx, stmt.query, stmt.args...)
 		if err != nil {
@@ -1806,13 +1812,13 @@ func (b {{$model.Name}}CreateManyBuilder) DoReturningValues(ctx context.Context)
 		return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturningValues: RETURNING is only supported for postgresql and sqlite")
 	}
 	if len(b.data) == 0 {
-		return nil, nil
+		return []map[string]any{}, nil
 	}
 	returningColumns := b.returningColumns
 	if len(returningColumns) == 0 {
 		returningColumns = []string{ {{scalarColNamesCSV $model}} }
 	}
-	var results []map[string]any
+	results := []map[string]any{}
 	for _, stmt := range b.statements(returningColumns) {
 		rows, err := c.executor.QueryContext(ctx, stmt.query, stmt.args...)
 		if err != nil {
@@ -2049,7 +2055,7 @@ func (a {{$model.Name}}Actions) FindMany(ctx context.Context, opts ...query.{{$m
 		return nil, fmt.Errorf("{{$model.Name}}.FindMany: %w", a.client.dbError(err))
 	}
 	defer rows.Close()
-	var results []model.{{$model.Name}}
+	results := []model.{{$model.Name}}{}
 	for rows.Next() {
 		var item model.{{$model.Name}}
 		if err := rows.Scan(scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
@@ -2160,7 +2166,7 @@ func (a {{$model.Name}}Actions) FindFirst(ctx context.Context, opts ...query.{{$
 		return nil, err
 	}
 	if len(results) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("{{$model.Name}}.FindFirst: %w", a.client.dbError(sql.ErrNoRows))
 	}
 	return &results[0], nil
 }
@@ -2180,9 +2186,6 @@ func (a {{$model.Name}}Actions) FindUnique(ctx context.Context, where query.{{$m
 	row := a.client.executor.QueryRowContext(ctx, q, args...)
 	var item model.{{$model.Name}}
 	if err := row.Scan(scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("{{$model.Name}}.FindUnique: %w", a.client.dbError(err))
 	}
 	return &item, nil
@@ -2373,9 +2376,6 @@ func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$mo
 			if findErr != nil {
 				return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: load existing row: %w", findErr)
 			}
-			if existing == nil {
-				return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: existing row not found by where clause: %w", sql.ErrNoRows)
-			}
 			return existing, nil
 		}
 		return &item, nil
@@ -2541,7 +2541,7 @@ func (a {{$model.Name}}Actions) GroupByWhere(ctx context.Context, fields []strin
 		return nil, fmt.Errorf("{{$model.Name}}.GroupBy: %w", a.client.dbError(err))
 	}
 	defer rows.Close()
-	var results []query.{{$model.Name}}GroupByResult
+	results := []query.{{$model.Name}}GroupByResult{}
 	for rows.Next() {
 		r := query.{{$model.Name}}GroupByResult{
 			Group: make(map[string]any),

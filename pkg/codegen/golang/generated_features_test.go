@@ -416,8 +416,8 @@ func TestUpsertConflictTargets(t *testing.T) {
 	t.Run("mysql empty update is a no-op", func(t *testing.T) {
 		c := openFeatureClient(t, "mysql")
 		if _, err := c.Account.UpsertOne(ctx, query.Account.Code.Equals("k1"),
-			[]query.AccountSetClause{query.Account.Code.Set("k1"), query.Account.Tenant.Set("t"), query.Account.Email.Set("e")}, nil); err != nil {
-			t.Fatal(err)
+			[]query.AccountSetClause{query.Account.Code.Set("k1"), query.Account.Tenant.Set("t"), query.Account.Email.Set("e")}, nil); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("error = %v, want wrapped sql.ErrNoRows on empty capture rows", err)
 		}
 		if got := captured()[0].query; !strings.HasSuffix(got, " ON DUPLICATE KEY UPDATE \x60code\x60 = \x60code\x60") {
 			t.Fatalf("query = %q", got)
@@ -620,6 +620,22 @@ func TestErrorHandlerWrapsDatabaseErrors(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("handler calls = %d, want 2", calls)
+	}
+
+	// Single-record query misses route sql.ErrNoRows through WithErrorHandler.
+	for name, run := range map[string]func() error{
+		"FindUnique":  func() error { _, err := c.Account.FindUnique(ctx, query.Account.Code.Equals("missing")); return err },
+		"FindFirst":   func() error { _, err := c.Account.FindFirst(ctx, query.Account.Code.Equals("missing")); return err },
+		"Query.First": func() error { _, err := c.Account.Query().Where(query.Account.Code.Equals("missing")).First(ctx); return err },
+	} {
+		err := run()
+		var cErr *classifiedError
+		if !errors.As(err, &cErr) || !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("%s miss error = %v, want classified sql.ErrNoRows", name, err)
+		}
+	}
+	if calls != 5 {
+		t.Fatalf("handler calls after not-found queries = %d, want 5", calls)
 	}
 
 	typedNil := openFeatureClient(t, "sqlite", client.WithErrorHandler(func(err error) error {

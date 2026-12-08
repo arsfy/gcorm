@@ -16,7 +16,9 @@ users, err := c.User.Query().
 	Do(ctx)
 ```
 
-Multiple predicates are combined with `AND` by default.
+Multiple predicates are combined with `AND` by default. When no rows match,
+list queries (`Do`/`FindMany`, `GroupBy`, `Raw`, `RawRows`, `BulkCreate.DoReturning`,
+`BulkCreate.DoReturningValues`) return a non-nil empty slice (`[]T{}`), never `nil`.
 
 Where clauses are validated before any SQL runs: an unknown field, an
 unsupported operator, or a malformed `AND`/`OR`/`NOT` value makes the call
@@ -33,13 +35,18 @@ and an empty `AND()` matches everything.
 user, err := c.User.Query().
 	Where(query.User.Email.Equals("ada@example.com")).
 	First(ctx)
+if errors.Is(err, sql.ErrNoRows) {
+	// not found
+}
 if err != nil {
 	return err
 }
-if user == nil {
-	// not found
-}
 ```
+
+Single-record queries (`First`/`FindFirst` and `FindUnique`) return a wrapped
+`sql.ErrNoRows` when no row matches, passed through `WithErrorHandler` when
+configured (for example, `dialect.ClassifyError` wraps it as a `DBError` with
+`CodeNotFound` while keeping `errors.Is(err, sql.ErrNoRows)` true).
 
 ## Count
 

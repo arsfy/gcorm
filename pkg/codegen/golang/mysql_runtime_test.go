@@ -245,7 +245,7 @@ func TestMySQLGeneratedClient(t *testing.T) {
 		t.Fatalf("MySQL Contains escaped = (%#v, %v)", hits, err)
 	}
 	noHits, err := c.Post.Query().Where(query.Post.Title.Contains("50X_off\\")).Do(ctx)
-	if err != nil || len(noHits) != 0 {
+	if err != nil || noHits == nil || len(noHits) != 0 {
 		t.Fatalf("MySQL Contains literal percent failed: (%#v, %v)", noHits, err)
 	}
 
@@ -325,11 +325,11 @@ func TestMySQLGeneratedClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TxWithOptions: %v", err)
 	}
-	if u, _ := c.User.FindUnique(ctx, query.User.Email.Equals("tx-outer@example.com")); u == nil {
-		t.Fatal("outer tx row should exist")
+	if u, err := c.User.FindUnique(ctx, query.User.Email.Equals("tx-outer@example.com")); err != nil || u == nil {
+		t.Fatalf("outer tx row should exist: (%#v, %v)", u, err)
 	}
-	if u, _ := c.User.FindUnique(ctx, query.User.Email.Equals("tx-inner@example.com")); u != nil {
-		t.Fatal("inner savepoint row should have rolled back")
+	if u, err := c.User.FindUnique(ctx, query.User.Email.Equals("tx-inner@example.com")); u != nil || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("inner savepoint row should have rolled back: (%#v, %v)", u, err)
 	}
 }
 `
