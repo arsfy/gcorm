@@ -87,11 +87,11 @@ func TestBuilderZeroValueWorks(t *testing.T) {
 
 func TestPostgresQuestionOperatorAfterCommentOrStrings(t *testing.T) {
 	tests := []struct {
-		name     string
-		cond     string
-		args     []any
-		wantSQL  string
-		wantErr  bool
+		name    string
+		cond    string
+		args    []any
+		wantSQL string
+		wantErr bool
 	}{
 		{
 			name:    "line comment ending with equals before jsonb ?",

@@ -67,30 +67,30 @@ func (w *codeWriter) spaces(n int) {
 }
 
 type fieldMeta struct {
-	field         *ir.Field
-	goName        string // Upper(field.Name)
-	lowerName     string // Lower(field.Name)
-	colName       string // DBName or snake_case(field.Name)
-	colQuoted     string // Go string literal of colName, e.g. "created_at"
-	pgColQuoted   string // Go string literal of PG/SQLite quoted column, e.g. "\"created_at\""
-	myColQuoted   string // Go string literal of MySQL quoted column, e.g. "`created_at`"
-	tagCol        string // quoteTagValue(colName)
-	modelGoType   string // goTypeForField(f)
-	queryGoType   string // queryGoTypeForField(f)
-	setGoType     string // setGoTypeForField(f) (used when optional)
-	createGoType  string // createInputGoType(f)
-	isRelation    bool
-	isComparable  bool // Int/SmallInt/BigInt/Float/Decimal/DateTime
-	isString      bool
-	isDateTime    bool
-	isJSON        bool
-	isEnum        bool
-	isCUID        bool
-	isUpdatedAt   bool
-	hasDBDefault  bool
-	isWritable    bool
-	isGenerated   bool
-	isList        bool
+	field        *ir.Field
+	goName       string // Upper(field.Name)
+	lowerName    string // Lower(field.Name)
+	colName      string // DBName or snake_case(field.Name)
+	colQuoted    string // Go string literal of colName, e.g. "created_at"
+	pgColQuoted  string // Go string literal of PG/SQLite quoted column, e.g. "\"created_at\""
+	myColQuoted  string // Go string literal of MySQL quoted column, e.g. "`created_at`"
+	tagCol       string // quoteTagValue(colName)
+	modelGoType  string // goTypeForField(f)
+	queryGoType  string // queryGoTypeForField(f)
+	setGoType    string // setGoTypeForField(f) (used when optional)
+	createGoType string // createInputGoType(f)
+	isRelation   bool
+	isComparable bool // Int/SmallInt/BigInt/Float/Decimal/DateTime
+	isString     bool
+	isDateTime   bool
+	isJSON       bool
+	isEnum       bool
+	isCUID       bool
+	isUpdatedAt  bool
+	hasDBDefault bool
+	isWritable   bool
+	isGenerated  bool
+	isList       bool
 }
 
 type modelMeta struct {
@@ -127,10 +127,10 @@ type modelMeta struct {
 
 func buildModelMeta(m *ir.Model) *modelMeta {
 	mm := &modelMeta{
-		model:       m,
-		lowerName:   toLowerFirst(m.Name),
-		tableName:   m.TableName(),
-		fields:      make([]fieldMeta, len(m.Fields)),
+		model:     m,
+		lowerName: toLowerFirst(m.Name),
+		tableName: m.TableName(),
+		fields:    make([]fieldMeta, len(m.Fields)),
 	}
 	mm.tableQuoted = strconv.Quote(mm.tableName)
 	mm.pgTableQuoted = strconv.Quote(quotePGIdent(mm.tableName))

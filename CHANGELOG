@@ -1,3 +1,98 @@
+## v0.2.6
+
+### Added
+
+- Real-database CI integration jobs in `.github/workflows/ci.yml`:
+  - `integration-sqlite`: runs SQLite error classification, `db push`, `migrate`,
+    `introspect`, generated-client runtime/E2E tests with `-race`, and the
+    `GCO_RUN_GENERATED_BENCH=1` benchmark smoke check.
+  - `integration-postgres`: runs all PostgreSQL integration suites (dialect error
+    classification, introspection, `db push`, triggers, migrations, and generated
+    client runtime) with `-race` against a live `postgres:17-alpine` service and
+    fails if any test is unexpectedly skipped.
+  - `integration-mysql`: runs all MySQL integration suites (dialect error
+    classification, introspection, `db push`, triggers, migrations, and generated
+    client runtime) with `-race` against a live `mysql:8.4` service and fails if
+    any test is unexpectedly skipped.
+- Live MySQL and SQLite integration tests:
+  - `pkg/runtime/dialect/mysql_integration_test.go` and
+    `pkg/runtime/dialect/sqlite_integration_test.go` verifying structured
+    constraint error classification against real MySQL 8.4 and SQLite engines.
+  - `pkg/tooling/dbpush/mysql_push_test.go` verifying initial push with `enum`,
+    foreign keys, and `@updatedAt`, strict `Noop` idempotency, additive column
+    evolution, and destructive-change refusal without `--force`.
+  - `pkg/tooling/migrate/mysql_integration_test.go` verifying `mysql://` URI
+    normalization, `diff`, `Status`, and idempotent `Deploy` against MySQL.
+  - `pkg/tooling/introspect/mysql_integration_test.go` verifying live MySQL
+    introspection compiles cleanly with `compiler.CompileFile`.
+  - `pkg/codegen/golang/mysql_runtime_test.go` adding
+    `TestGeneratedClientMySQLCompiles` and live `-race`
+    `TestGeneratedClientMySQLRuntime` (covering `LastInsertId`/CUID `CreateOne`,
+    `WithErrorHandler` `1062` errors, `LIKE ... ESCAPE '\\'`, `UpsertOne`,
+    `BulkCreate`, `Skip` without `Take`, bidirectional `Include`, `Raw[T]`, and
+    nested `TxWithOptions` savepoints).
+- Edge-case and regression test suites:
+  - `pkg/codegen/golang/emitter_test.go`: byte-for-byte `gofmt` equivalence
+    checks (`TestGeneratedFilesAreGoFmtClean`) across 7 schemas (including quoted
+    identifiers, `@@schema`, empty enums/models, and no-PK models) plus a full
+    live SQLite `-race` end-to-end client test (`TestGeneratedClientEndToEndSQLite`).
+  - `pkg/schema/parser/parser_edge_test.go`: token adjacency enforcement,
+    Unicode/escape span accuracy, unterminated string errors, and 16-goroutine
+    concurrent parser pool isolation under `-race`.
+  - `pkg/runtime/sqlbuilder/builder_edge_test.go`: inline buffer/args spill
+    boundaries, >64 placeholders, PostgreSQL `?` operators after comments/strings,
+    and defensive argument copy isolation.
+
+### Changed
+
+- Performance optimizations across code generation, generated clients, schema
+  compilation, and runtime SQL building:
+  - `pkg/codegen/golang`: replaced the default `text/template` +
+    `go/format.Source` pipeline with a direct, pre-formatted Go emitter
+    (`emitter.go`), single-pass `modelMeta` precomputation, `os.SameFile`-checked
+    CWD caching in `fastAbs`, and ASCII zero-allocation fast paths for case
+    conversion and name validation. `BenchmarkCodegen` improved by ~110x–118x
+    (`15.25 ms` → `~0.13 ms`), cutting allocations by 99.5% (`112,663` → `608`
+    allocs/op) and memory by 94.7% (`5.99 MB` → `315 KB`) while preserving
+    byte-for-byte `gofmt` formatting (custom template overrides continue to fall
+    back to `renderTemplate`).
+  - Generated Go clients: switched to compile-time pre-quoted table/column/field
+    constants (`pickQuote`), typed `QueryBuilder`/`CreateBuilder`/`UpdateBuilder`/
+    `DeleteBuilder` fields with `slices.Clip` copy-on-write (removing
+    `QueryOption` interface boxing), single-`strings.Builder` SQL assembly with
+    cached `$1..$64` placeholders, direct `rows.Scan` arguments, `sync.Map`-cached
+    `Raw[T]` struct scan plans with reused row destinations, and stack-buffered
+    `newCUID`. Generated `FindMany` benchmarks sped up by ~1.85x (`1,507 ns` →
+    `805 ns`, -61% allocations) including `database/sql` driver roundtrips.
+  - `pkg/schema/parser`, `pkg/schema/validator`, and `pkg/schema/resolve`:
+    single-copy string slicing and ASCII/unescaped-string fast paths in `Lexer`,
+    pooled token buffers (`sync.Pool`) in `Parse`, elimination of 80-byte `Token`
+    value copies in `peek`/`skipTrivia`, `*ast.FieldDecl` pointers in
+    cross-reference validation, and slab-allocated `ir.Field` resolution
+    (`BenchmarkParseOnly` ~2.3x faster / -80% memory; `BenchmarkCompile` ~2.0x
+    faster / -72% memory).
+  - `pkg/runtime/sqlbuilder`: removed self-referential slice fields and `*int`
+    `Limit`/`Offset` pointers so `New(...)` chains stay stack-allocated at 2
+    allocs/op, paired with lookup-table scanning and fast-path placeholder
+    detection (`BenchmarkSelectWherePostgres` `324 ns` → `170 ns`;
+    `BenchmarkComplexWherePostgres` `819 ns` → `335 ns`).
+- `pkg/tooling/dbpush/triggers_test.go` now accepts `GCO_TEST_MYSQL_DSN` in
+  addition to `GCORM_TEST_MYSQL_DSN`.
+
+### Fixed
+
+- `pkg/runtime/sqlbuilder`: restricted the PostgreSQL placeholder lookbehind fast
+  path to horizontal whitespace so JSONB `?`/`?|` operators on the line after a
+  `-- ...` comment ending with `=` or `(` are preserved as operators rather than
+  rewritten to positional parameters.
+- `pkg/schema/parser`: enforced byte-offset token adjacency when skipping
+  horizontal whitespace during `Parse` so invalid spaced forms (`String ?`,
+  `String []`, `String[ ]`, `@ id`, `@db .VarChar`, `@default (uuid())`) remain
+  rejected.
+- `pkg/codegen/golang`: emitted single-line `const ()`, `[]T{}`, and
+  `ModelQuery{}` for empty enums and empty models in the direct emitter so
+  degenerate schemas remain byte-for-byte `gofmt`-clean.
+
 ## v0.2.5
 
 ### Changed

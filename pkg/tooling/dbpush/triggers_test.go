@@ -191,6 +191,9 @@ func openTriggerTestDatabase(t *testing.T, provider string) (*sql.DB, string, st
 	if dsn == "" && provider == "postgresql" {
 		dsn = os.Getenv("GCO_TEST_POSTGRES_URL")
 	}
+	if dsn == "" && provider == "mysql" {
+		dsn = os.Getenv("GCO_TEST_MYSQL_DSN")
+	}
 	if dsn == "" {
 		t.Skipf("set %s to run this integration test", env)
 	}

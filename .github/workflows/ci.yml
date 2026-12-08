@@ -38,6 +38,120 @@ jobs:
       - name: Test
         run: go test -race -coverprofile=coverage.out ./...
 
+  integration-sqlite:
+    name: integration (sqlite)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: SQLite integration tests
+        run: |
+          go test -race -v -count=1 ./pkg/runtime/dialect -run '^TestSQLiteClassifyErrorAgainstServer$'
+          go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushSQLite'
+          go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTriggerLifecycle$/^sqlite$'
+          go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestDeployStatusAndResolveSQLite$'
+          go test -race -v -count=1 ./pkg/tooling/introspect -run '^(TestIntrospectManagedSQLiteTrigger|TestIntrospectTriggerUpdateOfColumnsRoundTrip)$'
+          go test -race -v -count=1 ./pkg/codegen/golang -run '^(TestGeneratedClientSQLiteRuntime|TestGeneratedClientEndToEndSQLite)$'
+
+      - name: Generated client runtime benchmark smoke check
+        env:
+          GCO_RUN_GENERATED_BENCH: "1"
+        run: go test -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientBulkCreateAndRawRuntime$'
+
+  integration-postgres:
+    name: integration (postgresql 17)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: gco
+          POSTGRES_PASSWORD: gco
+          POSTGRES_DB: gco_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U gco -d gco_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      GCO_TEST_POSTGRES_URL: postgres://gco:gco@127.0.0.1:5432/gco_test?sslmode=disable
+      GCORM_TEST_POSTGRES_URL: postgres://gco:gco@127.0.0.1:5432/gco_test?sslmode=disable
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: PostgreSQL integration tests
+        run: |
+          set -o pipefail
+          {
+            go test -race -v -count=1 ./pkg/runtime/dialect -run '^TestPostgreSQLClassifyErrorAgainstServer$'
+            go test -race -v -count=1 ./pkg/tooling/introspect -run '^TestIntrospectPostgresSchemaCompiles$'
+            go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPostgresPush'
+            go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTriggerLifecycle$/^postgresql$'
+            go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestPostgresMigration'
+            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientPostgresRuntime$'
+          } | tee pg-integration.log
+          if grep -E '^--- SKIP:|^\s+--- SKIP:' pg-integration.log; then
+            echo "Unexpected skipped PostgreSQL integration test!"
+            exit 1
+          fi
+
+  integration-mysql:
+    name: integration (mysql 8.4)
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: gco
+          MYSQL_DATABASE: gco_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pgco --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    env:
+      GCO_TEST_MYSQL_DSN: root:gco@tcp(127.0.0.1:3306)/gco_test?parseTime=true
+      GCORM_TEST_MYSQL_DSN: root:gco@tcp(127.0.0.1:3306)/gco_test?parseTime=true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: MySQL integration tests
+        run: |
+          set -o pipefail
+          {
+            go test -race -v -count=1 ./pkg/runtime/dialect -run '^TestMySQLClassifyErrorAgainstServer$'
+            go test -race -v -count=1 ./pkg/tooling/introspect -run '^TestIntrospectMySQLSchemaCompiles$'
+            go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushMySQL'
+            go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTriggerLifecycle$/^mysql$'
+            go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestMySQLMigrate'
+            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientMySQLRuntime$'
+          } | tee mysql-integration.log
+          if grep -E '^--- SKIP:|^\s+--- SKIP:' mysql-integration.log; then
+            echo "Unexpected skipped MySQL integration test!"
+            exit 1
+          fi
+
   tidy:
     name: go mod tidy
     runs-on: ubuntu-latest
