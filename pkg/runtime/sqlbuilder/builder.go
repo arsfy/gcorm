@@ -610,7 +610,9 @@ func isSimplePlaceholderBefore(s string, i int) bool {
 		return false
 	}
 	j := i - 1
-	for j >= 0 && isSpaceByte(s[j]) {
+	// Only skip horizontal whitespace; crossing a newline could land inside a
+	// preceding "-- ..." line comment (e.g. "data -- foo =\n? 'k'").
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
 		j--
 	}
 	if j < 0 {

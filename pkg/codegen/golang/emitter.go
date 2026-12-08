@@ -363,24 +363,28 @@ func emitEnums(enums []*ir.Enum) ([]byte, error) {
 		w.str("\n// ")
 		w.str(enum.Name)
 		w.line(" constants hold the database value (@map name when present).")
-		w.line("const (")
-		maxName := 0
-		for _, v := range enum.Values {
-			if l := len(enum.Name) + len(v.Name); l > maxName {
-				maxName = l
+		if len(enum.Values) == 0 {
+			w.line("const ()")
+		} else {
+			w.line("const (")
+			maxName := 0
+			for _, v := range enum.Values {
+				if l := len(enum.Name) + len(v.Name); l > maxName {
+					maxName = l
+				}
 			}
+			for _, v := range enum.Values {
+				w.byte('\t')
+				w.str(enum.Name)
+				w.str(v.Name)
+				w.spaces(maxName - (len(enum.Name) + len(v.Name)) + 1)
+				w.str(enum.Name)
+				w.str(" = ")
+				w.quoted(enumDBValue(v))
+				w.byte('\n')
+			}
+			w.line(")")
 		}
-		for _, v := range enum.Values {
-			w.byte('\t')
-			w.str(enum.Name)
-			w.str(v.Name)
-			w.spaces(maxName - (len(enum.Name) + len(v.Name)) + 1)
-			w.str(enum.Name)
-			w.str(" = ")
-			w.quoted(enumDBValue(v))
-			w.byte('\n')
-		}
-		w.line(")")
 
 		w.str("\n// Valid")
 		w.str(enum.Name)
@@ -392,16 +396,22 @@ func emitEnums(enums []*ir.Enum) ([]byte, error) {
 		w.str("Values() []")
 		w.str(enum.Name)
 		w.line(" {")
-		w.str("\treturn []")
-		w.str(enum.Name)
-		w.line("{")
-		for _, v := range enum.Values {
-			w.str("\t\t")
+		if len(enum.Values) == 0 {
+			w.str("\treturn []")
 			w.str(enum.Name)
-			w.str(v.Name)
-			w.line(",")
+			w.line("{}")
+		} else {
+			w.str("\treturn []")
+			w.str(enum.Name)
+			w.line("{")
+			for _, v := range enum.Values {
+				w.str("\t\t")
+				w.str(enum.Name)
+				w.str(v.Name)
+				w.line(",")
+			}
+			w.line("\t}")
 		}
-		w.line("\t}")
 		w.line("}")
 	}
 
@@ -644,26 +654,34 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 	w.str("Query provides query building methods for the ")
 	w.str(name)
 	w.line(" model.")
-	w.str("var ")
-	w.str(name)
-	w.str(" = ")
-	w.str(name)
-	w.line("Query{")
-	for i := range mm.fields {
-		fm := &mm.fields[i]
-		w.byte('\t')
-		w.str(fm.goName)
-		w.byte(':')
-		w.spaces(maxFieldName - len(fm.goName) + 1)
-		w.str(lower)
-		w.str(fm.goName)
-		if fm.isRelation {
-			w.line("Relation{},")
-		} else {
-			w.line("Field{},")
+	if len(mm.fields) == 0 {
+		w.str("var ")
+		w.str(name)
+		w.str(" = ")
+		w.str(name)
+		w.line("Query{}")
+	} else {
+		w.str("var ")
+		w.str(name)
+		w.str(" = ")
+		w.str(name)
+		w.line("Query{")
+		for i := range mm.fields {
+			fm := &mm.fields[i]
+			w.byte('\t')
+			w.str(fm.goName)
+			w.byte(':')
+			w.spaces(maxFieldName - len(fm.goName) + 1)
+			w.str(lower)
+			w.str(fm.goName)
+			if fm.isRelation {
+				w.line("Relation{},")
+			} else {
+				w.line("Field{},")
+			}
 		}
+		w.line("}")
 	}
-	w.line("}")
 
 	w.str("\n// ")
 	w.str(name)

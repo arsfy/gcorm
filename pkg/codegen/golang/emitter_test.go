@@ -4,12 +4,59 @@ import (
 	"bytes"
 	"go/format"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/arsfy/gcorm/pkg/schema/compiler"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/schema/parser"
 )
+
+func extremeSchema() *ir.Schema {
+	return &ir.Schema{
+		Datasource: &ir.Datasource{Provider: "postgresql"},
+		Generators: []*ir.Generator{{Name: "client", Provider: "gco-go", Output: "./gen", Package: "db"}},
+		Enums: []*ir.Enum{
+			{
+				Name: "Status",
+				Values: []*ir.EnumValue{
+					{Name: "ACTIVE", DBName: "active"},
+					{Name: "ODD", DBName: `odd "quoted" value`},
+				},
+			},
+			{
+				Name:   "EmptyEnum",
+				Values: nil,
+			},
+		},
+		Models: []*ir.Model{
+			{
+				Name:   "Weird",
+				DBName: "weird\"table`name",
+				Schema: "audit",
+				Fields: []*ir.Field{
+					{Name: "id", DBName: "odd\"id`col", Type: ir.FieldKindScalar, ScalarType: "String", IsID: true, Default: &ir.DefaultValue{IsFunction: true, FuncName: "cuid"}},
+					{Name: "status", Type: ir.FieldKindEnum, EnumType: "Status", Default: &ir.DefaultValue{Value: "ACTIVE"}},
+					{Name: "tags", Type: ir.FieldKindScalar, ScalarType: "String", IsList: true},
+					{Name: "meta", Type: ir.FieldKindScalar, ScalarType: "Json", IsOptional: true},
+					{Name: "computed", Type: ir.FieldKindScalar, ScalarType: "String", IsGenerated: true},
+					{Name: "updatedAt", Type: ir.FieldKindScalar, ScalarType: "DateTime", IsUpdatedAt: true},
+				},
+				PrimaryKey: &ir.PrimaryKey{Fields: []string{"id"}},
+			},
+			{
+				Name:   "NoPK",
+				Fields: []*ir.Field{{Name: "note", Type: ir.FieldKindScalar, ScalarType: "String", IsOptional: true}},
+			},
+			{
+				Name:   "EmptyModel",
+				Fields: nil,
+			},
+		},
+	}
+}
 
 func TestGeneratedFilesAreGoFmtClean(t *testing.T) {
 	fullSrc, err := os.ReadFile("../../../testdata/full_schema.gcorm")
@@ -34,6 +81,7 @@ func TestGeneratedFilesAreGoFmtClean(t *testing.T) {
 		{"feature_postgres", featureSchema("postgresql")},
 		{"feature_mysql", featureSchema("mysql")},
 		{"feature_sqlite", featureSchema("sqlite")},
+		{"extreme", extremeSchema()},
 		{"empty", &ir.Schema{}},
 	}
 
@@ -49,7 +97,6 @@ func TestGeneratedFilesAreGoFmtClean(t *testing.T) {
 					t.Fatalf("%s: format.Source failed: %v", f.Path, err)
 				}
 				if !bytes.Equal(f.Content, formatted) {
-					// Find first differing line for clear diagnostics.
 					gotLines := bytes.Split(f.Content, []byte("\n"))
 					wantLines := bytes.Split(formatted, []byte("\n"))
 					for i := 0; i < len(gotLines) || i < len(wantLines); i++ {
@@ -70,3 +117,577 @@ func TestGeneratedFilesAreGoFmtClean(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitterRejectsInvalidIdentifiers(t *testing.T) {
+	t.Run("invalid enum name", func(t *testing.T) {
+		s := &ir.Schema{Enums: []*ir.Enum{{Name: "Bad-Enum"}}}
+		if _, err := NewGenerator(s, WithModulePath("example.com/x")).Generate(); err == nil {
+			t.Fatal("expected error for invalid enum name")
+		}
+	})
+	t.Run("invalid model name", func(t *testing.T) {
+		s := &ir.Schema{Models: []*ir.Model{{Name: "123Bad"}}}
+		if _, err := NewGenerator(s, WithModulePath("example.com/x")).Generate(); err == nil {
+			t.Fatal("expected error for invalid model name")
+		}
+	})
+	t.Run("invalid field name", func(t *testing.T) {
+		s := &ir.Schema{Models: []*ir.Model{{
+			Name:   "Good",
+			Fields: []*ir.Field{{Name: "bad-field", Type: ir.FieldKindScalar, ScalarType: "String"}},
+		}}}
+		if _, err := NewGenerator(s, WithModulePath("example.com/x")).Generate(); err == nil {
+			t.Fatal("expected error for invalid field name")
+		}
+	})
+}
+
+func TestFastStringCaseHelpersEdgeCases(t *testing.T) {
+	longLower := strings.Repeat("a", 80)
+	longUpper := "A" + strings.Repeat("a", 79)
+	if got := toUpperFirst(longLower); got != longUpper {
+		t.Fatalf("toUpperFirst(long) mismatch")
+	}
+	if got := toLowerFirst(longUpper); got != longLower {
+		t.Fatalf("toLowerFirst(long) mismatch")
+	}
+	if got := toUpperFirst(""); got != "" {
+		t.Fatalf("toUpperFirst empty = %q", got)
+	}
+	if got := toLowerFirst(""); got != "" {
+		t.Fatalf("toLowerFirst empty = %q", got)
+	}
+	if got := toUpperFirst("über"); got != "Über" {
+		t.Fatalf("toUpperFirst unicode = %q, want %q", got, "Über")
+	}
+	if got := toLowerFirst("Éclair"); got != "éclair" {
+		t.Fatalf("toLowerFirst unicode = %q, want %q", got, "éclair")
+	}
+	if got := toSnakeCase("already_snake"); got != "already_snake" {
+		t.Fatalf("toSnakeCase lowercase = %q", got)
+	}
+	if got := toSnakeCase("createdAt"); got != "created_at" {
+		t.Fatalf("toSnakeCase camel = %q", got)
+	}
+	if got := toSnakeCase("fooÜberBar"); got != "foo_über_bar" {
+		t.Fatalf("toSnakeCase unicode = %q", got)
+	}
+	longCamel := strings.Repeat("aB", 40)
+	if got := toSnakeCase(longCamel); !strings.HasPrefix(got, "a_ba_b") || len(got) != 120 {
+		t.Fatalf("toSnakeCase long len=%d prefix=%q", len(got), got[:min(len(got), 10)])
+	}
+}
+
+func TestFastAbsAcrossDirectoryChanges(t *testing.T) {
+	d1 := t.TempDir()
+	d2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(d1, "go.mod"), []byte("module example.com/one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d2, "go.mod"), []byte("module example.com/two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &ir.Schema{
+		Datasource: &ir.Datasource{Provider: "sqlite"},
+		Generators: []*ir.Generator{{Name: "client", Provider: "gco-go", Output: "./gen", Package: "db"}},
+		Models: []*ir.Model{{
+			Name:   "Item",
+			Fields: []*ir.Field{{Name: "id", Type: ir.FieldKindScalar, ScalarType: "String", IsID: true}},
+		}},
+	}
+
+	t.Chdir(d1)
+	f1, err := NewGenerator(s).Generate()
+	if err != nil {
+		t.Fatalf("d1 Generate() error: %v", err)
+	}
+	if !strings.Contains(fileContent(t, f1, "client/client.go"), `"example.com/one/gen/model"`) {
+		t.Fatal("d1 did not resolve module example.com/one")
+	}
+
+	t.Chdir(d2)
+	f2, err := NewGenerator(s).Generate()
+	if err != nil {
+		t.Fatalf("d2 Generate() error: %v", err)
+	}
+	if !strings.Contains(fileContent(t, f2, "client/client.go"), `"example.com/two/gen/model"`) {
+		t.Fatal("d2 did not resolve module example.com/two after Chdir")
+	}
+}
+
+// TestGeneratedClientEndToEndSQLite verifies every optimized runtime code path
+// in the generated client against a real SQLite database with -race enabled.
+func TestGeneratedClientEndToEndSQLite(t *testing.T) {
+	schemaSrc := `
+datasource db {
+  provider = "sqlite"
+  url      = "file:test.db"
+}
+
+generator client {
+  provider = "gco-go"
+  output   = "./gen"
+  package  = "db"
+}
+
+enum Role {
+  USER
+  ADMIN @map("admin")
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  name      String?
+  role      Role     @default(USER)
+  score     Int      @default(0)
+  posts     Post[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("users")
+}
+
+model Post {
+  id        String    @id @default(cuid())
+  title     String
+  published Boolean   @default(false)
+  views     Int       @default(0)
+  authorId  String?
+  author    User?     @relation(fields: [authorId], references: [id])
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@map("posts")
+}
+`
+	ds, err := parser.ParseMulti(map[string][]byte{"schema.gcorm": []byte(schemaSrc)})
+	if err != nil {
+		t.Fatalf("ParseMulti error: %v", err)
+	}
+	compiled := compiler.Compile(ds)
+	if compiled.HasErrors() {
+		t.Fatalf("Compile errors: %v", compiled.Errors)
+	}
+
+	dir := t.TempDir()
+	writeGeneratedTestModule(t, dir)
+
+	gen := NewGenerator(compiled.Schema, WithModulePath("example.com/gentest/gen"))
+	files, err := gen.Generate()
+	if err != nil {
+		t.Fatalf("Generate() error: %v", err)
+	}
+	for _, f := range files {
+		fullPath := filepath.Join(dir, "gen", f.Path)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, f.Content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	testPath := filepath.Join(dir, "gen", "client", "e2e_sqlite_test.go")
+	if err := os.WriteFile(testPath, []byte(generatedSQLiteE2ETestSource), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("go", "test", "-race", "-v", "./gen/client", "-run", "TestE2E")
+	cmd.Dir = dir
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("generated SQLite E2E tests failed: %v\n%s", err, output)
+	}
+}
+
+const generatedSQLiteE2ETestSource = `package client_test
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"example.com/gentest/gen/client"
+	"example.com/gentest/gen/model"
+	"example.com/gentest/gen/query"
+)
+
+func openTestSQLiteClient(t *testing.T) *client.Client {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "e2e.db")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	ddl := []string{
+		` + "`" + `CREATE TABLE "users" (
+			"id" TEXT PRIMARY KEY NOT NULL,
+			"email" TEXT NOT NULL UNIQUE,
+			"name" TEXT,
+			"role" TEXT NOT NULL DEFAULT 'USER',
+			"score" INTEGER NOT NULL DEFAULT 0,
+			"created_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			"updated_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)` + "`" + `,
+		` + "`" + `CREATE TABLE "posts" (
+			"id" TEXT PRIMARY KEY NOT NULL,
+			"title" TEXT NOT NULL,
+			"published" INTEGER NOT NULL DEFAULT 0,
+			"views" INTEGER NOT NULL DEFAULT 0,
+			"author_id" TEXT REFERENCES "users"("id"),
+			"created_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			"updated_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)` + "`" + `,
+	}
+	for _, stmt := range ddl {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec DDL: %v", err)
+		}
+	}
+	c := client.New(db, client.WithDialect("sqlite"))
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func TestE2EFullCRUDAndBuilders(t *testing.T) {
+	c := openTestSQLiteClient(t)
+	ctx := context.Background()
+
+	// CreateOne with auto-filled cuid() and @updatedAt, plus DB defaults.
+	u1, err := c.User.Create().
+		Set(
+			query.User.Email.Set("alice@example.com"),
+			query.User.Name.Set("Alice"),
+			query.User.Role.Set(model.RoleADMIN),
+			query.User.Score.Set(10),
+		).
+		Do(ctx)
+	if err != nil {
+		t.Fatalf("Create user 1: %v", err)
+	}
+	if len(u1.Id) != 25 || u1.Id[0] != 'c' {
+		t.Fatalf("expected 25-char CUID starting with 'c', got %q", u1.Id)
+	}
+	if u1.Role != model.RoleADMIN || u1.UpdatedAt.IsZero() {
+		t.Fatalf("unexpected u1: %#v", u1)
+	}
+
+	// CreateBuilder immutability: branching from shared base.
+	baseCreate := c.User.Create().Set(query.User.Score.Set(20))
+	u2, err := baseCreate.Set(query.User.Email.Set("bob@example.com"), query.User.Name.Set("Bob")).Do(ctx)
+	if err != nil {
+		t.Fatalf("Create user 2: %v", err)
+	}
+	u3, err := baseCreate.Set(query.User.Email.Set("carol@example.com")).Do(ctx)
+	if err != nil {
+		t.Fatalf("Create user 3: %v", err)
+	}
+	if u2.Id == u3.Id || u3.Name != nil || u2.Score != 20 || u3.Score != 20 {
+		t.Fatalf("builder isolation failed: u2=%#v u3=%#v", u2, u3)
+	}
+
+	// FindUnique hit & miss.
+	got, err := c.User.FindUnique(ctx, query.User.Email.Equals("alice@example.com"))
+	if err != nil || got == nil || got.Id != u1.Id {
+		t.Fatalf("FindUnique hit = (%#v, %v)", got, err)
+	}
+	miss, err := c.User.FindUnique(ctx, query.User.Email.Equals("nobody@example.com"))
+	if err != nil || miss != nil {
+		t.Fatalf("FindUnique miss = (%#v, %v), want (nil, nil)", miss, err)
+	}
+
+	// Take(0), Skip without Take, First overriding Take while keeping Skip.
+	zeroRows, err := c.User.Query().Take(0).Do(ctx)
+	if err != nil || len(zeroRows) != 0 {
+		t.Fatalf("Take(0) = (%d rows, %v)", len(zeroRows), err)
+	}
+	skipped, err := c.User.Query().OrderBy(query.User.Email.Asc()).Skip(1).Do(ctx)
+	if err != nil || len(skipped) != 2 || skipped[0].Email != "bob@example.com" {
+		t.Fatalf("Skip(1) without Take = (%#v, %v)", skipped, err)
+	}
+	firstSkipped, err := c.User.Query().OrderBy(query.User.Email.Asc()).Take(10).Skip(1).First(ctx)
+	if err != nil || firstSkipped == nil || firstSkipped.Email != "bob@example.com" {
+		t.Fatalf("First with Take(10).Skip(1) = (%#v, %v)", firstSkipped, err)
+	}
+
+	// IsNull, SetNull, In (empty & multi), NotIn (empty & multi), AND/OR/NOT.
+	nullNameUsers, err := c.User.Query().Where(query.User.Name.IsNull()).Do(ctx)
+	if err != nil || len(nullNameUsers) != 1 || nullNameUsers[0].Id != u3.Id {
+		t.Fatalf("IsNull = (%#v, %v)", nullNameUsers, err)
+	}
+	emptyIn, err := c.User.Query().Where(query.User.Id.In()).Do(ctx)
+	if err != nil || len(emptyIn) != 0 {
+		t.Fatalf("empty In = (%d, %v)", len(emptyIn), err)
+	}
+	emptyNotIn, err := c.User.Query().Where(query.User.Id.NotIn()).Do(ctx)
+	if err != nil || len(emptyNotIn) != 3 {
+		t.Fatalf("empty NotIn = (%d, %v)", len(emptyNotIn), err)
+	}
+	compound, err := c.User.Query().Where(
+		query.User.OR(
+			query.User.Email.Equals("alice@example.com"),
+			query.User.AND(query.User.Score.Gte(20), query.User.NOT(query.User.Name.IsNull())),
+		),
+	).OrderBy(query.User.Email.Asc()).Do(ctx)
+	if err != nil || len(compound) != 2 || compound[0].Email != "alice@example.com" || compound[1].Email != "bob@example.com" {
+		t.Fatalf("compound OR/AND/NOT = (%#v, %v)", compound, err)
+	}
+
+	// UpdateOne refreshes @updatedAt & SetNull works.
+	prevUpdated := u2.UpdatedAt
+	time.Sleep(5 * time.Millisecond)
+	updated, err := c.User.Update().
+		Where(query.User.Id.Equals(u2.Id)).
+		Set(query.User.Name.SetNull(), query.User.Score.Set(99)).
+		Do(ctx)
+	if err != nil || updated == nil || updated.Name != nil || updated.Score != 99 {
+		t.Fatalf("UpdateOne = (%#v, %v)", updated, err)
+	}
+	if !updated.UpdatedAt.After(prevUpdated) {
+		t.Fatalf("expected UpdatedAt to advance: prev=%v got=%v", prevUpdated, updated.UpdatedAt)
+	}
+
+	// UpdateOne miss returns (nil, nil).
+	updatedMiss, err := c.User.Update().Where(query.User.Id.Equals("missing")).Set(query.User.Score.Set(1)).Do(ctx)
+	if err != nil || updatedMiss != nil {
+		t.Fatalf("UpdateOne miss = (%#v, %v)", updatedMiss, err)
+	}
+
+	// UpsertOne: insert, update on conflict, and DO NOTHING returning existing row.
+	up1, err := c.User.UpsertOne(ctx,
+		query.User.Email.Equals("dave@example.com"),
+		[]query.UserSetClause{query.User.Email.Set("dave@example.com"), query.User.Score.Set(5)},
+		[]query.UserSetClause{query.User.Score.Set(50)},
+	)
+	if err != nil || up1 == nil || up1.Score != 5 {
+		t.Fatalf("UpsertOne insert = (%#v, %v)", up1, err)
+	}
+	up2, err := c.User.UpsertOne(ctx,
+		query.User.Email.Equals("dave@example.com"),
+		[]query.UserSetClause{query.User.Email.Set("dave@example.com"), query.User.Score.Set(5)},
+		[]query.UserSetClause{query.User.Score.Set(50)},
+	)
+	if err != nil || up2 == nil || up2.Score != 50 {
+		t.Fatalf("UpsertOne conflict update = (%#v, %v)", up2, err)
+	}
+	up3, err := c.User.UpsertOne(ctx,
+		query.User.Email.Equals("dave@example.com"),
+		[]query.UserSetClause{query.User.Email.Set("dave@example.com"), query.User.Score.Set(1)},
+		nil,
+	)
+	if err != nil || up3 == nil || up3.Score != 50 {
+		t.Fatalf("UpsertOne DO NOTHING = (%#v, %v)", up3, err)
+	}
+
+	// Count, Aggregate, AggregateWhere, GroupBy, GroupByWhere.
+	cnt, err := c.User.Query().Where(query.User.Score.Gte(20)).Count(ctx)
+	if err != nil || cnt != 3 {
+		t.Fatalf("Count = (%d, %v), want 3", cnt, err)
+	}
+	agg, err := c.User.AggregateWhere(ctx,
+		[]query.UserWhereClause{query.User.Score.Gt(0)},
+		query.UserAggregateOption{Fn: "sum", Field: query.UserScoreColumn},
+		query.UserAggregateOption{Fn: "MAX", Field: query.UserScoreColumn},
+		query.UserAggregateOption{Fn: "avg", Field: query.UserScoreColumn},
+	)
+	if err != nil || agg.Count != 4 || agg.Sum["score"] == nil || *agg.Sum["score"] != 179 {
+		t.Fatalf("AggregateWhere = (%#v, %v)", agg, err)
+	}
+	gb, err := c.User.GroupByWhere(ctx,
+		[]string{query.UserRoleColumn},
+		[]query.UserWhereClause{query.User.Score.Gt(0)},
+		query.UserAggregateOption{Fn: "SUM", Field: query.UserScoreColumn},
+	)
+	if err != nil || len(gb) != 2 {
+		t.Fatalf("GroupByWhere = (%#v, %v)", gb, err)
+	}
+
+	// DeleteOne & DeleteMany.
+	delOne, err := c.User.Delete().Where(query.User.Id.Equals(up1.Id)).Do(ctx)
+	if err != nil || delOne == nil || delOne.Email != "dave@example.com" {
+		t.Fatalf("DeleteOne = (%#v, %v)", delOne, err)
+	}
+	delMiss, err := c.User.Delete().Where(query.User.Id.Equals(up1.Id)).Do(ctx)
+	if err != nil || delMiss != nil {
+		t.Fatalf("DeleteOne miss = (%#v, %v)", delMiss, err)
+	}
+}
+
+func TestE2EIncludesLikeBulkRawAndConcurrency(t *testing.T) {
+	c := openTestSQLiteClient(t)
+	ctx := context.Background()
+
+	u1, err := c.User.Create().Set(query.User.Email.Set("author1@example.com"), query.User.Name.Set("Author 1")).Do(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, err := c.User.Create().Set(query.User.Email.Set("author2@example.com")).Do(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// BulkCreate with BatchSize, DoReturning, optional FK, and special LIKE chars.
+	pubTrue := true
+	views10 := 10
+	created, err := c.Post.BulkCreate([]query.PostCreateInput{
+		{Title: "50%_off\\sale", Published: &pubTrue, Views: &views10, AuthorId: &u1.Id},
+		{Title: "普通文章_中文", Published: &pubTrue, AuthorId: &u1.Id},
+		{Title: "orphan post", AuthorId: nil},
+		{Title: "author2 post", AuthorId: &u2.Id},
+	}).BatchSize(2).DoReturning(ctx)
+	if err != nil || len(created) != 4 {
+		t.Fatalf("BulkCreate DoReturning = (%d, %v)", len(created), err)
+	}
+
+	// LIKE wildcard escaping: %, _, \, Unicode, StartsWith, EndsWith, Contains.
+	likeHits, err := c.Post.Query().Where(query.Post.Title.Contains("50%_off\\")).Do(ctx)
+	if err != nil || len(likeHits) != 1 || likeHits[0].Title != "50%_off\\sale" {
+		t.Fatalf("Contains escaped = (%#v, %v)", likeHits, err)
+	}
+	startsHits, err := c.Post.Query().Where(query.Post.Title.StartsWith("普通")).Do(ctx)
+	if err != nil || len(startsHits) != 1 {
+		t.Fatalf("StartsWith unicode = (%#v, %v)", startsHits, err)
+	}
+	endsHits, err := c.Post.Query().Where(query.Post.Title.EndsWith("post")).OrderBy(query.Post.Title.Asc()).Do(ctx)
+	if err != nil || len(endsHits) != 2 {
+		t.Fatalf("EndsWith = (%#v, %v)", endsHits, err)
+	}
+
+	// Bidirectional Include preloading: 1:N (User -> Posts) & N:1 (Post -> Author with nil FK).
+	usersWithPosts, err := c.User.Query().
+		OrderBy(query.User.Email.Asc()).
+		Include(query.User.Posts.Fetch()).
+		Do(ctx)
+	if err != nil || len(usersWithPosts) != 2 {
+		t.Fatalf("Include User.Posts = (%#v, %v)", usersWithPosts, err)
+	}
+	if len(usersWithPosts[0].Posts) != 2 || len(usersWithPosts[1].Posts) != 1 {
+		t.Fatalf("preloaded post counts = %d, %d; want 2, 1", len(usersWithPosts[0].Posts), len(usersWithPosts[1].Posts))
+	}
+
+	postsWithAuthor, err := c.Post.Query().
+		OrderBy(query.Post.Title.Asc()).
+		Include(query.Post.Author.Fetch()).
+		Do(ctx)
+	if err != nil || len(postsWithAuthor) != 4 {
+		t.Fatalf("Include Post.Author = (%#v, %v)", postsWithAuthor, err)
+	}
+	var orphanFound, ownedFound bool
+	for _, p := range postsWithAuthor {
+		if p.Title == "orphan post" {
+			if p.Author != nil {
+				t.Fatalf("expected nil Author for orphan post, got %#v", p.Author)
+			}
+			orphanFound = true
+		}
+		if p.Title == "50%_off\\sale" {
+			if p.Author == nil || p.Author.Id != u1.Id {
+				t.Fatalf("expected u1 Author, got %#v", p.Author)
+			}
+			ownedFound = true
+		}
+	}
+	if !orphanFound || !ownedFound {
+		t.Fatalf("missing expected posts in %#v", postsWithAuthor)
+	}
+
+	// Unknown include relation returns an error.
+	if _, err := c.User.Query().Include(query.UserIncludeClause{Relation: "nonexistent"}).Do(ctx); err == nil {
+		t.Fatal("expected error for unknown include relation")
+	}
+
+	// Raw[T] caching across two distinct struct types + db:"-" + unexported + extra columns.
+	type postSummary struct {
+		Title     string    ` + "`" + `db:"title"` + "`" + `
+		CreatedAt time.Time ` + "`" + `db:"created_at"` + "`" + `
+		Ignored   string    ` + "`" + `db:"-"` + "`" + `
+		secret    string
+	}
+	type userTitle struct {
+		Email string ` + "`" + `db:"email"` + "`" + `
+	}
+	for i := 0; i < 3; i++ {
+		sums, err := client.Raw[postSummary](ctx, c, ` + "`" + `SELECT title, created_at, 'extra1' AS x1, 'extra2' AS x2 FROM posts ORDER BY title` + "`" + `)
+		if err != nil || len(sums) != 4 || sums[0].CreatedAt.IsZero() || sums[0].Ignored != "" || sums[0].secret != "" {
+			t.Fatalf("Raw[postSummary] iter %d = (%#v, %v)", i, sums, err)
+		}
+		ut, err := client.Raw[userTitle](ctx, c, ` + "`" + `SELECT email FROM users ORDER BY email` + "`" + `)
+		if err != nil || len(ut) != 2 || ut[0].Email != "author1@example.com" {
+			t.Fatalf("Raw[userTitle] iter %d = (%#v, %v)", i, ut, err)
+		}
+	}
+
+	// RawRows with NULL values across multiple rows (verifies clear(values) reuse).
+	rawMaps, err := c.RawRows(ctx, ` + "`" + `SELECT email, name FROM users ORDER BY email` + "`" + `)
+	if err != nil || len(rawMaps) != 2 {
+		t.Fatalf("RawRows = (%#v, %v)", rawMaps, err)
+	}
+	if rawMaps[0]["name"] != "Author 1" || rawMaps[1]["name"] != nil {
+		t.Fatalf("RawRows NULL handling failed: row0=%#v row1=%#v", rawMaps[0], rawMaps[1])
+	}
+
+	// Nested TxWithOptions + SAVEPOINT rollback & commit.
+	err = c.TxWithOptions(ctx, nil, func(tx *client.Client) error {
+		if _, err := tx.User.Create().Set(query.User.Email.Set("outer@example.com")).Do(ctx); err != nil {
+			return err
+		}
+		_ = tx.Tx(ctx, func(inner *client.Client) error {
+			if _, err := inner.User.Create().Set(query.User.Email.Set("rolledback@example.com")).Do(ctx); err != nil {
+				return err
+			}
+			return fmt.Errorf("force savepoint rollback")
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("TxWithOptions error: %v", err)
+	}
+	if u, _ := c.User.FindUnique(ctx, query.User.Email.Equals("outer@example.com")); u == nil {
+		t.Fatal("outer tx row should have committed")
+	}
+	if u, _ := c.User.FindUnique(ctx, query.User.Email.Equals("rolledback@example.com")); u != nil {
+		t.Fatal("inner savepoint row should have rolled back")
+	}
+
+	// Concurrent shared QueryBuilder branching under -race.
+	baseQ := c.Post.Query().Where(query.Post.Published.Equals(true))
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				var q client.PostQueryBuilder
+				if id%2 == 0 {
+					q = baseQ.Where(query.Post.Title.Contains("50%_off\\")).Take(1)
+				} else {
+					q = baseQ.Where(query.Post.Title.StartsWith("普通")).OrderBy(query.Post.Title.Desc()).Take(5)
+				}
+				rows, err := q.Do(ctx)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(rows) != 1 {
+					errCh <- fmt.Errorf("goroutine %d got %d rows, want 1", id, len(rows))
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+`

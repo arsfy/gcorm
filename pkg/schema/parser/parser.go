@@ -421,18 +421,33 @@ func (p *parser) parseField() ast.FieldDecl {
 	}
 }
 
+func tokensAdjacent(prev, next Token) bool {
+	prevLen := len(prev.Value)
+	if prev.RawLen > 0 {
+		prevLen = prev.RawLen
+	}
+	return prev.Pos.Offset+prevLen == next.Pos.Offset
+}
+
+func (p *parser) peekAdjacent(prev Token, typ TokenType) bool {
+	if p.pos >= len(p.tokens) {
+		return false
+	}
+	next := p.tokens[p.pos]
+	return next.Type == typ && tokensAdjacent(prev, next)
+}
+
 func (p *parser) parseFieldType() ast.FieldType {
 	nameTok := p.advance()
 	ft := ast.FieldType{Name: nameTok.Value, Span: tokenSpan(nameTok)}
 	// Modifiers must be immediately adjacent (no trivia skipping).
-	switch p.peek() {
-	case TokenQuestion:
+	if p.peekAdjacent(nameTok, TokenQuestion) {
 		q := p.advance()
 		ft.IsOptional = true
 		ft.Span.End = tokenSpan(q).End
-	case TokenLBracket:
-		p.advance() // [
-		if p.peek() == TokenRBracket {
+	} else if p.peekAdjacent(nameTok, TokenLBracket) {
+		lb := p.advance() // [
+		if p.peekAdjacent(lb, TokenRBracket) {
 			rb := p.advance()
 			ft.IsList = true
 			ft.Span.End = tokenSpan(rb).End
@@ -523,13 +538,13 @@ func (p *parser) parseAttribute(isModelLevel bool) ast.Attribute {
 	var lastTok = startTok
 
 	// Attribute name follows immediately (no trivia skip).
-	if p.peek() == TokenIdent {
+	if p.peekAdjacent(startTok, TokenIdent) {
 		lastTok = p.advance()
 		name = lastTok.Value
 		// Dotted names like db.VarChar.
-		for p.peek() == TokenDot {
+		for p.peekAdjacent(lastTok, TokenDot) {
 			dotTok := p.current()
-			if p.pos+1 >= len(p.tokens) || p.tokens[p.pos+1].Type != TokenIdent {
+			if p.pos+1 >= len(p.tokens) || p.tokens[p.pos+1].Type != TokenIdent || !tokensAdjacent(dotTok, p.tokens[p.pos+1]) {
 				p.addError(dotTok.Pos, "expected identifier after '.' in attribute name")
 				break
 			}
@@ -544,7 +559,7 @@ func (p *parser) parseAttribute(isModelLevel bool) ast.Attribute {
 	var args []ast.AttributeArg
 
 	// Parenthesized arguments follow immediately (no trivia skip).
-	if p.peek() == TokenLParen {
+	if p.peekAdjacent(lastTok, TokenLParen) {
 		p.advance() // (
 		args = p.parseAttributeArgs()
 		if rparen, ok := p.expect(TokenRParen); ok {
@@ -642,9 +657,9 @@ func (p *parser) parseIdentOrFuncCall() ast.Expression {
 	lastTok := nameTok
 
 	// Dotted identifier (e.g. db.uuid).
-	for p.peek() == TokenDot {
+	for p.peekAdjacent(lastTok, TokenDot) {
 		dotTok := p.current()
-		if p.pos+1 >= len(p.tokens) || p.tokens[p.pos+1].Type != TokenIdent {
+		if p.pos+1 >= len(p.tokens) || p.tokens[p.pos+1].Type != TokenIdent || !tokensAdjacent(dotTok, p.tokens[p.pos+1]) {
 			p.addError(dotTok.Pos, "expected identifier after '.'")
 			break
 		}
