@@ -214,6 +214,26 @@ func TestFastAbsAcrossDirectoryChanges(t *testing.T) {
 	if !strings.Contains(fileContent(t, f2, "client/client.go"), `"example.com/two/gen/model"`) {
 		t.Fatal("d2 did not resolve module example.com/two after Chdir")
 	}
+
+	// Simulate Linux inode reuse: cache points to a deleted directory with the
+	// same FileInfo as the current directory. fastAbs must not return the
+	// deleted path.
+	dot, err := os.Stat(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwdCacheMu.Lock()
+	cwdCacheInfo = dot
+	cwdCacheDir = filepath.Join(t.TempDir(), "deleted-dir")
+	cwdCacheMu.Unlock()
+
+	f3, err := NewGenerator(s).Generate()
+	if err != nil {
+		t.Fatalf("d2 Generate() after stale cache error: %v", err)
+	}
+	if !strings.Contains(fileContent(t, f3, "client/client.go"), `"example.com/two/gen/model"`) {
+		t.Fatal("stale deleted cwdCacheDir was not invalidated")
+	}
 }
 
 // TestGeneratedClientEndToEndSQLite verifies every optimized runtime code path

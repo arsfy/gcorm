@@ -9,6 +9,7 @@ import (
 	"go/format"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -253,10 +254,8 @@ func validateSchemaNames(s *ir.Schema) error {
 				continue
 			}
 			tail := other.Name[len(m.Name):]
-			for _, suffix := range generatedTypeSuffixes {
-				if tail == suffix {
-					return fmt.Errorf("model name %q conflicts with generated type %q for model %q; rename one of the models", other.Name, other.Name, m.Name)
-				}
+			if slices.Contains(generatedTypeSuffixes, tail) {
+				return fmt.Errorf("model name %q conflicts with generated type %q for model %q; rename one of the models", other.Name, other.Name, m.Name)
 			}
 		}
 	}
@@ -647,12 +646,19 @@ func fastAbs(path string) (string, error) {
 		return filepath.Abs(path)
 	}
 	cwdCacheMu.RLock()
-	if cwdCacheInfo != nil && os.SameFile(dot, cwdCacheInfo) {
-		wd := cwdCacheDir
-		cwdCacheMu.RUnlock()
-		return filepath.Join(wd, path), nil
-	}
+	cachedInfo, cachedDir := cwdCacheInfo, cwdCacheDir
 	cwdCacheMu.RUnlock()
+
+	// Verify both that "." matches the cached inode AND that cachedDir still
+	// exists and points to that same live inode. On Linux filesystems (ext4/
+	// tmpfs), a newly created temp directory can reuse a recently deleted
+	// directory's inode; checking os.Stat(cachedDir) prevents returning a
+	// stale deleted path.
+	if cachedInfo != nil && os.SameFile(dot, cachedInfo) {
+		if dirInfo, statErr := os.Stat(cachedDir); statErr == nil && os.SameFile(dot, dirInfo) {
+			return filepath.Join(cachedDir, path), nil
+		}
+	}
 
 	wd, err := os.Getwd()
 	if err != nil {
