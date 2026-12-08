@@ -1,3 +1,20 @@
+## v0.2.5
+
+### Changed
+
+- Removed blank database driver imports (`github.com/go-sql-driver/mysql`,
+  `github.com/jackc/pgx/v5/stdlib`, and `modernc.org/sqlite`) from the library
+  packages `pkg/tooling/migrate` and `pkg/tooling/introspect`. External
+  projects importing `pkg/tooling/dbpush`, `pkg/tooling/migrate`, or
+  `pkg/tooling/introspect` no longer pull in unused database drivers (such as
+  the full `modernc.org/sqlite` dependency tree) into their module graph or
+  compiled binaries.
+  - The `gco` CLI binary (`cmd/gco`) continues to register all three drivers.
+  - Library callers passing an existing `*sql.DB` (e.g. `dbpush.Push`,
+    `migrate.Deploy`, `dbpush.IntrospectDatabase`) are unaffected; callers
+    invoking CLI entrypoints (`dbpush.Run`, `migrate.Run`, `introspect.Run`)
+    programmatically should blank-import the driver(s) they need.
+
 ## v0.2.4
 
 ### Added
