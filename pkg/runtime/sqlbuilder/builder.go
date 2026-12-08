@@ -21,13 +21,18 @@ var pgPlaceholders = [65]string{
 
 // Builder constructs parameterized SQL queries.
 type Builder struct {
-	buf        []byte
-	inlineBuf  [128]byte
-	args       []any
+	inlineBuf  [192]byte
+	inlineLen  int
+	heapBuf    []byte // non-nil only once query exceeds len(inlineBuf)
+	inlineArgs [8]any
+	argLen     int
+	heapArgs   []any // non-nil only once args exceed len(inlineArgs)
 	paramCount int
 	dialect    string // "postgresql", "mysql", "sqlite"
-	limit      *int
-	offset     *int
+	limit      int
+	offset     int
+	hasLimit   bool
+	hasOffset  bool
 	returning  string
 	inSet      bool
 	hasWhere   bool
@@ -58,30 +63,115 @@ var ErrPlaceholderMismatch = errors.New("sqlbuilder: placeholder/argument count 
 
 // New creates a Builder for the given dialect.
 func New(dialect string) *Builder {
-	b := &Builder{dialect: dialect}
-	b.buf = b.inlineBuf[:0]
-	return b
+	return &Builder{dialect: dialect}
 }
 
-func (b *Builder) ensureBuf() {
-	if b.buf == nil {
-		b.buf = b.inlineBuf[:0]
+func (b *Builder) bufLen() int {
+	if b.heapBuf != nil {
+		return len(b.heapBuf)
 	}
+	return b.inlineLen
+}
+
+func (b *Builder) bufBytes() []byte {
+	if b.heapBuf != nil {
+		return b.heapBuf
+	}
+	return b.inlineBuf[:b.inlineLen]
+}
+
+func (b *Builder) writeString(s string) {
+	if b.heapBuf != nil {
+		b.heapBuf = append(b.heapBuf, s...)
+		return
+	}
+	if b.inlineLen+len(s) <= len(b.inlineBuf) {
+		b.inlineLen += copy(b.inlineBuf[b.inlineLen:], s)
+		return
+	}
+	b.spillBuf(len(s))
+	b.heapBuf = append(b.heapBuf, s...)
+}
+
+func (b *Builder) writeByte(c byte) {
+	if b.heapBuf != nil {
+		b.heapBuf = append(b.heapBuf, c)
+		return
+	}
+	if b.inlineLen < len(b.inlineBuf) {
+		b.inlineBuf[b.inlineLen] = c
+		b.inlineLen++
+		return
+	}
+	b.spillBuf(1)
+	b.heapBuf = append(b.heapBuf, c)
+}
+
+func (b *Builder) spillBuf(extra int) {
+	capHint := len(b.inlineBuf)*2 + extra
+	hb := make([]byte, b.inlineLen, capHint)
+	copy(hb, b.inlineBuf[:b.inlineLen])
+	b.heapBuf = hb
 }
 
 func (b *Builder) writeSep() {
-	b.ensureBuf()
-	if len(b.buf) > 0 {
-		b.buf = append(b.buf, ' ')
+	if b.bufLen() > 0 {
+		b.writeByte(' ')
 	}
 }
 
-func appendPlaceholder(dst []byte, dialect string, n int) []byte {
-	if dialect == "postgresql" {
-		dst = append(dst, '$')
-		return strconv.AppendInt(dst, int64(n), 10)
+func (b *Builder) writePlaceholder(n int) {
+	if b.dialect == "postgresql" {
+		if n > 0 && n < len(pgPlaceholders) {
+			b.writeString(pgPlaceholders[n])
+			return
+		}
+		var tmp [24]byte
+		tmp[0] = '$'
+		num := strconv.AppendInt(tmp[:1], int64(n), 10)
+		b.writeString(string(num))
+		return
 	}
-	return append(dst, '?')
+	b.writeByte('?')
+}
+
+func (b *Builder) appendArg(v any) {
+	if b.heapArgs != nil {
+		b.heapArgs = append(b.heapArgs, v)
+		return
+	}
+	if b.argLen < len(b.inlineArgs) {
+		b.inlineArgs[b.argLen] = v
+		b.argLen++
+		return
+	}
+	ha := make([]any, b.argLen, b.argLen*2+1)
+	copy(ha, b.inlineArgs[:b.argLen])
+	b.heapArgs = append(ha, v)
+}
+
+func (b *Builder) appendArgs(vals []any) {
+	if len(vals) == 0 {
+		return
+	}
+	if b.heapArgs != nil {
+		b.heapArgs = append(b.heapArgs, vals...)
+		return
+	}
+	if b.argLen+len(vals) <= len(b.inlineArgs) {
+		b.argLen += copy(b.inlineArgs[b.argLen:], vals)
+		return
+	}
+	ha := make([]any, b.argLen, b.argLen+len(vals)+4)
+	copy(ha, b.inlineArgs[:b.argLen])
+	b.heapArgs = append(ha, vals...)
+}
+
+func (b *Builder) argsSlice() []any {
+	if b.heapArgs != nil {
+		return b.heapArgs
+	}
+	return b.inlineArgs[:b.argLen]
 }
 
 // Placeholder returns the next placeholder token and advances the counter.
@@ -100,12 +190,12 @@ func (b *Builder) Placeholder() string {
 func (b *Builder) Select(columns ...string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "SELECT "...)
+	b.writeString("SELECT ")
 	for i, c := range columns {
 		if i > 0 {
-			b.buf = append(b.buf, ", "...)
+			b.writeString(", ")
 		}
-		b.buf = append(b.buf, c...)
+		b.writeString(c)
 	}
 	return b
 }
@@ -114,8 +204,8 @@ func (b *Builder) Select(columns ...string) *Builder {
 func (b *Builder) From(table string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "FROM "...)
-	b.buf = append(b.buf, table...)
+	b.writeString("FROM ")
+	b.writeString(table)
 	return b
 }
 
@@ -124,9 +214,9 @@ func (b *Builder) From(table string) *Builder {
 func (b *Builder) Where(condition string, args ...any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "WHERE "...)
-	b.buf = b.rewriteInto(b.buf, condition, len(args))
-	b.args = append(b.args, args...)
+	b.writeString("WHERE ")
+	b.rewriteCondition(condition, len(args))
+	b.appendArgs(args)
 	b.hasWhere = true
 	return b
 }
@@ -135,9 +225,9 @@ func (b *Builder) Where(condition string, args ...any) *Builder {
 func (b *Builder) And(condition string, args ...any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "AND "...)
-	b.buf = b.rewriteInto(b.buf, condition, len(args))
-	b.args = append(b.args, args...)
+	b.writeString("AND ")
+	b.rewriteCondition(condition, len(args))
+	b.appendArgs(args)
 	return b
 }
 
@@ -145,9 +235,9 @@ func (b *Builder) And(condition string, args ...any) *Builder {
 func (b *Builder) Or(condition string, args ...any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "OR "...)
-	b.buf = b.rewriteInto(b.buf, condition, len(args))
-	b.args = append(b.args, args...)
+	b.writeString("OR ")
+	b.rewriteCondition(condition, len(args))
+	b.appendArgs(args)
 	return b
 }
 
@@ -173,22 +263,21 @@ func (b *Builder) appendGroup(prefix string, fn func(*Builder)) *Builder {
 		dialect:    b.dialect,
 		paramCount: b.paramCount,
 	}
-	sub.buf = sub.inlineBuf[:0]
 	fn(sub)
 	if sub.err != nil && b.err == nil {
 		b.err = sub.err
 	}
 	b.paramCount = sub.paramCount
-	b.args = append(b.args, sub.args...)
-	inner := strings.TrimPrefix(string(sub.buf), "WHERE ")
+	b.appendArgs(sub.argsSlice())
+	inner := strings.TrimPrefix(string(sub.bufBytes()), "WHERE ")
 	if inner == "" {
 		return b
 	}
 	b.writeSep()
-	b.buf = append(b.buf, prefix...)
-	b.buf = append(b.buf, '(')
-	b.buf = append(b.buf, inner...)
-	b.buf = append(b.buf, ')')
+	b.writeString(prefix)
+	b.writeByte('(')
+	b.writeString(inner)
+	b.writeByte(')')
 	if prefix == "WHERE " {
 		b.hasWhere = true
 	}
@@ -218,33 +307,33 @@ func (b *Builder) AndNotIn(column string, vals ...any) *Builder {
 func (b *Builder) appendIn(prefix, column string, negated bool, vals []any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, prefix...)
+	b.writeString(prefix)
 	if prefix == "WHERE " {
 		b.hasWhere = true
 	}
 	if len(vals) == 0 {
 		if negated {
-			b.buf = append(b.buf, "1 = 1"...)
+			b.writeString("1 = 1")
 		} else {
-			b.buf = append(b.buf, "1 = 0"...)
+			b.writeString("1 = 0")
 		}
 		return b
 	}
-	b.buf = append(b.buf, column...)
+	b.writeString(column)
 	if negated {
-		b.buf = append(b.buf, " NOT IN ("...)
+		b.writeString(" NOT IN (")
 	} else {
-		b.buf = append(b.buf, " IN ("...)
+		b.writeString(" IN (")
 	}
 	for i := range vals {
 		if i > 0 {
-			b.buf = append(b.buf, ", "...)
+			b.writeString(", ")
 		}
 		b.paramCount++
-		b.buf = appendPlaceholder(b.buf, b.dialect, b.paramCount)
+		b.writePlaceholder(b.paramCount)
 	}
-	b.buf = append(b.buf, ')')
-	b.args = append(b.args, vals...)
+	b.writeByte(')')
+	b.appendArgs(vals)
 	return b
 }
 
@@ -252,20 +341,22 @@ func (b *Builder) appendIn(prefix, column string, negated bool, vals []any) *Bui
 func (b *Builder) OrderBy(clause string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "ORDER BY "...)
-	b.buf = append(b.buf, clause...)
+	b.writeString("ORDER BY ")
+	b.writeString(clause)
 	return b
 }
 
 // Limit adds a LIMIT clause.
 func (b *Builder) Limit(n int) *Builder {
-	b.limit = &n
+	b.limit = n
+	b.hasLimit = true
 	return b
 }
 
 // Offset adds an OFFSET clause.
 func (b *Builder) Offset(n int) *Builder {
-	b.offset = &n
+	b.offset = n
+	b.hasOffset = true
 	return b
 }
 
@@ -273,8 +364,8 @@ func (b *Builder) Offset(n int) *Builder {
 func (b *Builder) Insert(table string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "INSERT INTO "...)
-	b.buf = append(b.buf, table...)
+	b.writeString("INSERT INTO ")
+	b.writeString(table)
 	return b
 }
 
@@ -282,14 +373,14 @@ func (b *Builder) Insert(table string) *Builder {
 func (b *Builder) Columns(cols ...string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, '(')
+	b.writeByte('(')
 	for i, c := range cols {
 		if i > 0 {
-			b.buf = append(b.buf, ", "...)
+			b.writeString(", ")
 		}
-		b.buf = append(b.buf, c...)
+		b.writeString(c)
 	}
-	b.buf = append(b.buf, ')')
+	b.writeByte(')')
 	return b
 }
 
@@ -297,16 +388,16 @@ func (b *Builder) Columns(cols ...string) *Builder {
 func (b *Builder) Values(vals ...any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "VALUES ("...)
+	b.writeString("VALUES (")
 	for i := range vals {
 		if i > 0 {
-			b.buf = append(b.buf, ", "...)
+			b.writeString(", ")
 		}
 		b.paramCount++
-		b.buf = appendPlaceholder(b.buf, b.dialect, b.paramCount)
+		b.writePlaceholder(b.paramCount)
 	}
-	b.buf = append(b.buf, ')')
-	b.args = append(b.args, vals...)
+	b.writeByte(')')
+	b.appendArgs(vals)
 	return b
 }
 
@@ -314,8 +405,8 @@ func (b *Builder) Values(vals ...any) *Builder {
 func (b *Builder) Update(table string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "UPDATE "...)
-	b.buf = append(b.buf, table...)
+	b.writeString("UPDATE ")
+	b.writeString(table)
 	return b
 }
 
@@ -323,16 +414,16 @@ func (b *Builder) Update(table string) *Builder {
 func (b *Builder) Set(column string, value any) *Builder {
 	b.paramCount++
 	if b.inSet {
-		b.buf = append(b.buf, ", "...)
+		b.writeString(", ")
 	} else {
 		b.writeSep()
-		b.buf = append(b.buf, "SET "...)
+		b.writeString("SET ")
 		b.inSet = true
 	}
-	b.buf = append(b.buf, column...)
-	b.buf = append(b.buf, " = "...)
-	b.buf = appendPlaceholder(b.buf, b.dialect, b.paramCount)
-	b.args = append(b.args, value)
+	b.writeString(column)
+	b.writeString(" = ")
+	b.writePlaceholder(b.paramCount)
+	b.appendArg(value)
 	return b
 }
 
@@ -340,8 +431,8 @@ func (b *Builder) Set(column string, value any) *Builder {
 func (b *Builder) Delete(table string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "DELETE FROM "...)
-	b.buf = append(b.buf, table...)
+	b.writeString("DELETE FROM ")
+	b.writeString(table)
 	return b
 }
 
@@ -350,18 +441,18 @@ func (b *Builder) Delete(table string) *Builder {
 func (b *Builder) OnConflictDoNothing(columns ...string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "ON CONFLICT"...)
+	b.writeString("ON CONFLICT")
 	if len(columns) > 0 {
-		b.buf = append(b.buf, " ("...)
+		b.writeString(" (")
 		for i, c := range columns {
 			if i > 0 {
-				b.buf = append(b.buf, ", "...)
+				b.writeString(", ")
 			}
-			b.buf = append(b.buf, c...)
+			b.writeString(c)
 		}
-		b.buf = append(b.buf, ')')
+		b.writeByte(')')
 	}
-	b.buf = append(b.buf, " DO NOTHING"...)
+	b.writeString(" DO NOTHING")
 	return b
 }
 
@@ -369,16 +460,16 @@ func (b *Builder) OnConflictDoNothing(columns ...string) *Builder {
 func (b *Builder) OnConflictDoUpdate(conflictCols []string, assignments string, args ...any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "ON CONFLICT ("...)
+	b.writeString("ON CONFLICT (")
 	for i, c := range conflictCols {
 		if i > 0 {
-			b.buf = append(b.buf, ", "...)
+			b.writeString(", ")
 		}
-		b.buf = append(b.buf, c...)
+		b.writeString(c)
 	}
-	b.buf = append(b.buf, ") DO UPDATE SET "...)
-	b.buf = b.rewriteInto(b.buf, assignments, len(args))
-	b.args = append(b.args, args...)
+	b.writeString(") DO UPDATE SET ")
+	b.rewriteCondition(assignments, len(args))
+	b.appendArgs(args)
 	return b
 }
 
@@ -386,9 +477,9 @@ func (b *Builder) OnConflictDoUpdate(conflictCols []string, assignments string, 
 func (b *Builder) OnDuplicateKeyUpdate(assignments string, args ...any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "ON DUPLICATE KEY UPDATE "...)
-	b.buf = b.rewriteInto(b.buf, assignments, len(args))
-	b.args = append(b.args, args...)
+	b.writeString("ON DUPLICATE KEY UPDATE ")
+	b.rewriteCondition(assignments, len(args))
+	b.appendArgs(args)
 	return b
 }
 
@@ -404,11 +495,11 @@ func (b *Builder) Returning(columns ...string) *Builder {
 func (b *Builder) Join(joinType, table, condition string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, joinType...)
-	b.buf = append(b.buf, " JOIN "...)
-	b.buf = append(b.buf, table...)
-	b.buf = append(b.buf, " ON "...)
-	b.buf = append(b.buf, condition...)
+	b.writeString(joinType)
+	b.writeString(" JOIN ")
+	b.writeString(table)
+	b.writeString(" ON ")
+	b.writeString(condition)
 	return b
 }
 
@@ -416,12 +507,12 @@ func (b *Builder) Join(joinType, table, condition string) *Builder {
 func (b *Builder) GroupBy(columns ...string) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "GROUP BY "...)
+	b.writeString("GROUP BY ")
 	for i, c := range columns {
 		if i > 0 {
-			b.buf = append(b.buf, ", "...)
+			b.writeString(", ")
 		}
-		b.buf = append(b.buf, c...)
+		b.writeString(c)
 	}
 	return b
 }
@@ -430,38 +521,49 @@ func (b *Builder) GroupBy(columns ...string) *Builder {
 func (b *Builder) Having(condition string, args ...any) *Builder {
 	b.inSet = false
 	b.writeSep()
-	b.buf = append(b.buf, "HAVING "...)
-	b.buf = b.rewriteInto(b.buf, condition, len(args))
-	b.args = append(b.args, args...)
+	b.writeString("HAVING ")
+	b.rewriteCondition(condition, len(args))
+	b.appendArgs(args)
 	return b
 }
 
 // Build returns the assembled SQL string and a defensive copy of collected arguments.
 func (b *Builder) Build() (string, []any) {
+	srcArgs := b.argsSlice()
+	var args []any
+	if len(srcArgs) > 0 {
+		args = make([]any, len(srcArgs))
+		copy(args, srcArgs)
+	}
+	raw := b.bufBytes()
+	if !b.hasLimit && !b.hasOffset && b.returning == "" {
+		return string(raw), args
+	}
+
 	var out []byte
 	var stackBuf [256]byte
 	extra := 0
-	if b.limit != nil || b.offset != nil {
+	if b.hasLimit || b.hasOffset {
 		extra += 48
 	}
 	if b.returning != "" {
 		extra += len(b.returning) + 1
 	}
-	need := len(b.buf) + extra
+	need := len(raw) + extra
 	if need <= len(stackBuf) {
 		out = stackBuf[:0]
 	} else {
 		out = make([]byte, 0, need)
 	}
-	out = append(out, b.buf...)
+	out = append(out, raw...)
 
-	if b.limit != nil {
+	if b.hasLimit {
 		if len(out) > 0 {
 			out = append(out, ' ')
 		}
 		out = append(out, "LIMIT "...)
-		out = strconv.AppendInt(out, int64(*b.limit), 10)
-	} else if b.offset != nil {
+		out = strconv.AppendInt(out, int64(b.limit), 10)
+	} else if b.hasOffset {
 		switch b.dialect {
 		case "mysql":
 			if len(out) > 0 {
@@ -475,12 +577,12 @@ func (b *Builder) Build() (string, []any) {
 			out = append(out, "LIMIT -1"...)
 		}
 	}
-	if b.offset != nil {
+	if b.hasOffset {
 		if len(out) > 0 {
 			out = append(out, ' ')
 		}
 		out = append(out, "OFFSET "...)
-		out = strconv.AppendInt(out, int64(*b.offset), 10)
+		out = strconv.AppendInt(out, int64(b.offset), 10)
 	}
 	if b.returning != "" {
 		if len(out) > 0 {
@@ -489,83 +591,127 @@ func (b *Builder) Build() (string, []any) {
 		out = append(out, b.returning...)
 	}
 
-	var args []any
-	if len(b.args) > 0 {
-		args = make([]any, len(b.args))
-		copy(args, b.args)
-	}
 	return string(out), args
 }
 
-// rewriteInto appends condition s to dst with parameter "?" tokens rewritten
+// pgSpecial marks bytes that require special handling during PostgreSQL
+// placeholder rewriting.
+var pgSpecial = [256]bool{
+	'\'': true,
+	'"':  true,
+	'-':  true,
+	'/':  true,
+	'$':  true,
+	'?':  true,
+}
+
+func isSimplePlaceholderBefore(s string, i int) bool {
+	if i > 0 && isQuestionOperatorPrefixByte(s[i-1]) {
+		return false
+	}
+	j := i - 1
+	for j >= 0 && isSpaceByte(s[j]) {
+		j--
+	}
+	if j < 0 {
+		return true
+	}
+	switch s[j] {
+	case '=', ',', '(', '<', '>', '+', '*':
+		return true
+	}
+	return false
+}
+
+// rewriteCondition appends condition s to b with parameter "?" tokens rewritten
 // to dialect-specific placeholders.
 // PostgreSQL overloads "?" as an operator character, so its path first skips
 // quoted/commented text and only preserves a question mark as an operator when
 // the surrounding significant tokens form an infix expression. A mismatch
 // between detected placeholders and nArgs is recorded for Err; the parameter
 // counter always advances by nArgs so numbering stays aligned with args.
-func (b *Builder) rewriteInto(dst []byte, s string, nArgs int) []byte {
+func (b *Builder) rewriteCondition(s string, nArgs int) {
 	if b.dialect != "postgresql" {
 		// For mysql/sqlite "?" is already correct; just bump the counter.
 		b.recordPlaceholderMismatch(s, countQuestionPlaceholders(s, b.dialect), nArgs)
 		b.paramCount += nArgs
-		return append(dst, s...)
+		b.writeString(s)
+		return
 	}
 	// Even without arguments the condition is scanned: a "?" that is not a
 	// PostgreSQL operator is a placeholder with no argument (a mismatch); the
 	// text itself is returned unchanged in that case.
 	base := b.paramCount
 	found := 0
+	copyStart := 0
 	for i := 0; i < len(s); {
-		switch {
-		case s[i] == '\'':
-			n := quotedTokenLen(s[i:], '\'', isPostgresEscapeString(s, i))
-			dst = append(dst, s[i:i+n]...)
-			i += n
-		case s[i] == '"':
-			n := quotedTokenLen(s[i:], '"', false)
-			dst = append(dst, s[i:i+n]...)
-			i += n
-		case strings.HasPrefix(s[i:], "--"):
-			n := lineCommentLen(s[i:])
-			dst = append(dst, s[i:i+n]...)
-			i += n
-		case strings.HasPrefix(s[i:], "/*"):
-			n := blockCommentLen(s[i:])
-			dst = append(dst, s[i:i+n]...)
-			i += n
-		case isIdentByte(s[i]):
-			// Identifiers may contain "$" after their first character
-			// (a$b$), which must not open a dollar-quoted string.
-			n := identifierLen(s[i:])
-			dst = append(dst, s[i:i+n]...)
-			i += n
-		case s[i] == '$':
+		c := s[i]
+		if !pgSpecial[c] {
+			if isIdentByte(c) {
+				i += identifierLen(s[i:])
+			} else {
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			i += quotedTokenLen(s[i:], '\'', isPostgresEscapeString(s, i))
+		case '"':
+			i += quotedTokenLen(s[i:], '"', false)
+		case '-':
+			if i+1 < len(s) && s[i+1] == '-' {
+				i += lineCommentLen(s[i:])
+			} else {
+				i++
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				i += blockCommentLen(s[i:])
+			} else {
+				i++
+			}
+		case '$':
 			if tag := dollarQuoteTag(s[i:]); tag != "" {
-				n := dollarQuotedTokenLen(s[i:], tag)
-				dst = append(dst, s[i:i+n]...)
-				i += n
+				i += dollarQuotedTokenLen(s[i:], tag)
+			} else {
+				i++
+			}
+		case '?':
+			if !isSimplePlaceholderBefore(s, i) && isPostgresQuestionOperator(s, i) {
+				i++
 				continue
 			}
-			dst = append(dst, s[i])
-			i++
-		case s[i] == '?' && !isPostgresQuestionOperator(s, i):
 			found++
 			if found <= nArgs {
-				dst = append(dst, '$')
-				dst = strconv.AppendInt(dst, int64(base+found), 10)
-			} else {
-				dst = append(dst, '?')
+				if i > copyStart {
+					b.writeString(s[copyStart:i])
+				}
+				b.writePlaceholder(base + found)
+				copyStart = i + 1
 			}
-			i++
-		default:
-			dst = append(dst, s[i])
 			i++
 		}
 	}
+	if copyStart < len(s) {
+		b.writeString(s[copyStart:])
+	}
 	b.recordPlaceholderMismatch(s, found, nArgs)
 	b.paramCount = base + nArgs
-	return dst
+}
+
+var nonPGSpecial = [256]bool{
+	'\'': true,
+	'"':  true,
+	'`':  true,
+	'[':  true,
+	'-':  true,
+	'#':  true,
+	'/':  true,
+	'?':  true,
+	':':  true,
+	'@':  true,
+	'$':  true,
 }
 
 // countQuestionPlaceholders counts "?" outside string literals, quoted
@@ -574,34 +720,58 @@ func countQuestionPlaceholders(s, dialect string) int {
 	count := 0
 	mysql := dialect == "mysql"
 	for i := 0; i < len(s); {
-		switch {
-		case s[i] == '\'' || s[i] == '"':
-			i += quotedTokenLen(s[i:], s[i], mysql)
-		case s[i] == '`':
+		c := s[i]
+		if !nonPGSpecial[c] {
+			i++
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			i += quotedTokenLen(s[i:], c, mysql)
+		case '`':
 			i += quotedTokenLen(s[i:], '`', false)
-		case !mysql && s[i] == '[':
-			if end := strings.IndexByte(s[i:], ']'); end >= 0 {
-				i += end + 1
+		case '[':
+			if !mysql {
+				if end := strings.IndexByte(s[i:], ']'); end >= 0 {
+					i += end + 1
+				} else {
+					i = len(s)
+				}
 			} else {
-				i = len(s)
+				i++
 			}
-		case strings.HasPrefix(s[i:], "--"), mysql && s[i] == '#':
-			i += lineCommentLen(s[i:])
-		case strings.HasPrefix(s[i:], "/*"):
-			if end := strings.Index(s[i+2:], "*/"); end >= 0 {
-				i += end + 4
+		case '-':
+			if i+1 < len(s) && s[i+1] == '-' {
+				i += lineCommentLen(s[i:])
 			} else {
-				i = len(s)
+				i++
 			}
-		case s[i] == '?':
+		case '#':
+			if mysql {
+				i += lineCommentLen(s[i:])
+			} else {
+				i++
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				if end := strings.Index(s[i+2:], "*/"); end >= 0 {
+					i += end + 4
+				} else {
+					i = len(s)
+				}
+			} else {
+				i++
+			}
+		case '?':
 			if i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
 				return -1 // numbered parameter (?NNN) may be reused
 			}
 			count++
 			i++
-		case !mysql && (s[i] == ':' || s[i] == '@' || s[i] == '$') && i+1 < len(s) && isNamedParamStart(s[i+1]):
-			return -1 // SQLite named parameter
-		default:
+		case ':', '@', '$':
+			if !mysql && i+1 < len(s) && isNamedParamStart(s[i+1]) {
+				return -1 // SQLite named parameter
+			}
 			i++
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"text/template"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
@@ -78,28 +79,41 @@ func (g *Generator) Generate() ([]*GeneratedFile, error) {
 		return nil, err
 	}
 
-	if len(g.schema.Models) > 0 && g.baseImportPath() == "" {
-		return nil, fmt.Errorf("cannot determine the Go module path for generated imports in output %q: no go.mod found in the output directory or any parent; pass WithModulePath to set the base import path explicitly", g.output)
+	var baseImport string
+	if len(g.schema.Models) > 0 {
+		baseImport = g.baseImportPath()
+		if baseImport == "" {
+			return nil, fmt.Errorf("cannot determine the Go module path for generated imports in output %q: no go.mod found in the output directory or any parent; pass WithModulePath to set the base import path explicitly", g.output)
+		}
 	}
 
-	var files []*GeneratedFile
+	sortedModels := make([]*ir.Model, len(g.schema.Models))
+	copy(sortedModels, g.schema.Models)
+	sort.Slice(sortedModels, func(i, j int) bool { return sortedModels[i].Name < sortedModels[j].Name })
+
+	metas := make([]*modelMeta, len(sortedModels))
+	for i, m := range sortedModels {
+		metas[i] = buildModelMeta(m)
+	}
+
+	files := make([]*GeneratedFile, 0, len(sortedModels)+3)
 
 	// Generate model types.
-	modelFiles, err := g.generateModels()
+	modelFiles, err := g.generateModels(sortedModels, metas)
 	if err != nil {
 		return nil, fmt.Errorf("generate models: %w", err)
 	}
 	files = append(files, modelFiles...)
 
 	// Generate query builders.
-	queryFiles, err := g.generateQueries()
+	queryFiles, err := g.generateQueries(sortedModels, metas, baseImport)
 	if err != nil {
 		return nil, fmt.Errorf("generate queries: %w", err)
 	}
 	files = append(files, queryFiles...)
 
 	// Generate client entry point.
-	clientFile, err := g.generateClient()
+	clientFile, err := g.generateClient(sortedModels, metas, baseImport)
 	if err != nil {
 		return nil, fmt.Errorf("generate client: %w", err)
 	}
@@ -125,15 +139,21 @@ func (g *Generator) Manifest() *ir.GenerationManifest {
 }
 
 // generateModels produces model struct and enum type files.
-func (g *Generator) generateModels() ([]*GeneratedFile, error) {
-	var files []*GeneratedFile
+func (g *Generator) generateModels(models []*ir.Model, metas []*modelMeta) ([]*GeneratedFile, error) {
+	files := make([]*GeneratedFile, 0, 2)
 
 	// Enums file.
 	if len(g.schema.Enums) > 0 {
-		content, err := g.renderTemplate("enums", enumsTmpl, map[string]any{
-			"Package": g.pkg,
-			"Enums":   g.schema.Enums,
-		})
+		var content []byte
+		var err error
+		if enumsTmpl == defaultEnumsTmplSrc {
+			content, err = emitEnums(g.schema.Enums)
+		} else {
+			content, err = g.renderTemplate("enums", enumsTmpl, map[string]any{
+				"Package": g.pkg,
+				"Enums":   g.schema.Enums,
+			})
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -144,16 +164,18 @@ func (g *Generator) generateModels() ([]*GeneratedFile, error) {
 	}
 
 	// Model structs file.
-	if len(g.schema.Models) > 0 {
-		models := make([]*ir.Model, len(g.schema.Models))
-		copy(models, g.schema.Models)
-		sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
-
-		content, err := g.renderTemplate("models", modelsTmpl, map[string]any{
-			"Package": g.pkg,
-			"Models":  models,
-			"GoType":  goTypeForField,
-		})
+	if len(models) > 0 {
+		var content []byte
+		var err error
+		if modelsTmpl == defaultModelsTmplSrc {
+			content, err = emitModels(metas)
+		} else {
+			content, err = g.renderTemplate("models", modelsTmpl, map[string]any{
+				"Package": g.pkg,
+				"Models":  models,
+				"GoType":  goTypeForField,
+			})
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -167,24 +189,28 @@ func (g *Generator) generateModels() ([]*GeneratedFile, error) {
 }
 
 // generateQueries produces query builder files per model.
-func (g *Generator) generateQueries() ([]*GeneratedFile, error) {
-	var files []*GeneratedFile
+func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, baseImport string) ([]*GeneratedFile, error) {
+	files := make([]*GeneratedFile, 0, len(models))
+	modelImport := baseImport + "/model"
+	useFast := queryTmpl == defaultQueryTmplSrc
 
-	models := make([]*ir.Model, len(g.schema.Models))
-	copy(models, g.schema.Models)
-	sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
-
-	for _, model := range models {
-		content, err := g.renderTemplate("query_"+model.Name, queryTmpl, map[string]any{
-			"Package":     g.pkg,
-			"Model":       model,
-			"GoType":      queryGoTypeForField,
-			"SetGoType":   setGoTypeForField,
-			"Lower":       toLowerFirst,
-			"ModelImport": g.baseImportPath() + "/model",
-		})
-		if err != nil {
-			return nil, err
+	for i, model := range models {
+		var content []byte
+		var err error
+		if useFast {
+			content = emitQuery(metas[i], modelImport)
+		} else {
+			content, err = g.renderTemplate("query_"+model.Name, queryTmpl, map[string]any{
+				"Package":     g.pkg,
+				"Model":       model,
+				"GoType":      queryGoTypeForField,
+				"SetGoType":   setGoTypeForField,
+				"Lower":       toLowerFirst,
+				"ModelImport": modelImport,
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 		files = append(files, &GeneratedFile{
 			Path:    filepath.Join("query", strings.ToLower(model.Name)+".go"),
@@ -219,18 +245,18 @@ func validateSchemaNames(s *ir.Schema) error {
 		seenLower[key] = m.Name
 	}
 
-	modelNames := make(map[string]bool, len(s.Models))
-	for _, m := range s.Models {
-		modelNames[m.Name] = true
-	}
-
 	// A model name must not collide with a type name derived from another
 	// model (e.g. model "UserQuery" vs. type "UserQuery" from model "User").
 	for _, m := range s.Models {
-		for _, suffix := range generatedTypeSuffixes {
-			derived := m.Name + suffix
-			if modelNames[derived] {
-				return fmt.Errorf("model name %q conflicts with generated type %q for model %q; rename one of the models", derived, derived, m.Name)
+		for _, other := range s.Models {
+			if len(other.Name) <= len(m.Name) || !strings.HasPrefix(other.Name, m.Name) {
+				continue
+			}
+			tail := other.Name[len(m.Name):]
+			for _, suffix := range generatedTypeSuffixes {
+				if tail == suffix {
+					return fmt.Errorf("model name %q conflicts with generated type %q for model %q; rename one of the models", other.Name, other.Name, m.Name)
+				}
 			}
 		}
 	}
@@ -265,20 +291,22 @@ func validateSchemaNames(s *ir.Schema) error {
 }
 
 // generateClient produces the main client entry point.
-func (g *Generator) generateClient() (*GeneratedFile, error) {
-	models := make([]*ir.Model, len(g.schema.Models))
-	copy(models, g.schema.Models)
-	sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
-
-	content, err := g.renderTemplate("client", clientTmpl, map[string]any{
-		"Package":    g.pkg,
-		"Models":     models,
-		"Includes":   buildModelIncludes(g.schema),
-		"BaseImport": g.baseImportPath(),
-		"Dialect":    g.dialect,
-	})
-	if err != nil {
-		return nil, err
+func (g *Generator) generateClient(models []*ir.Model, metas []*modelMeta, baseImport string) (*GeneratedFile, error) {
+	var content []byte
+	var err error
+	if clientTmpl == defaultClientTmplSrc {
+		content = emitClient(metas, buildModelIncludes(g.schema), baseImport, g.dialect)
+	} else {
+		content, err = g.renderTemplate("client", clientTmpl, map[string]any{
+			"Package":    g.pkg,
+			"Models":     models,
+			"Includes":   buildModelIncludes(g.schema),
+			"BaseImport": baseImport,
+			"Dialect":    g.dialect,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &GeneratedFile{
 		Path:    filepath.Join("client", "client.go"),
@@ -604,12 +632,45 @@ func hasEnumFields(m *ir.Model) bool {
 	return false
 }
 
+var (
+	cwdCacheMu   sync.RWMutex
+	cwdCacheInfo os.FileInfo
+	cwdCacheDir  string
+)
+
+func fastAbs(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path), nil
+	}
+	dot, err := os.Stat(".")
+	if err != nil {
+		return filepath.Abs(path)
+	}
+	cwdCacheMu.RLock()
+	if cwdCacheInfo != nil && os.SameFile(dot, cwdCacheInfo) {
+		wd := cwdCacheDir
+		cwdCacheMu.RUnlock()
+		return filepath.Join(wd, path), nil
+	}
+	cwdCacheMu.RUnlock()
+
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	cwdCacheMu.Lock()
+	cwdCacheInfo = dot
+	cwdCacheDir = wd
+	cwdCacheMu.Unlock()
+	return filepath.Join(wd, path), nil
+}
+
 func (g *Generator) baseImportPath() string {
 	if g.modulePath != "" {
 		return strings.TrimSuffix(g.modulePath, "/")
 	}
 
-	output, err := filepath.Abs(g.output)
+	output, err := fastAbs(g.output)
 	if err != nil {
 		return ""
 	}
@@ -632,14 +693,8 @@ func findModule(dir string) (modulePath, moduleDir string) {
 	for {
 		data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 		if err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "module ") {
-					fields := strings.Fields(line)
-					if len(fields) >= 2 {
-						return fields[1], dir
-					}
-				}
+			if mod := parseModulePath(data); mod != "" {
+				return mod, dir
 			}
 		}
 
@@ -649,6 +704,34 @@ func findModule(dir string) (modulePath, moduleDir string) {
 		}
 		dir = parent
 	}
+}
+
+func parseModulePath(data []byte) string {
+	for len(data) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
+			line = data[:idx]
+			data = data[idx+1:]
+		} else {
+			line = data
+			data = nil
+		}
+		line = bytes.TrimSpace(line)
+		if bytes.HasPrefix(line, []byte("module ")) || bytes.HasPrefix(line, []byte("module\t")) {
+			rest := bytes.TrimSpace(line[len("module"):])
+			if len(rest) == 0 {
+				continue
+			}
+			end := 0
+			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' && rest[end] != '\r' {
+				end++
+			}
+			if end > 0 {
+				return string(rest[:end])
+			}
+		}
+	}
+	return ""
 }
 
 // scalarGoType maps schema scalar types to Go types.
@@ -685,6 +768,22 @@ func toLowerFirst(s string) string {
 	if s == "" {
 		return s
 	}
+	b := s[0]
+	if b < utf8.RuneSelf {
+		if b >= 'A' && b <= 'Z' {
+			var buf [64]byte
+			if len(s) <= len(buf) {
+				buf[0] = b + ('a' - 'A')
+				copy(buf[1:], s[1:])
+				return string(buf[:len(s)])
+			}
+			out := make([]byte, len(s))
+			out[0] = b + ('a' - 'A')
+			copy(out[1:], s[1:])
+			return string(out)
+		}
+		return s
+	}
 	r := []rune(s)
 	r[0] = unicode.ToLower(r[0])
 	return string(r)
@@ -694,12 +793,63 @@ func toUpperFirst(s string) string {
 	if s == "" {
 		return s
 	}
+	b := s[0]
+	if b < utf8.RuneSelf {
+		if b >= 'a' && b <= 'z' {
+			var buf [64]byte
+			if len(s) <= len(buf) {
+				buf[0] = b - ('a' - 'A')
+				copy(buf[1:], s[1:])
+				return string(buf[:len(s)])
+			}
+			out := make([]byte, len(s))
+			out[0] = b - ('a' - 'A')
+			copy(out[1:], s[1:])
+			return string(out)
+		}
+		return s
+	}
 	r := []rune(s)
 	r[0] = unicode.ToUpper(r[0])
 	return string(r)
 }
 
 func toSnakeCase(s string) string {
+	allLowerASCII := true
+	isASCII := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			isASCII = false
+			allLowerASCII = false
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			allLowerASCII = false
+		}
+	}
+	if allLowerASCII {
+		return s
+	}
+	if isASCII {
+		var stack [64]byte
+		out := stack[:0]
+		if len(s)*2 > len(stack) {
+			out = make([]byte, 0, len(s)+4)
+		}
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				if i > 0 {
+					out = append(out, '_')
+				}
+				out = append(out, c+('a'-'A'))
+			} else {
+				out = append(out, c)
+			}
+		}
+		return string(out)
+	}
 	var result []rune
 	for i, r := range s {
 		if unicode.IsUpper(r) && i > 0 {

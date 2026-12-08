@@ -13,9 +13,10 @@ import (
 type Lexer struct {
 	filename string
 	src      []byte
-	offset   int // current byte offset
-	line     int // 1-based current line
-	column   int // 1-based current column
+	srcStr   string // single copy for zero-alloc token value slicing
+	offset   int    // current byte offset
+	line     int    // 1-based current line
+	column   int    // 1-based current column
 	errors   []string
 }
 
@@ -24,6 +25,7 @@ func NewLexer(filename string, src []byte) *Lexer {
 	return &Lexer{
 		filename: filename,
 		src:      src,
+		srcStr:   string(src),
 		offset:   0,
 		line:     1,
 		column:   1,
@@ -45,6 +47,9 @@ func (l *Lexer) peek() (rune, int) {
 	if l.offset >= len(l.src) {
 		return 0, 0
 	}
+	if b := l.src[l.offset]; b < utf8.RuneSelf {
+		return rune(b), 1
+	}
 	return utf8.DecodeRune(l.src[l.offset:])
 }
 
@@ -53,15 +58,28 @@ func (l *Lexer) advance() rune {
 	if l.offset >= len(l.src) {
 		return 0
 	}
+	if b := l.src[l.offset]; b < utf8.RuneSelf {
+		l.offset++
+		if b == '\n' {
+			l.line++
+			l.column = 1
+		} else {
+			l.column++
+		}
+		return rune(b)
+	}
 	r, size := utf8.DecodeRune(l.src[l.offset:])
 	l.offset += size
-	if r == '\n' {
-		l.line++
-		l.column = 1
-	} else {
-		l.column++
-	}
+	l.column++
 	return r
+}
+
+func isASCIIIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isASCIIIdentContinue(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 // NextToken returns the next token from the source.
@@ -70,59 +88,76 @@ func (l *Lexer) NextToken() Token {
 		return Token{Type: TokenEOF, Value: "", Pos: l.pos()}
 	}
 
-	r, _ := l.peek()
+	b := l.src[l.offset]
 
 	// Newlines
-	if r == '\n' {
+	if b == '\n' {
 		pos := l.pos()
-		l.advance()
+		l.offset++
+		l.line++
+		l.column = 1
 		return Token{Type: TokenNewline, Value: "\n", Pos: pos}
 	}
 
 	// Whitespace (excluding newlines)
-	if r == ' ' || r == '\t' || r == '\r' {
+	if b == ' ' || b == '\t' || b == '\r' {
 		return l.readWhitespace()
 	}
 
+	// Identifiers and keywords (ASCII fast path)
+	if isASCIIIdentStart(b) {
+		return l.readIdent()
+	}
+
 	// Comments: // and ///
-	if r == '/' && l.offset+1 < len(l.src) && l.src[l.offset+1] == '/' {
+	if b == '/' && l.offset+1 < len(l.src) && l.src[l.offset+1] == '/' {
 		return l.readComment()
 	}
 
 	// String literals
-	if r == '"' {
+	if b == '"' {
 		return l.readString()
 	}
 
 	// Numbers, including a leading minus sign when it is immediately followed
 	// by a digit.
-	isDigit := r >= '0' && r <= '9'
-	hasLeadingMinus := r == '-' && l.offset+1 < len(l.src) && l.src[l.offset+1] >= '0' && l.src[l.offset+1] <= '9'
-	if isDigit || hasLeadingMinus {
+	if (b >= '0' && b <= '9') || (b == '-' && l.offset+1 < len(l.src) && l.src[l.offset+1] >= '0' && l.src[l.offset+1] <= '9') {
 		return l.readNumber()
 	}
 
-	// Identifiers and keywords (true/false)
-	if r == '_' || unicode.IsLetter(r) {
-		return l.readIdent()
+	// Non-ASCII identifier start
+	if b >= utf8.RuneSelf {
+		r, _ := utf8.DecodeRune(l.src[l.offset:])
+		if unicode.IsLetter(r) {
+			return l.readIdent()
+		}
 	}
 
 	// Symbols
 	return l.readSymbol()
 }
 
+// skipWhitespace advances past horizontal whitespace without allocating a Token.
+func (l *Lexer) skipWhitespace() {
+	src := l.src
+	off := l.offset
+	for off < len(src) {
+		b := src[off]
+		if b != ' ' && b != '\t' && b != '\r' {
+			break
+		}
+		off++
+	}
+	l.column += off - l.offset
+	l.offset = off
+}
+
 // readWhitespace consumes horizontal whitespace (spaces, tabs, carriage returns).
 func (l *Lexer) readWhitespace() Token {
 	pos := l.pos()
 	start := l.offset
-	for l.offset < len(l.src) {
-		r, _ := l.peek()
-		if r != ' ' && r != '\t' && r != '\r' {
-			break
-		}
-		l.advance()
-	}
-	return Token{Type: TokenWhitespace, Value: string(l.src[start:l.offset]), Pos: pos}
+	l.skipWhitespace()
+	return Token{Type: TokenWhitespace, Value: l.srcStr[start:l.offset], Pos: pos}
 }
 
 // readComment consumes a // or /// comment through end of line.
@@ -131,39 +166,117 @@ func (l *Lexer) readComment() Token {
 	start := l.offset
 
 	// Skip the first two slashes
-	l.advance() // /
-	l.advance() // /
+	l.offset += 2
+	l.column += 2
 
 	// Check for doc comment (///)
 	tokenType := TokenLineComment
 	if l.offset < len(l.src) && l.src[l.offset] == '/' {
-		l.advance() // third /
+		l.offset++
+		l.column++
 		tokenType = TokenDocComment
 	}
 
 	// Consume until end of line or EOF
-	for l.offset < len(l.src) {
-		r, _ := l.peek()
-		if r == '\n' {
+	src := l.src
+	for l.offset < len(src) {
+		b := src[l.offset]
+		if b == '\n' {
 			break
 		}
-		l.advance()
+		if b < utf8.RuneSelf {
+			l.offset++
+			l.column++
+		} else {
+			_, size := utf8.DecodeRune(src[l.offset:])
+			l.offset += size
+			l.column++
+		}
 	}
 
-	return Token{Type: tokenType, Value: string(l.src[start:l.offset]), Pos: pos}
+	return Token{Type: tokenType, Value: l.srcStr[start:l.offset], Pos: pos}
 }
 
 // readString consumes a double-quoted string literal with escape sequences.
 func (l *Lexer) readString() Token {
 	pos := l.pos()
 	start := l.offset
-	l.advance() // opening quote
+	l.offset++ // opening quote
+	l.column++
 
+	// Fast path: scan for closing quote without escapes.
+	src := l.src
+	innerStart := l.offset
+	asciiOnly := true
+	for l.offset < len(src) {
+		b := src[l.offset]
+		if b == '"' {
+			innerEnd := l.offset
+			l.offset++
+			l.column++
+			rawLen := l.offset - start
+			rawCols := rawLen
+			if !asciiOnly {
+				rawCols = utf8.RuneCount(src[start:l.offset])
+			}
+			return Token{
+				Type:       TokenString,
+				Value:      l.srcStr[innerStart:innerEnd],
+				Pos:        pos,
+				RawLen:     rawLen,
+				RawColumns: rawCols,
+			}
+		}
+		if b == '\n' {
+			l.addError(pos, "unterminated string literal")
+			rawLen := l.offset - start
+			rawCols := rawLen
+			if !asciiOnly {
+				rawCols = utf8.RuneCount(src[start:l.offset])
+			}
+			return Token{
+				Type:       TokenString,
+				Value:      l.srcStr[innerStart:l.offset],
+				Pos:        pos,
+				RawLen:     rawLen,
+				RawColumns: rawCols,
+			}
+		}
+		if b == '\\' {
+			break
+		}
+		if b < utf8.RuneSelf {
+			l.offset++
+			l.column++
+		} else {
+			asciiOnly = false
+			_, size := utf8.DecodeRune(src[l.offset:])
+			l.offset += size
+			l.column++
+		}
+	}
+	if l.offset >= len(src) {
+		l.addError(pos, "unterminated string literal")
+		rawLen := l.offset - start
+		rawCols := rawLen
+		if !asciiOnly {
+			rawCols = utf8.RuneCount(src[start:l.offset])
+		}
+		return Token{
+			Type:       TokenString,
+			Value:      l.srcStr[innerStart:l.offset],
+			Pos:        pos,
+			RawLen:     rawLen,
+			RawColumns: rawCols,
+		}
+	}
+
+	// Slow path: string contains backslash escapes.
+	var buf strings.Builder
+	buf.WriteString(l.srcStr[innerStart:l.offset])
 	token := func(value string) Token {
 		return Token{Type: TokenString, Value: value, Pos: pos, RawLen: l.offset - start, RawColumns: utf8.RuneCount(l.src[start:l.offset])}
 	}
-
-	var buf strings.Builder
 	for {
 		if l.offset >= len(l.src) {
 			l.addError(pos, "unterminated string literal")
@@ -209,45 +322,51 @@ func (l *Lexer) readString() Token {
 func (l *Lexer) readNumber() Token {
 	pos := l.pos()
 	start := l.offset
-	if l.src[l.offset] == '-' {
-		l.advance()
+	src := l.src
+	off := l.offset
+	if src[off] == '-' {
+		off++
 	}
-	for l.offset < len(l.src) {
-		r, _ := l.peek()
-		if r < '0' || r > '9' {
-			break
-		}
-		l.advance()
+	for off < len(src) && src[off] >= '0' && src[off] <= '9' {
+		off++
 	}
 	// Decimal part
-	if l.offset < len(l.src) && l.src[l.offset] == '.' {
-		next := l.offset + 1
-		if next < len(l.src) && l.src[next] >= '0' && l.src[next] <= '9' {
-			l.advance() // .
-			for l.offset < len(l.src) {
-				r, _ := l.peek()
-				if r < '0' || r > '9' {
-					break
-				}
-				l.advance()
-			}
+	if off+1 < len(src) && src[off] == '.' && src[off+1] >= '0' && src[off+1] <= '9' {
+		off++ // .
+		for off < len(src) && src[off] >= '0' && src[off] <= '9' {
+			off++
 		}
 	}
-	return Token{Type: TokenNumber, Value: string(l.src[start:l.offset]), Pos: pos}
+	l.column += off - l.offset
+	l.offset = off
+	return Token{Type: TokenNumber, Value: l.srcStr[start:off], Pos: pos}
 }
 
 // readIdent consumes an identifier and checks for boolean keywords.
 func (l *Lexer) readIdent() Token {
 	pos := l.pos()
 	start := l.offset
-	for l.offset < len(l.src) {
-		r, _ := l.peek()
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
-			break
+	src := l.src
+	off := l.offset
+	for off < len(src) {
+		b := src[off]
+		if b < utf8.RuneSelf {
+			if !isASCIIIdentContinue(b) {
+				break
+			}
+			off++
+			l.column++
+		} else {
+			r, size := utf8.DecodeRune(src[off:])
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+				break
+			}
+			off += size
+			l.column++
 		}
-		l.advance()
 	}
-	value := string(l.src[start:l.offset])
+	l.offset = off
+	value := l.srcStr[start:off]
 	switch value {
 	case "true":
 		return Token{Type: TokenTrue, Value: value, Pos: pos}
@@ -261,40 +380,48 @@ func (l *Lexer) readIdent() Token {
 // readSymbol consumes a single or multi-character symbol.
 func (l *Lexer) readSymbol() Token {
 	pos := l.pos()
-	r := l.advance()
-	switch r {
-	case '{':
-		return Token{Type: TokenLBrace, Value: "{", Pos: pos}
-	case '}':
-		return Token{Type: TokenRBrace, Value: "}", Pos: pos}
-	case '(':
-		return Token{Type: TokenLParen, Value: "(", Pos: pos}
-	case ')':
-		return Token{Type: TokenRParen, Value: ")", Pos: pos}
-	case '[':
-		return Token{Type: TokenLBracket, Value: "[", Pos: pos}
-	case ']':
-		return Token{Type: TokenRBracket, Value: "]", Pos: pos}
-	case '=':
-		return Token{Type: TokenEquals, Value: "=", Pos: pos}
-	case ',':
-		return Token{Type: TokenComma, Value: ",", Pos: pos}
-	case '.':
-		return Token{Type: TokenDot, Value: ".", Pos: pos}
-	case '?':
-		return Token{Type: TokenQuestion, Value: "?", Pos: pos}
-	case ':':
-		return Token{Type: TokenColon, Value: ":", Pos: pos}
-	case '@':
-		if l.offset < len(l.src) && l.src[l.offset] == '@' {
-			l.advance()
-			return Token{Type: TokenAtAt, Value: "@@", Pos: pos}
+	b := l.src[l.offset]
+	if b < utf8.RuneSelf {
+		l.offset++
+		l.column++
+		switch b {
+		case '{':
+			return Token{Type: TokenLBrace, Value: "{", Pos: pos}
+		case '}':
+			return Token{Type: TokenRBrace, Value: "}", Pos: pos}
+		case '(':
+			return Token{Type: TokenLParen, Value: "(", Pos: pos}
+		case ')':
+			return Token{Type: TokenRParen, Value: ")", Pos: pos}
+		case '[':
+			return Token{Type: TokenLBracket, Value: "[", Pos: pos}
+		case ']':
+			return Token{Type: TokenRBracket, Value: "]", Pos: pos}
+		case '=':
+			return Token{Type: TokenEquals, Value: "=", Pos: pos}
+		case ',':
+			return Token{Type: TokenComma, Value: ",", Pos: pos}
+		case '.':
+			return Token{Type: TokenDot, Value: ".", Pos: pos}
+		case '?':
+			return Token{Type: TokenQuestion, Value: "?", Pos: pos}
+		case ':':
+			return Token{Type: TokenColon, Value: ":", Pos: pos}
+		case '@':
+			if l.offset < len(l.src) && l.src[l.offset] == '@' {
+				l.offset++
+				l.column++
+				return Token{Type: TokenAtAt, Value: "@@", Pos: pos}
+			}
+			return Token{Type: TokenAt, Value: "@", Pos: pos}
+		default:
+			l.addError(pos, fmt.Sprintf("unexpected character %q", rune(b)))
+			return Token{Type: TokenIdent, Value: l.srcStr[pos.Offset:l.offset], Pos: pos}
 		}
-		return Token{Type: TokenAt, Value: "@", Pos: pos}
-	default:
-		l.addError(pos, fmt.Sprintf("unexpected character %q", r))
-		return Token{Type: TokenIdent, Value: string(r), Pos: pos}
 	}
+	r := l.advance()
+	l.addError(pos, fmt.Sprintf("unexpected character %q", r))
+	return Token{Type: TokenIdent, Value: l.srcStr[pos.Offset:l.offset], Pos: pos}
 }
 
 // addError records a lexer error with position info.
@@ -312,8 +439,32 @@ func (l *Lexer) addError(pos ast.Position, msg string) {
 // The returned slice always ends with a TokenEOF.
 // If lexer errors were encountered, they are returned as a combined error.
 func (l *Lexer) Tokenize() ([]Token, error) {
-	var tokens []Token
+	tokens := make([]Token, 0, len(l.src)/3+8)
 	for {
+		tok := l.NextToken()
+		tokens = append(tokens, tok)
+		if tok.Type == TokenEOF {
+			break
+		}
+	}
+	if len(l.errors) > 0 {
+		return tokens, fmt.Errorf("lexer errors:\n%s", strings.Join(l.errors, "\n"))
+	}
+	return tokens, nil
+}
+
+// tokenizeForParser scans source into dst while skipping horizontal whitespace
+// tokens, which the parser ignores.
+func (l *Lexer) tokenizeForParser(dst []Token) ([]Token, error) {
+	tokens := dst[:0]
+	for {
+		if l.offset < len(l.src) {
+			b := l.src[l.offset]
+			if b == ' ' || b == '\t' || b == '\r' {
+				l.skipWhitespace()
+				continue
+			}
+		}
 		tok := l.NextToken()
 		tokens = append(tokens, tok)
 		if tok.Type == TokenEOF {

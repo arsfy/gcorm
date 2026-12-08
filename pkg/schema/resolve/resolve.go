@@ -201,8 +201,10 @@ func (r *resolver) resolveModel(m *ast.ModelDecl) *ir.Model {
 	}
 
 	// Resolve fields.
+	model.Fields = make([]*ir.Field, 0, len(m.Fields))
+	fieldSlab := make([]ir.Field, len(m.Fields))
 	for i := range m.Fields {
-		field := r.resolveField(&m.Fields[i])
+		field := r.resolveFieldInto(&fieldSlab[i], &m.Fields[i])
 		model.Fields = append(model.Fields, field)
 
 		// Track single-field @id.
@@ -223,13 +225,11 @@ func (r *resolver) resolveModel(m *ast.ModelDecl) *ir.Model {
 	return model
 }
 
-func (r *resolver) resolveField(f *ast.FieldDecl) *ir.Field {
-	field := &ir.Field{
-		Name:       f.Name,
-		IsOptional: f.Type.IsOptional,
-		IsList:     f.Type.IsList,
-		Span:       f.Span,
-	}
+func (r *resolver) resolveFieldInto(field *ir.Field, f *ast.FieldDecl) *ir.Field {
+	field.Name = f.Name
+	field.IsOptional = f.Type.IsOptional
+	field.IsList = f.Type.IsList
+	field.Span = f.Span
 
 	typeName := f.Type.Name
 	switch {

@@ -1164,16 +1164,16 @@ func (v *validator) validateEnum(e ast.EnumDecl) {
 // ---------------------------------------------------------------------------
 
 func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
-	modelFields := make(map[string]map[string]ast.FieldDecl)
-	modelUnique := make(map[string]map[string]bool)
+	modelFields := make(map[string]map[string]*ast.FieldDecl, 8)
+	modelUnique := make(map[string]map[string]bool, 8)
 	for _, doc := range ds.Documents {
 		for _, m := range doc.Models {
-			fields := make(map[string]ast.FieldDecl)
-			for _, f := range m.Fields {
-				fields[f.Name] = f
+			fields := make(map[string]*ast.FieldDecl, len(m.Fields))
+			for i := range m.Fields {
+				fields[m.Fields[i].Name] = &m.Fields[i]
 			}
 			modelFields[m.Name] = fields
-			unique := make(map[string]bool)
+			unique := make(map[string]bool, 4)
 			for _, f := range m.Fields {
 				for _, a := range f.Attributes {
 					if a.Name == "id" || a.Name == "unique" {
@@ -1270,10 +1270,10 @@ func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
 						if strings.EqualFold(strings.ReplaceAll(onUpdate, "_", ""), "SetNull") && lok && !lf.Type.IsOptional {
 							v.addError(a.Span.Start, "onUpdate: SetNull requires optional relation fields")
 						}
-						if strings.EqualFold(strings.ReplaceAll(onDelete, "_", ""), "SetDefault") && lok && !fieldHasAttr(lf, "default") {
+						if strings.EqualFold(strings.ReplaceAll(onDelete, "_", ""), "SetDefault") && lok && !fieldHasAttr(*lf, "default") {
 							v.addError(a.Span.Start, "onDelete: SetDefault requires @default on relation fields")
 						}
-						if strings.EqualFold(strings.ReplaceAll(onUpdate, "_", ""), "SetDefault") && lok && !fieldHasAttr(lf, "default") {
+						if strings.EqualFold(strings.ReplaceAll(onUpdate, "_", ""), "SetDefault") && lok && !fieldHasAttr(*lf, "default") {
 							v.addError(a.Span.Start, "onUpdate: SetDefault requires @default on relation fields")
 						}
 					}

@@ -1,0 +1,4628 @@
+package golang
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/arsfy/gcorm/pkg/schema/ir"
+)
+
+func isValidGoIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if r != '_' && !unicode.IsLetter(r) {
+				return false
+			}
+		} else if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+const padSpaces = "                                                                                                                                "
+
+type codeWriter struct {
+	buf []byte
+}
+
+func newCodeWriter(capHint int) codeWriter {
+	return codeWriter{buf: make([]byte, 0, capHint)}
+}
+
+func (w *codeWriter) str(s string) {
+	w.buf = append(w.buf, s...)
+}
+
+func (w *codeWriter) byte(c byte) {
+	w.buf = append(w.buf, c)
+}
+
+func (w *codeWriter) line(s string) {
+	w.buf = append(w.buf, s...)
+	w.buf = append(w.buf, '\n')
+}
+
+func (w *codeWriter) quoted(s string) {
+	w.buf = strconv.AppendQuote(w.buf, s)
+}
+
+func (w *codeWriter) int(n int) {
+	w.buf = strconv.AppendInt(w.buf, int64(n), 10)
+}
+
+func (w *codeWriter) spaces(n int) {
+	for n > len(padSpaces) {
+		w.buf = append(w.buf, padSpaces...)
+		n -= len(padSpaces)
+	}
+	if n > 0 {
+		w.buf = append(w.buf, padSpaces[:n]...)
+	}
+}
+
+type fieldMeta struct {
+	field         *ir.Field
+	goName        string // Upper(field.Name)
+	lowerName     string // Lower(field.Name)
+	colName       string // DBName or snake_case(field.Name)
+	colQuoted     string // Go string literal of colName, e.g. "created_at"
+	pgColQuoted   string // Go string literal of PG/SQLite quoted column, e.g. "\"created_at\""
+	myColQuoted   string // Go string literal of MySQL quoted column, e.g. "`created_at`"
+	tagCol        string // quoteTagValue(colName)
+	modelGoType   string // goTypeForField(f)
+	queryGoType   string // queryGoTypeForField(f)
+	setGoType     string // setGoTypeForField(f) (used when optional)
+	createGoType  string // createInputGoType(f)
+	isRelation    bool
+	isComparable  bool // Int/SmallInt/BigInt/Float/Decimal/DateTime
+	isString      bool
+	isDateTime    bool
+	isJSON        bool
+	isEnum        bool
+	isCUID        bool
+	isUpdatedAt   bool
+	hasDBDefault  bool
+	isWritable    bool
+	isGenerated   bool
+	isList        bool
+}
+
+type modelMeta struct {
+	model               *ir.Model
+	lowerName           string
+	tableName           string
+	tableQuoted         string
+	pgTableQuoted       string // Go string literal of `"table"`
+	myTableQuoted       string // Go string literal of `` `table` ``
+	fields              []fieldMeta
+	scalarFields        []*fieldMeta
+	relationFields      []*fieldMeta
+	writableFields      []*fieldMeta
+	generatedFields     []*fieldMeta
+	listFields          []*fieldMeta
+	cuidFields          []*fieldMeta
+	updatedAtFields     []*fieldMeta
+	uniqueFields        []*fieldMeta
+	singlePK            *fieldMeta
+	pkColumnsLit        string
+	pgColumnsCSVQuoted  string // Go string literal of `"col1", "col2"`
+	myColumnsCSVQuoted  string // Go string literal of `` `col1`, `col2` ``
+	pgSelectFromQuoted  string // Go string literal of `SELECT "c1", ... FROM "t"`
+	mySelectFromQuoted  string // Go string literal of "SELECT `c1`, ... FROM `t`"
+	scalarColNamesCSV   string
+	writableColNamesCSV string
+	scanDests           string
+	scanDestsClient     string
+	needsTime           bool
+	needsJSON           bool
+	hasEnum             bool
+	hasAutoFill         bool
+}
+
+func buildModelMeta(m *ir.Model) *modelMeta {
+	mm := &modelMeta{
+		model:       m,
+		lowerName:   toLowerFirst(m.Name),
+		tableName:   m.TableName(),
+		fields:      make([]fieldMeta, len(m.Fields)),
+	}
+	mm.tableQuoted = strconv.Quote(mm.tableName)
+	mm.pgTableQuoted = strconv.Quote(quotePGIdent(mm.tableName))
+	mm.myTableQuoted = strconv.Quote(quoteMySQLIdent(mm.tableName))
+
+	inComposite := make(map[string]bool)
+	if m.PrimaryKey != nil {
+		for _, f := range m.PrimaryKey.Fields {
+			inComposite[f] = true
+		}
+	}
+	for _, idx := range m.Indexes {
+		if idx.IsUnique {
+			for _, f := range idx.Fields {
+				inComposite[f] = true
+			}
+		}
+	}
+
+	var singlePKName string
+	if m.PrimaryKey != nil && len(m.PrimaryKey.Fields) == 1 {
+		singlePKName = m.PrimaryKey.Fields[0]
+	}
+
+	var fieldByName map[string]*fieldMeta
+	if m.PrimaryKey != nil && len(m.PrimaryKey.Fields) > 0 {
+		fieldByName = make(map[string]*fieldMeta, len(m.Fields))
+	}
+
+	for i, f := range m.Fields {
+		fm := &mm.fields[i]
+		fm.field = f
+		fm.goName = toUpperFirst(f.Name)
+		fm.lowerName = toLowerFirst(f.Name)
+		fm.isRelation = f.Type == ir.FieldKindRelation
+		fm.isEnum = f.Type == ir.FieldKindEnum
+		fm.modelGoType = goTypeForField(f)
+		fm.isList = f.IsList
+		if fm.isEnum {
+			mm.hasEnum = true
+		}
+		if fm.isRelation {
+			mm.relationFields = append(mm.relationFields, fm)
+			continue
+		}
+
+		fm.colName = columnName(f)
+		fm.colQuoted = strconv.Quote(fm.colName)
+		fm.pgColQuoted = strconv.Quote(quotePGIdent(fm.colName))
+		fm.myColQuoted = strconv.Quote(quoteMySQLIdent(fm.colName))
+		fm.tagCol = quoteTagValueStr(fm.colName)
+		fm.queryGoType = queryGoTypeForField(f)
+		if f.IsOptional {
+			fm.setGoType = setGoTypeForField(f)
+		} else {
+			fm.setGoType = fm.queryGoType
+		}
+		if f.Type == ir.FieldKindScalar {
+			switch f.ScalarType {
+			case "DateTime":
+				fm.isDateTime = true
+				fm.isComparable = true
+				mm.needsTime = true
+			case "Json":
+				fm.isJSON = true
+				mm.needsJSON = true
+			case "String":
+				fm.isString = true
+			case "Int", "SmallInt", "BigInt", "Float", "Decimal":
+				fm.isComparable = true
+			}
+		}
+		fm.isGenerated = f.IsGenerated
+		fm.isWritable = !f.IsGenerated
+		fm.isCUID = isCUIDField(f)
+		fm.isUpdatedAt = isUpdatedAtField(f)
+		fm.hasDBDefault = hasDBDefault(f)
+		fm.createGoType = createInputGoType(f)
+
+		mm.scalarFields = append(mm.scalarFields, fm)
+		if fieldByName != nil {
+			fieldByName[f.Name] = fm
+		}
+		if singlePKName != "" && f.Name == singlePKName {
+			mm.singlePK = fm
+		}
+		if fm.isWritable {
+			mm.writableFields = append(mm.writableFields, fm)
+			if fm.isCUID {
+				mm.cuidFields = append(mm.cuidFields, fm)
+			}
+			if fm.isUpdatedAt {
+				mm.updatedAtFields = append(mm.updatedAtFields, fm)
+			}
+		} else {
+			mm.generatedFields = append(mm.generatedFields, fm)
+		}
+		if fm.isList {
+			mm.listFields = append(mm.listFields, fm)
+		}
+		if f.IsID || f.IsUnique || inComposite[f.Name] {
+			mm.uniqueFields = append(mm.uniqueFields, fm)
+		}
+	}
+
+	mm.hasAutoFill = len(mm.cuidFields) > 0 || len(mm.updatedAtFields) > 0
+
+	// Pre-compute quoted column CSV strings and scan destination strings.
+	var pgCols, myCols, scalarQuoted, scanDests, scanDestsClient strings.Builder
+	for i, fm := range mm.scalarFields {
+		if i > 0 {
+			pgCols.WriteString(", ")
+			myCols.WriteString(", ")
+			scalarQuoted.WriteString(", ")
+			scanDests.WriteString(", ")
+			scanDestsClient.WriteString(", ")
+		}
+		pgCols.WriteString(quotePGIdent(fm.colName))
+		myCols.WriteString(quoteMySQLIdent(fm.colName))
+		scalarQuoted.WriteString(fm.colQuoted)
+
+		ref := "&item." + fm.goName
+		switch {
+		case fm.isList:
+			scanDests.WriteString("listScanner{dialect: c.dialect, dest: ")
+			scanDests.WriteString(ref)
+			scanDests.WriteByte('}')
+			scanDestsClient.WriteString("listScanner{dialect: a.client.dialect, dest: ")
+			scanDestsClient.WriteString(ref)
+			scanDestsClient.WriteByte('}')
+		case fm.isDateTime:
+			scanDests.WriteString("timeScanner{dest: ")
+			scanDests.WriteString(ref)
+			scanDests.WriteByte('}')
+			scanDestsClient.WriteString("timeScanner{dest: ")
+			scanDestsClient.WriteString(ref)
+			scanDestsClient.WriteByte('}')
+		default:
+			scanDests.WriteString(ref)
+			scanDestsClient.WriteString(ref)
+		}
+	}
+	mm.pgColumnsCSVQuoted = strconv.Quote(pgCols.String())
+	mm.myColumnsCSVQuoted = strconv.Quote(myCols.String())
+	if m.Schema == "" {
+		mm.pgSelectFromQuoted = strconv.Quote("SELECT " + pgCols.String() + " FROM " + quotePGIdent(mm.tableName))
+		mm.mySelectFromQuoted = strconv.Quote("SELECT " + myCols.String() + " FROM " + quoteMySQLIdent(mm.tableName))
+	}
+	mm.scalarColNamesCSV = scalarQuoted.String()
+	mm.scanDests = scanDests.String()
+	mm.scanDestsClient = scanDestsClient.String()
+
+	var writableQuoted strings.Builder
+	for i, fm := range mm.writableFields {
+		if i > 0 {
+			writableQuoted.WriteString(", ")
+		}
+		writableQuoted.WriteString(fm.colQuoted)
+	}
+	mm.writableColNamesCSV = writableQuoted.String()
+
+	if m.PrimaryKey == nil || len(m.PrimaryKey.Fields) == 0 {
+		mm.pkColumnsLit = "nil"
+	} else {
+		var pk strings.Builder
+		pk.WriteString("[]string{")
+		for i, name := range m.PrimaryKey.Fields {
+			if i > 0 {
+				pk.WriteString(", ")
+			}
+			if fm, ok := fieldByName[name]; ok {
+				pk.WriteString(fm.colQuoted)
+			} else {
+				pk.WriteString(strconv.Quote(name))
+			}
+		}
+		pk.WriteByte('}')
+		mm.pkColumnsLit = pk.String()
+	}
+
+	return mm
+}
+
+func quotePGIdent(name string) string {
+	if strings.IndexByte(name, '"') < 0 {
+		return `"` + name + `"`
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func quoteMySQLIdent(name string) string {
+	if strings.IndexByte(name, '`') < 0 {
+		return "`" + name + "`"
+	}
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+func quoteTagValueStr(s string) string {
+	q := strconv.Quote(s)
+	if strings.IndexByte(q, '`') < 0 {
+		return q
+	}
+	return strings.ReplaceAll(q, "`", `\x60`)
+}
+
+// emitEnums directly emits gofmt-formatted model/enums.go.
+func emitEnums(enums []*ir.Enum) ([]byte, error) {
+	w := newCodeWriter(len(enums) * 320)
+	w.line("// Code generated by GCORM. DO NOT EDIT.")
+	w.line("package model")
+
+	for _, enum := range enums {
+		if !isValidGoIdent(enum.Name) {
+			return nil, fmt.Errorf("invalid Go enum identifier %q", enum.Name)
+		}
+		for _, v := range enum.Values {
+			if !isValidGoIdent(enum.Name + v.Name) {
+				return nil, fmt.Errorf("invalid Go enum value identifier %q", enum.Name+v.Name)
+			}
+		}
+		w.str("\n// ")
+		w.str(enum.Name)
+		w.str(" represents the ")
+		w.str(enum.Name)
+		w.line(" enum type.")
+		w.str("type ")
+		w.str(enum.Name)
+		w.line(" string")
+
+		w.str("\n// ")
+		w.str(enum.Name)
+		w.line(" constants hold the database value (@map name when present).")
+		w.line("const (")
+		maxName := 0
+		for _, v := range enum.Values {
+			if l := len(enum.Name) + len(v.Name); l > maxName {
+				maxName = l
+			}
+		}
+		for _, v := range enum.Values {
+			w.byte('\t')
+			w.str(enum.Name)
+			w.str(v.Name)
+			w.spaces(maxName - (len(enum.Name) + len(v.Name)) + 1)
+			w.str(enum.Name)
+			w.str(" = ")
+			w.quoted(enumDBValue(v))
+			w.byte('\n')
+		}
+		w.line(")")
+
+		w.str("\n// Valid")
+		w.str(enum.Name)
+		w.str("Values returns all valid values for the ")
+		w.str(enum.Name)
+		w.line(" enum.")
+		w.str("func Valid")
+		w.str(enum.Name)
+		w.str("Values() []")
+		w.str(enum.Name)
+		w.line(" {")
+		w.str("\treturn []")
+		w.str(enum.Name)
+		w.line("{")
+		for _, v := range enum.Values {
+			w.str("\t\t")
+			w.str(enum.Name)
+			w.str(v.Name)
+			w.line(",")
+		}
+		w.line("\t}")
+		w.line("}")
+	}
+
+	return w.buf, nil
+}
+
+// emitModels directly emits gofmt-formatted model/models.go.
+func emitModels(metas []*modelMeta) ([]byte, error) {
+	for _, mm := range metas {
+		if !isValidGoIdent(mm.model.Name) {
+			return nil, fmt.Errorf("invalid Go model identifier %q", mm.model.Name)
+		}
+		for i := range mm.fields {
+			if !isValidGoIdent(mm.fields[i].goName) {
+				return nil, fmt.Errorf("invalid Go field identifier %q", mm.fields[i].goName)
+			}
+		}
+	}
+	needsTime := false
+	needsJSON := false
+	est := 256
+	for _, mm := range metas {
+		if mm.needsTime {
+			needsTime = true
+		}
+		if mm.needsJSON {
+			needsJSON = true
+		}
+		est += 128 + len(mm.fields)*64
+	}
+
+	w := newCodeWriter(est)
+	w.line("// Code generated by GCORM. DO NOT EDIT.")
+	w.line("package model")
+
+	if needsJSON && needsTime {
+		w.line("")
+		w.line("import (")
+		w.line("\t\"encoding/json\"")
+		w.line("\t\"time\"")
+		w.line(")")
+	} else if needsJSON {
+		w.line("")
+		w.line("import (")
+		w.line("\t\"encoding/json\"")
+		w.line(")")
+	} else if needsTime {
+		w.line("")
+		w.line("import (")
+		w.line("\t\"time\"")
+		w.line(")")
+	}
+
+	for _, mm := range metas {
+		w.str("\n// ")
+		w.str(mm.model.Name)
+		w.str(" represents the ")
+		w.str(mm.model.Name)
+		w.line(" model.")
+		w.str("type ")
+		w.str(mm.model.Name)
+		w.line(" struct {")
+
+		maxName := 0
+		maxType := 0
+		for _, fm := range mm.scalarFields {
+			if len(fm.goName) > maxName {
+				maxName = len(fm.goName)
+			}
+			if len(fm.modelGoType) > maxType {
+				maxType = len(fm.modelGoType)
+			}
+		}
+		for _, fm := range mm.relationFields {
+			if len(fm.goName) > maxName {
+				maxName = len(fm.goName)
+			}
+			if len(fm.modelGoType) > maxType {
+				maxType = len(fm.modelGoType)
+			}
+		}
+
+		for _, fm := range mm.scalarFields {
+			w.byte('\t')
+			w.str(fm.goName)
+			w.spaces(maxName - len(fm.goName) + 1)
+			w.str(fm.modelGoType)
+			w.spaces(maxType - len(fm.modelGoType) + 1)
+			w.str("`db:")
+			w.str(fm.tagCol)
+			w.str(" json:\"")
+			w.str(fm.lowerName)
+			w.line("\"`")
+		}
+		for _, fm := range mm.relationFields {
+			w.byte('\t')
+			w.str(fm.goName)
+			w.spaces(maxName - len(fm.goName) + 1)
+			w.str(fm.modelGoType)
+			w.spaces(maxType - len(fm.modelGoType) + 1)
+			w.str("`db:\"-\" json:\"")
+			w.str(fm.lowerName)
+			w.line(",omitempty\"`")
+		}
+		w.line("}")
+	}
+
+	return w.buf, nil
+}
+
+// emitQuery directly emits gofmt-formatted query/<model>.go.
+func emitQuery(mm *modelMeta, modelImport string) []byte {
+	name := mm.model.Name
+	lower := mm.lowerName
+	w := newCodeWriter(4096 + len(mm.fields)*1400)
+
+	w.line("// Code generated by GCORM. DO NOT EDIT.")
+	w.line("package query")
+
+	if mm.needsJSON || mm.needsTime || mm.hasEnum {
+		w.line("")
+		w.line("import (")
+		if mm.needsJSON {
+			w.line("\t\"encoding/json\"")
+		}
+		if mm.needsTime {
+			w.line("\t\"time\"")
+		}
+		if mm.hasEnum {
+			if mm.needsJSON || mm.needsTime {
+				w.byte('\n')
+			}
+			w.str("\t\"")
+			w.str(modelImport)
+			w.line("\"")
+		}
+		w.line(")")
+	}
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("QueryOption configures a ")
+	w.str(name)
+	w.line(" query.")
+	w.str("type ")
+	w.str(name)
+	w.line("QueryOption interface {")
+	w.str("\tapply")
+	w.str(name)
+	w.str("Query(*")
+	w.str(name)
+	w.line("QueryConfig)")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("QueryConfig collects query parameters for ")
+	w.str(name)
+	w.line(".")
+	w.str("type ")
+	w.str(name)
+	w.line("QueryConfig struct {")
+	w.str("\tWheres   []")
+	w.str(name)
+	w.line("WhereClause")
+	w.str("\tOrderBys []")
+	w.str(name)
+	w.line("OrderByClause")
+	w.str("\tIncludes []")
+	w.str(name)
+	w.line("IncludeClause")
+	w.line("\tTake     *int")
+	w.line("\tSkip     *int")
+	w.line("}")
+
+	w.str("\n// Apply")
+	w.str(name)
+	w.line("Options applies a list of query options to produce a QueryConfig.")
+	w.str("func Apply")
+	w.str(name)
+	w.str("Options(opts []")
+	w.str(name)
+	w.str("QueryOption) ")
+	w.str(name)
+	w.line("QueryConfig {")
+	w.str("\tvar cfg ")
+	w.str(name)
+	w.line("QueryConfig")
+	w.line("\tfor _, opt := range opts {")
+	w.str("\t\topt.apply")
+	w.str(name)
+	w.line("Query(&cfg)")
+	w.line("\t}")
+	w.line("\treturn cfg")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("Query is the namespace for ")
+	w.str(name)
+	w.line(" query operations.")
+	w.str("type ")
+	w.str(name)
+	w.line("Query struct {")
+	maxFieldName := 0
+	for i := range mm.fields {
+		if len(mm.fields[i].goName) > maxFieldName {
+			maxFieldName = len(mm.fields[i].goName)
+		}
+	}
+	for i := range mm.fields {
+		fm := &mm.fields[i]
+		w.byte('\t')
+		w.str(fm.goName)
+		w.spaces(maxFieldName - len(fm.goName) + 1)
+		w.str(lower)
+		w.str(fm.goName)
+		if fm.isRelation {
+			w.line("Relation")
+		} else {
+			w.line("Field")
+		}
+	}
+	w.line("}")
+
+	w.str("\nconst ")
+	w.str(name)
+	w.str("Table = ")
+	w.line(mm.tableQuoted)
+	for _, fm := range mm.scalarFields {
+		w.str("const ")
+		w.str(name)
+		w.str(fm.goName)
+		w.str("Column = ")
+		w.line(fm.colQuoted)
+	}
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("Query provides query building methods for the ")
+	w.str(name)
+	w.line(" model.")
+	w.str("var ")
+	w.str(name)
+	w.str(" = ")
+	w.str(name)
+	w.line("Query{")
+	for i := range mm.fields {
+		fm := &mm.fields[i]
+		w.byte('\t')
+		w.str(fm.goName)
+		w.byte(':')
+		w.spaces(maxFieldName - len(fm.goName) + 1)
+		w.str(lower)
+		w.str(fm.goName)
+		if fm.isRelation {
+			w.line("Relation{},")
+		} else {
+			w.line("Field{},")
+		}
+	}
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("WhereClause represents a WHERE condition for ")
+	w.str(name)
+	w.line(".")
+	w.str("type ")
+	w.str(name)
+	w.line("WhereClause struct {")
+	w.line("\tField    string")
+	w.line("\tOperator string")
+	w.line("\tValue    any")
+	w.line("}")
+
+	w.str("\nfunc (w ")
+	w.str(name)
+	w.str("WhereClause) apply")
+	w.str(name)
+	w.str("Query(c *")
+	w.str(name)
+	w.line("QueryConfig) {")
+	w.line("\tc.Wheres = append(c.Wheres, w)")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("OrderByClause represents an ORDER BY clause for ")
+	w.str(name)
+	w.line(".")
+	w.str("type ")
+	w.str(name)
+	w.line("OrderByClause struct {")
+	w.line("\tField     string")
+	w.line("\tDirection string // \"ASC\" or \"DESC\"")
+	w.line("}")
+
+	w.str("\nfunc (o ")
+	w.str(name)
+	w.str("OrderByClause) apply")
+	w.str(name)
+	w.str("Query(c *")
+	w.str(name)
+	w.line("QueryConfig) {")
+	w.line("\tc.OrderBys = append(c.OrderBys, o)")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("IncludeClause represents an include directive for ")
+	w.str(name)
+	w.line(".")
+	w.str("type ")
+	w.str(name)
+	w.line("IncludeClause struct {")
+	w.line("\tRelation string")
+	w.line("}")
+
+	w.str("\nfunc (i ")
+	w.str(name)
+	w.str("IncludeClause) apply")
+	w.str(name)
+	w.str("Query(c *")
+	w.str(name)
+	w.line("QueryConfig) {")
+	w.line("\tc.Includes = append(c.Includes, i)")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.line("TakeOption limits the number of results.")
+	w.str("type ")
+	w.str(name)
+	w.line("TakeOption struct{ N int }")
+
+	w.str("\nfunc (t ")
+	w.str(name)
+	w.str("TakeOption) apply")
+	w.str(name)
+	w.str("Query(c *")
+	w.str(name)
+	w.line("QueryConfig) {")
+	w.line("\tc.Take = &t.N")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.line("SkipOption skips a number of results.")
+	w.str("type ")
+	w.str(name)
+	w.line("SkipOption struct{ N int }")
+
+	w.str("\nfunc (s ")
+	w.str(name)
+	w.str("SkipOption) apply")
+	w.str(name)
+	w.str("Query(c *")
+	w.str(name)
+	w.line("QueryConfig) {")
+	w.line("\tc.Skip = &s.N")
+	w.line("}")
+
+	w.line("\n// Where creates a composite WHERE condition from multiple clauses.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) Where(clauses ...")
+	w.str(name)
+	w.str("WhereClause) []")
+	w.str(name)
+	w.line("WhereClause {")
+	w.line("\treturn clauses")
+	w.line("}")
+
+	w.line("\n// OrderBy creates an ORDER BY clause.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) OrderBy(clause ")
+	w.str(name)
+	w.str("OrderByClause) ")
+	w.str(name)
+	w.line("OrderByClause {")
+	w.line("\treturn clause")
+	w.line("}")
+
+	w.line("\n// Include creates an include directive.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) Include(clauses ...")
+	w.str(name)
+	w.str("IncludeClause) []")
+	w.str(name)
+	w.line("IncludeClause {")
+	w.line("\treturn clauses")
+	w.line("}")
+
+	w.line("\n// Take returns a take (limit) option.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) Take(n int) ")
+	w.str(name)
+	w.line("TakeOption {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("TakeOption{N: n}")
+	w.line("}")
+
+	w.line("\n// Skip returns a skip (offset) option.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) Skip(n int) ")
+	w.str(name)
+	w.line("SkipOption {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("SkipOption{N: n}")
+	w.line("}")
+
+	w.line("\n// AND combines multiple WHERE clauses with AND logic.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) AND(clauses ...")
+	w.str(name)
+	w.str("WhereClause) ")
+	w.str(name)
+	w.line("WhereClause {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("WhereClause{Field: \"__AND__\", Value: clauses}")
+	w.line("}")
+
+	w.line("\n// OR combines multiple WHERE clauses with OR logic.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) OR(clauses ...")
+	w.str(name)
+	w.str("WhereClause) ")
+	w.str(name)
+	w.line("WhereClause {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("WhereClause{Field: \"__OR__\", Value: clauses}")
+	w.line("}")
+
+	w.line("\n// NOT negates a WHERE clause.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) NOT(clause ")
+	w.str(name)
+	w.str("WhereClause) ")
+	w.str(name)
+	w.line("WhereClause {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("WhereClause{Field: \"__NOT__\", Value: clause}")
+	w.line("}")
+
+	w.line("\n// Cursor creates a cursor-based pagination condition.")
+	w.str("func (")
+	w.str(name)
+	w.str("Query) Cursor(field string, value any) ")
+	w.str(name)
+	w.line("WhereClause {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("WhereClause{Field: field, Operator: \">\", Value: value}")
+	w.line("}")
+
+	for i := range mm.fields {
+		fm := &mm.fields[i]
+		if !fm.isRelation {
+			recv := lower + fm.goName + "Field"
+			w.str("\ntype ")
+			w.str(recv)
+			w.line(" struct{}\n")
+
+			emitFieldClauseMethod(&w, recv, "Equals", fm.queryGoType, name, fm.colQuoted, "=")
+			emitFieldClauseMethod(&w, recv, "Not", fm.queryGoType, name, fm.colQuoted, "!=")
+
+			w.str("func (")
+			w.str(recv)
+			w.str(") In(vals ...")
+			w.str(fm.queryGoType)
+			w.str(") ")
+			w.str(name)
+			w.line("WhereClause {")
+			w.line("\tiVals := make([]any, len(vals))")
+			w.line("\tfor i, v := range vals {")
+			w.line("\t\tiVals[i] = v")
+			w.line("\t}")
+			w.str("\treturn ")
+			w.str(name)
+			w.str("WhereClause{Field: ")
+			w.str(fm.colQuoted)
+			w.line(", Operator: \"IN\", Value: iVals}")
+			w.line("}")
+
+			w.str("func (")
+			w.str(recv)
+			w.str(") NotIn(vals ...")
+			w.str(fm.queryGoType)
+			w.str(") ")
+			w.str(name)
+			w.line("WhereClause {")
+			w.line("\tiVals := make([]any, len(vals))")
+			w.line("\tfor i, v := range vals {")
+			w.line("\t\tiVals[i] = v")
+			w.line("\t}")
+			w.str("\treturn ")
+			w.str(name)
+			w.str("WhereClause{Field: ")
+			w.str(fm.colQuoted)
+			w.line(", Operator: \"NOT IN\", Value: iVals}")
+			w.line("}")
+
+			if fm.isComparable {
+				emitFieldClauseMethod(&w, recv, "Lt", fm.queryGoType, name, fm.colQuoted, "<")
+				emitFieldClauseMethod(&w, recv, "Lte", fm.queryGoType, name, fm.colQuoted, "<=")
+				emitFieldClauseMethod(&w, recv, "Gt", fm.queryGoType, name, fm.colQuoted, ">")
+				emitFieldClauseMethod(&w, recv, "Gte", fm.queryGoType, name, fm.colQuoted, ">=")
+			}
+			if fm.isString {
+				emitFieldClauseMethod(&w, recv, "Contains", "string", name, fm.colQuoted, "CONTAINS")
+				emitFieldClauseMethod(&w, recv, "StartsWith", "string", name, fm.colQuoted, "STARTS_WITH")
+				emitFieldClauseMethod(&w, recv, "EndsWith", "string", name, fm.colQuoted, "ENDS_WITH")
+			}
+			if fm.field.IsOptional {
+				w.str("func (")
+				w.str(recv)
+				w.str(") IsNull() ")
+				w.str(name)
+				w.line("WhereClause {")
+				w.str("\treturn ")
+				w.str(name)
+				w.str("WhereClause{Field: ")
+				w.str(fm.colQuoted)
+				w.line(", Operator: \"IS NULL\", Value: nil}")
+				w.line("}")
+			}
+			if fm.isWritable {
+				w.str("func (")
+				w.str(recv)
+				w.str(") Set(v ")
+				w.str(fm.setGoType)
+				w.str(") ")
+				w.str(name)
+				w.line("SetClause {")
+				w.str("\treturn ")
+				w.str(name)
+				w.str("SetClause{Field: ")
+				w.str(fm.colQuoted)
+				w.line(", Value: v}")
+				w.line("}")
+				if fm.field.IsOptional {
+					w.str("func (")
+					w.str(recv)
+					w.str(") SetNull() ")
+					w.str(name)
+					w.line("SetClause {")
+					w.str("\treturn ")
+					w.str(name)
+					w.str("SetClause{Field: ")
+					w.str(fm.colQuoted)
+					w.line(", Value: nil}")
+					w.line("}")
+				}
+			}
+			w.str("func (")
+			w.str(recv)
+			w.str(") Asc() ")
+			w.str(name)
+			w.line("OrderByClause {")
+			w.str("\treturn ")
+			w.str(name)
+			w.str("OrderByClause{Field: ")
+			w.str(fm.colQuoted)
+			w.line(", Direction: \"ASC\"}")
+			w.line("}")
+
+			w.str("func (")
+			w.str(recv)
+			w.str(") Desc() ")
+			w.str(name)
+			w.line("OrderByClause {")
+			w.str("\treturn ")
+			w.str(name)
+			w.str("OrderByClause{Field: ")
+			w.str(fm.colQuoted)
+			w.line(", Direction: \"DESC\"}")
+			w.line("}")
+		} else {
+			recv := lower + fm.goName + "Relation"
+			w.str("\ntype ")
+			w.str(recv)
+			w.line(" struct{}")
+			w.str("\nfunc (")
+			w.str(recv)
+			w.str(") Fetch() ")
+			w.str(name)
+			w.line("IncludeClause {")
+			w.str("\treturn ")
+			w.str(name)
+			w.str("IncludeClause{Relation: \"")
+			w.str(fm.field.Name)
+			w.line("\"}")
+			w.line("}")
+		}
+	}
+
+	w.str("\n// ")
+	w.str(name)
+	w.line("SetClause represents a field set operation for create/update.")
+	w.str("type ")
+	w.str(name)
+	w.line("SetClause struct {")
+	w.line("\tField string")
+	w.line("\tValue any")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.line("AggregateOption specifies an aggregate function to compute.")
+	w.str("type ")
+	w.str(name)
+	w.line("AggregateOption struct {")
+	w.line("\tFn    string")
+	w.line("\tField string")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.line("AggregateResult holds the result of an aggregate query.")
+	w.str("type ")
+	w.str(name)
+	w.line("AggregateResult struct {")
+	w.line("\tCount int64")
+	w.line("\tAvg   map[string]*float64")
+	w.line("\tSum   map[string]*float64")
+	w.line("\tMin   map[string]any")
+	w.line("\tMax   map[string]any")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.line("GroupByResult holds a single row from a GROUP BY query.")
+	w.str("type ")
+	w.str(name)
+	w.line("GroupByResult struct {")
+	w.line("\tGroup map[string]any")
+	w.line("\tCount int64")
+	w.line("\tAvg   map[string]*float64")
+	w.line("\tSum   map[string]*float64")
+	w.line("\tMin   map[string]any")
+	w.line("\tMax   map[string]any")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("CreateInput holds data for creating a ")
+	w.str(name)
+	w.line(" record.")
+	w.line("// Fields with a database default are pointers: nil uses the column DEFAULT.")
+	w.line("// A cuid() field left empty gets a client-generated id. Generated (computed)")
+	w.line("// columns are read-only and therefore absent.")
+	w.str("type ")
+	w.str(name)
+	w.line("CreateInput struct {")
+	maxCreate := 0
+	for _, fm := range mm.writableFields {
+		if len(fm.goName) > maxCreate {
+			maxCreate = len(fm.goName)
+		}
+	}
+	for _, fm := range mm.relationFields {
+		if len(fm.goName) > maxCreate {
+			maxCreate = len(fm.goName)
+		}
+	}
+	for _, fm := range mm.writableFields {
+		w.byte('\t')
+		w.str(fm.goName)
+		w.spaces(maxCreate - len(fm.goName) + 1)
+		w.line(fm.createGoType)
+	}
+	for _, fm := range mm.relationFields {
+		w.byte('\t')
+		w.str(fm.goName)
+		w.spaces(maxCreate - len(fm.goName) + 1)
+		w.byte('*')
+		w.str(fm.field.ModelType)
+		w.line("CreateNestedInput")
+	}
+	w.line("}")
+
+	w.line("\n// ScalarValues returns the writable scalar field values in column order.")
+	w.line("// Defaulted fields are returned as their pointer (nil means DEFAULT).")
+	w.str("func (d ")
+	w.str(name)
+	w.line("CreateInput) ScalarValues() []any {")
+	w.str("\treturn []any{")
+	for i, fm := range mm.writableFields {
+		if i > 0 {
+			w.str(", ")
+		}
+		w.str("d.")
+		w.str(fm.goName)
+	}
+	w.line("}")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.line("CreateNestedInput supports nested creates and connects.")
+	w.str("type ")
+	w.str(name)
+	w.line("CreateNestedInput struct {")
+	w.str("\tCreate  *")
+	w.str(name)
+	w.line("CreateInput")
+	w.str("\tConnect *")
+	w.str(name)
+	w.line("WhereUniqueInput")
+	w.line("}")
+
+	w.str("\n// ")
+	w.str(name)
+	w.str("WhereUniqueInput identifies a unique ")
+	w.str(name)
+	w.line(" record.")
+	w.str("type ")
+	w.str(name)
+	w.line("WhereUniqueInput struct {")
+	maxUniq := 0
+	for _, fm := range mm.uniqueFields {
+		if len(fm.goName) > maxUniq {
+			maxUniq = len(fm.goName)
+		}
+	}
+	for _, fm := range mm.uniqueFields {
+		w.byte('\t')
+		w.str(fm.goName)
+		w.spaces(maxUniq - len(fm.goName) + 1)
+		w.byte('*')
+		w.line(setGoTypeForField(fm.field))
+	}
+	w.line("}")
+
+	return w.buf
+}
+
+func emitFieldClauseMethod(w *codeWriter, recv, method, argType, modelName, colQuoted, op string) {
+	w.str("func (")
+	w.str(recv)
+	w.str(") ")
+	w.str(method)
+	w.str("(v ")
+	w.str(argType)
+	w.str(") ")
+	w.str(modelName)
+	w.line("WhereClause {")
+	w.str("\treturn ")
+	w.str(modelName)
+	w.str("WhereClause{Field: ")
+	w.str(colQuoted)
+	w.str(", Operator: \"")
+	w.str(op)
+	w.line("\", Value: v}")
+	w.line("}")
+}
+
+// clientStaticHelpers is pre-gofmt'd runtime helper code emitted once when a
+// schema contains at least one model.
+const clientStaticHelpers = `
+// Option configures the Client.
+type Option func(*Client)
+
+// WithDialect sets the SQL dialect ("postgresql", "mysql", "sqlite").
+func WithDialect(d string) Option {
+	return func(c *Client) { c.dialect = d }
+}
+
+// WithErrorHandler installs a hook applied to every database error the client
+// returns (query, exec, scan, and transaction errors). The hook may classify or
+// replace the error, for example with a dialect's ClassifyError; returning nil
+// keeps the original error. Client errors still wrap the result with %w.
+func WithErrorHandler(handler func(error) error) Option {
+	return func(c *Client) { c.errorHandler = handler }
+}
+
+// dbError applies the configured error handler to a database error.
+func (c *Client) dbError(err error) error {
+	if err == nil || c.errorHandler == nil {
+		return err
+	}
+	handled := c.errorHandler(err)
+	if handled == nil {
+		return err
+	}
+	if v := reflect.ValueOf(handled); v.Kind() == reflect.Pointer && v.IsNil() {
+		return err
+	}
+	return handled
+}
+
+// Close closes the underlying database connection.
+func (c *Client) Close() error {
+	return c.db.Close()
+}
+
+// DB returns the underlying *sql.DB.
+func (c *Client) DB() *sql.DB {
+	return c.db
+}
+
+var pgPlaceholders = [65]string{
+	"", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "$16",
+	"$17", "$18", "$19", "$20", "$21", "$22", "$23", "$24", "$25", "$26", "$27", "$28", "$29", "$30", "$31", "$32",
+	"$33", "$34", "$35", "$36", "$37", "$38", "$39", "$40", "$41", "$42", "$43", "$44", "$45", "$46", "$47", "$48",
+	"$49", "$50", "$51", "$52", "$53", "$54", "$55", "$56", "$57", "$58", "$59", "$60", "$61", "$62", "$63", "$64",
+}
+
+// placeholder returns the parameter placeholder for the nth parameter (1-based).
+func (c *Client) placeholder(n int) string {
+	if c.dialect == "postgresql" {
+		if n > 0 && n < len(pgPlaceholders) {
+			return pgPlaceholders[n]
+		}
+		return "$" + strconv.Itoa(n)
+	}
+	return "?"
+}
+
+func (c *Client) appendPlaceholder(b *strings.Builder, n int) {
+	if c.dialect == "postgresql" {
+		if n > 0 && n < len(pgPlaceholders) {
+			b.WriteString(pgPlaceholders[n])
+			return
+		}
+		b.WriteByte('$')
+		var num [20]byte
+		b.Write(strconv.AppendInt(num[:0], int64(n), 10))
+		return
+	}
+	b.WriteByte('?')
+}
+
+func (c *Client) pickQuote(std, mysql string) string {
+	if c.dialect == "mysql" {
+		return mysql
+	}
+	return std
+}
+
+func optInt(p *int) (int, bool) {
+	if p == nil {
+		return 0, false
+	}
+	return *p, true
+}
+
+func writePair(b *strings.Builder, s1, s2 string) {
+	b.WriteString(s1)
+	b.WriteString(s2)
+}
+
+func appendAggExpr(b *strings.Builder, fn, field string) {
+	b.WriteString(", ")
+	b.WriteString(fn)
+	b.WriteByte('(')
+	b.WriteString(field)
+	b.WriteByte(')')
+}
+
+func validOrderDirection(dir string) (string, error) {
+	if dir == "ASC" || dir == "DESC" {
+		return dir, nil
+	}
+	upper := strings.ToUpper(dir)
+	if upper != "ASC" && upper != "DESC" {
+		return "", fmt.Errorf("invalid order direction %q", dir)
+	}
+	return upper, nil
+}
+
+func appendLimitOffset(b *strings.Builder, dialect string, take int, hasTake bool, skip int, hasSkip bool) {
+	var numBuf [20]byte
+	if hasTake {
+		b.WriteString(" LIMIT ")
+		b.Write(strconv.AppendInt(numBuf[:0], int64(take), 10))
+	}
+	if hasSkip {
+		if !hasTake {
+			switch dialect {
+			case "mysql":
+				b.WriteString(" LIMIT 18446744073709551615")
+			case "sqlite":
+				b.WriteString(" LIMIT -1")
+			}
+		}
+		b.WriteString(" OFFSET ")
+		b.Write(strconv.AppendInt(numBuf[:0], int64(skip), 10))
+	}
+}
+
+func (c *Client) appendValuesPlaceholders(b *strings.Builder, n int) {
+	b.WriteString(") VALUES (")
+	for i := 1; i <= n; i++ {
+		if i > 1 {
+			b.WriteString(", ")
+		}
+		c.appendPlaceholder(b, i)
+	}
+	b.WriteByte(')')
+}
+
+func (c *Client) quoteIdentifier(name string) string {
+	if c.dialect == "mysql" {
+		if strings.IndexByte(name, '` + "`" + `') < 0 {
+			return "` + "`" + `" + name + "` + "`" + `"
+		}
+		quote := string(rune(96))
+		return quote + strings.ReplaceAll(name, quote, quote+quote) + quote
+	}
+	if strings.IndexByte(name, '"') < 0 {
+		return "\"" + name + "\""
+	}
+	return "\"" + strings.ReplaceAll(name, "\"", "\"\"") + "\""
+}
+
+// maxBindParams is the bind-parameter limit of one statement.
+func (c *Client) maxBindParams() int {
+	if c.dialect == "sqlite" {
+		return 32766
+	}
+	return 65535
+}
+
+// bulkRowsPerStatement clamps a requested batch size so that rows of the given
+// width stay within the dialect's bind-parameter limit.
+func (c *Client) bulkRowsPerStatement(requested, width int) int {
+	limit := c.maxBindParams()
+	if width > 0 {
+		limit /= width
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if requested <= 0 || requested > limit {
+		return limit
+	}
+	return requested
+}
+
+// bulkStatement is one INSERT statement of a bulk create.
+type bulkStatement struct {
+	query string
+	args  []any
+}
+
+// buildBulkInsert splits rows into INSERT statements. provided[r][i] reports
+// whether column i of row r has a value; unprovided columns use the database
+// default: the DEFAULT keyword on postgresql/mysql, and on sqlite (which has no
+// DEFAULT in multi-row VALUES) consecutive rows with the same provided columns
+// share a statement that omits the unprovided columns, preserving row order.
+func (c *Client) buildBulkInsert(table string, columns []string, rows [][]any, provided [][]bool, batchSize int, conflictDoNothing bool, conflictColumns, returningColumns []string) []bulkStatement {
+	type rowGroup struct {
+		cols []int
+		rows []int
+	}
+	var groups []*rowGroup
+	if c.dialect == "sqlite" {
+		for r := range rows {
+			if r > 0 && slices.Equal(provided[r], provided[r-1]) {
+				last := groups[len(groups)-1]
+				last.rows = append(last.rows, r)
+				continue
+			}
+			var cols []int
+			for i := range columns {
+				if provided[r][i] {
+					cols = append(cols, i)
+				}
+			}
+			groups = append(groups, &rowGroup{cols: cols, rows: []int{r}})
+		}
+	} else {
+		all := &rowGroup{cols: make([]int, len(columns)), rows: make([]int, len(rows))}
+		for i := range columns {
+			all.cols[i] = i
+		}
+		for r := range rows {
+			all.rows[r] = r
+		}
+		groups = append(groups, all)
+	}
+
+	var stmts []bulkStatement
+	for _, g := range groups {
+		quotedCols := make([]string, len(g.cols))
+		for j, col := range g.cols {
+			quotedCols[j] = c.quoteIdentifier(columns[col])
+		}
+		suffix := c.bulkInsertSuffix(quotedCols, conflictDoNothing, conflictColumns, returningColumns)
+		if len(g.cols) == 0 {
+			insert := "INSERT INTO " + table + " DEFAULT VALUES"
+			if c.dialect == "mysql" {
+				insert = "INSERT INTO " + table + " () VALUES ()"
+			}
+			if c.dialect == "sqlite" && conflictDoNothing {
+				// SQLite rejects an upsert clause after DEFAULT VALUES.
+				insert = "INSERT OR IGNORE INTO " + table + " DEFAULT VALUES"
+				suffix = c.bulkInsertSuffix(quotedCols, false, nil, returningColumns)
+			}
+			for range g.rows {
+				stmts = append(stmts, bulkStatement{query: insert + suffix})
+			}
+			continue
+		}
+		prefix := "INSERT INTO " + table + " (" + strings.Join(quotedCols, ", ") + ") VALUES "
+		perStatement := c.bulkRowsPerStatement(batchSize, len(g.cols))
+		for start := 0; start < len(g.rows); start += perStatement {
+			end := min(start+perStatement, len(g.rows))
+			rowCount := end - start
+			argIdx := 0
+			args := make([]any, 0, rowCount*len(g.cols))
+			var qb strings.Builder
+			qb.Grow(len(prefix) + rowCount*(len(g.cols)*5+4) + len(suffix))
+			qb.WriteString(prefix)
+			for idx, r := range g.rows[start:end] {
+				if idx > 0 {
+					qb.WriteString(", ")
+				}
+				qb.WriteByte('(')
+				for j, col := range g.cols {
+					if j > 0 {
+						qb.WriteString(", ")
+					}
+					if !provided[r][col] {
+						qb.WriteString("DEFAULT")
+						continue
+					}
+					argIdx++
+					c.appendPlaceholder(&qb, argIdx)
+					args = append(args, rows[r][col])
+				}
+				qb.WriteByte(')')
+			}
+			qb.WriteString(suffix)
+			stmts = append(stmts, bulkStatement{query: qb.String(), args: args})
+		}
+	}
+	return stmts
+}
+
+func (c *Client) bulkInsertSuffix(quotedCols []string, conflictDoNothing bool, conflictColumns, returningColumns []string) string {
+	var q string
+	if conflictDoNothing {
+		switch c.dialect {
+		case "mysql":
+			if len(quotedCols) > 0 {
+				q += " ON DUPLICATE KEY UPDATE " + quotedCols[0] + " = " + quotedCols[0]
+			}
+		default:
+			q += " ON CONFLICT"
+			if len(conflictColumns) > 0 {
+				quoted := make([]string, len(conflictColumns))
+				for i, field := range conflictColumns {
+					quoted[i] = c.quoteIdentifier(field)
+				}
+				q += " (" + strings.Join(quoted, ", ") + ")"
+			}
+			q += " DO NOTHING"
+		}
+	}
+	if len(returningColumns) > 0 {
+		quoted := make([]string, len(returningColumns))
+		for i, field := range returningColumns {
+			quoted[i] = c.quoteIdentifier(field)
+		}
+		q += " RETURNING " + strings.Join(quoted, ", ")
+	}
+	return q
+}
+
+// singleRowWhere returns the WHERE clause (with a leading space) that limits an
+// UPDATE or DELETE to at most one row matching whereSQL.
+func (c *Client) singleRowWhere(table string, pkColumns []string, whereSQL string) string {
+	filter := ""
+	if whereSQL != "" {
+		filter = " WHERE " + whereSQL
+	}
+	switch c.dialect {
+	case "postgresql":
+		// Without a primary key use (tableoid, ctid): ctid alone is only
+		// unique within one physical table, not across partitions or
+		// inheritance children.
+		key := "tableoid, ctid"
+		if len(pkColumns) == 0 {
+			return " WHERE (" + key + ") IN (SELECT " + key + " FROM " + table + filter + " LIMIT 1 FOR UPDATE)"
+		}
+		if len(pkColumns) > 0 {
+			quoted := make([]string, len(pkColumns))
+			for i, col := range pkColumns {
+				quoted[i] = c.quoteIdentifier(col)
+			}
+			key = strings.Join(quoted, ", ")
+			if len(quoted) > 1 {
+				return " WHERE (" + key + ") IN (SELECT " + key + " FROM " + table + filter + " LIMIT 1 FOR UPDATE)"
+			}
+		}
+		return " WHERE " + key + " IN (SELECT " + key + " FROM " + table + filter + " LIMIT 1 FOR UPDATE)"
+	case "mysql":
+		return filter + " LIMIT 1"
+	case "sqlite":
+		if len(pkColumns) == 1 {
+			col := c.quoteIdentifier(pkColumns[0])
+			return " WHERE " + col + " IN (SELECT " + col + " FROM " + table + filter + " LIMIT 1)"
+		}
+		if len(pkColumns) > 1 {
+			quoted := make([]string, len(pkColumns))
+			for i, col := range pkColumns {
+				quoted[i] = c.quoteIdentifier(col)
+			}
+			key := strings.Join(quoted, ", ")
+			return " WHERE (" + key + ") IN (SELECT " + key + " FROM " + table + filter + " LIMIT 1)"
+		}
+		return " WHERE rowid IN (SELECT rowid FROM " + table + filter + " LIMIT 1)"
+	default:
+		return filter
+	}
+}
+
+// appendLeafCondition renders a single field predicate directly into b.
+// Only whitelisted operators are accepted.
+func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operator string, value any, encode func(*Client, string, any) any, argIdx *int, args *[]any) error {
+	switch operator {
+	case "=", "!=", "<>", "<", "<=", ">", ">=":
+		b.WriteString(field)
+		b.WriteByte(' ')
+		b.WriteString(operator)
+		b.WriteByte(' ')
+		*argIdx++
+		encoded := value
+		if encode != nil {
+			encoded = encode(c, rawField, value)
+		}
+		if _, isList := encoded.(listValue); isList && c.dialect == "mysql" {
+			b.WriteString("CAST(")
+			c.appendPlaceholder(b, *argIdx)
+			b.WriteString(" AS JSON)")
+		} else {
+			c.appendPlaceholder(b, *argIdx)
+		}
+		*args = append(*args, encoded)
+		return nil
+	case "CONTAINS", "STARTS_WITH", "ENDS_WITH":
+		*argIdx++
+		b.WriteString(field)
+		b.WriteString(" LIKE ")
+		c.appendPlaceholder(b, *argIdx)
+		if c.dialect == "mysql" {
+			b.WriteString(" ESCAPE '\\\\'")
+		} else {
+			b.WriteString(" ESCAPE '\\'")
+		}
+		*args = append(*args, formatLikePattern(operator, value))
+		return nil
+	case "IS NULL", "IS NOT NULL":
+		b.WriteString(field)
+		b.WriteByte(' ')
+		b.WriteString(operator)
+		return nil
+	case "IN", "NOT IN":
+		vals, ok := value.([]any)
+		if !ok {
+			return fmt.Errorf("where operator %s expects []any, got %T", operator, value)
+		}
+		if len(vals) == 0 {
+			if operator == "IN" {
+				b.WriteString("1 = 0")
+			} else {
+				b.WriteString("1 = 1")
+			}
+			return nil
+		}
+		b.WriteString(field)
+		b.WriteByte(' ')
+		b.WriteString(operator)
+		b.WriteString(" (")
+		for i, v := range vals {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			*argIdx++
+			encoded := v
+			if encode != nil {
+				encoded = encode(c, rawField, v)
+			}
+			if _, isList := encoded.(listValue); isList && c.dialect == "mysql" {
+				b.WriteString("CAST(")
+				c.appendPlaceholder(b, *argIdx)
+				b.WriteString(" AS JSON)")
+			} else {
+				c.appendPlaceholder(b, *argIdx)
+			}
+			*args = append(*args, encoded)
+		}
+		b.WriteByte(')')
+		return nil
+	default:
+		return fmt.Errorf("unsupported where operator %q", operator)
+	}
+}
+
+func validAggregateFn(fn string) (string, error) {
+	upper := strings.ToUpper(fn)
+	switch upper {
+	case "AVG", "SUM", "MIN", "MAX":
+		return upper, nil
+	}
+	return "", fmt.Errorf("invalid aggregate function %q", fn)
+}
+
+// newAggregateDest returns the scan destination for an aggregate: AVG/SUM scan
+// as numbers, MIN/MAX keep the column's own type (time, string, decimal, ...).
+func newAggregateDest(fn string) any {
+	if fn == "AVG" || fn == "SUM" {
+		return new(sql.NullFloat64)
+	}
+	return new(any)
+}
+
+func storeAggregate(fn, field string, dest any, avg, sum map[string]*float64, minVals, maxVals map[string]any) {
+	switch fn {
+	case "AVG", "SUM":
+		v := dest.(*sql.NullFloat64)
+		if !v.Valid {
+			return
+		}
+		f := v.Float64
+		if fn == "AVG" {
+			avg[field] = &f
+		} else {
+			sum[field] = &f
+		}
+	default:
+		v := *dest.(*any)
+		if v == nil {
+			return
+		}
+		if b, ok := v.([]byte); ok {
+			v = string(b)
+		}
+		if fn == "MIN" {
+			minVals[field] = v
+		} else {
+			maxVals[field] = v
+		}
+	}
+}
+
+var (
+	cuidCounter     atomic.Uint32
+	cuidFingerprint = newCUIDFingerprint()
+)
+
+const cuidBlockSize = 36 * 36 * 36 * 36
+
+func init() {
+	cuidCounter.Store(cuidRandomUint32())
+}
+
+// newCUID returns a 25-character collision-resistant id in the cuid layout:
+// "c" + timestamp + counter + host fingerprint + 8 random base36 characters.
+func newCUID() string {
+	var out [25]byte
+	var tmp [16]byte
+	out[0] = 'c'
+	writeCUIDPad(out[1:9], strconv.AppendInt(tmp[:0], time.Now().UnixMilli(), 36))
+	writeCUIDPad(out[9:13], strconv.AppendUint(tmp[:0], uint64(cuidCounter.Add(1)%cuidBlockSize), 36))
+	copy(out[13:17], cuidFingerprint)
+	writeCUIDPad(out[17:21], strconv.AppendUint(tmp[:0], uint64(cuidRandomUint32()%cuidBlockSize), 36))
+	writeCUIDPad(out[21:25], strconv.AppendUint(tmp[:0], uint64(cuidRandomUint32()%cuidBlockSize), 36))
+	return string(out[:])
+}
+
+func writeCUIDPad(dst, src []byte) {
+	n := len(dst)
+	if len(src) >= n {
+		copy(dst, src[len(src)-n:])
+		return
+	}
+	pad := n - len(src)
+	for i := 0; i < pad; i++ {
+		dst[i] = '0'
+	}
+	copy(dst[pad:], src)
+}
+
+func cuidRandomUint32() uint32 {
+	var buf [4]byte
+	_, _ = cryptorand.Read(buf[:])
+	return binary.BigEndian.Uint32(buf[:])
+}
+
+func newCUIDFingerprint() string {
+	host, _ := os.Hostname()
+	sum := len(host) + 36
+	for _, r := range host {
+		sum += int(r)
+	}
+	var out [4]byte
+	var tmp [16]byte
+	writeCUIDPad(out[0:2], strconv.AppendInt(tmp[:0], int64(os.Getpid()), 36))
+	writeCUIDPad(out[2:4], strconv.AppendInt(tmp[:0], int64(sum), 36))
+	return string(out[:])
+}
+
+// listValue encodes a scalar list argument: a 1-D PostgreSQL array literal, or
+// a JSON array on MySQL/SQLite where lists are stored as JSON/TEXT.
+type listValue struct {
+	dialect string
+	list    any
+}
+
+// Value implements driver.Valuer.
+func (v listValue) Value() (driver.Value, error) {
+	rv := reflect.ValueOf(v.list)
+	if !rv.IsValid() || rv.Kind() != reflect.Slice {
+		return nil, fmt.Errorf("list value: expected a slice, got %T", v.list)
+	}
+	if v.dialect != "postgresql" {
+		if rv.IsNil() {
+			return "[]", nil
+		}
+		data, err := json.Marshal(v.list)
+		if err != nil {
+			return nil, err
+		}
+		return string(data), nil
+	}
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := 0; i < rv.Len(); i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		text, err := pgArrayElementText(rv.Index(i).Interface())
+		if err != nil {
+			return nil, err
+		}
+		b.WriteByte('"')
+		b.WriteString(pgArrayEscaper.Replace(text))
+		b.WriteByte('"')
+	}
+	b.WriteByte('}')
+	return b.String(), nil
+}
+
+var pgArrayEscaper = strings.NewReplacer("\\", "\\\\", "\"", "\\\"")
+
+func pgArrayElementText(v any) (string, error) {
+	switch x := v.(type) {
+	case time.Time:
+		return x.Format("2006-01-02 15:04:05.999999999Z07:00"), nil
+	case json.RawMessage:
+		return string(x), nil
+	case []byte:
+		return "\\x" + hex.EncodeToString(x), nil
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.String:
+		return rv.String(), nil
+	case reflect.Bool:
+		if rv.Bool() {
+			return "t", nil
+		}
+		return "f", nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(rv.Uint(), 10), nil
+	case reflect.Float32, reflect.Float64:
+		return strconv.FormatFloat(rv.Float(), 'g', -1, rv.Type().Bits()), nil
+	}
+	return "", fmt.Errorf("list value: unsupported element type %T", v)
+}
+
+// listScanner scans a list column (PostgreSQL array text or a JSON array) into
+// a pointer to a slice. NULL scans as a nil slice; NULL array elements become
+// the element's zero value.
+type listScanner struct {
+	dialect string
+	dest    any
+}
+
+// Scan implements sql.Scanner.
+func (s listScanner) Scan(src any) error {
+	dest := reflect.ValueOf(s.dest)
+	if dest.Kind() != reflect.Pointer || dest.Elem().Kind() != reflect.Slice {
+		return fmt.Errorf("list scan: destination must be a pointer to a slice, got %T", s.dest)
+	}
+	list := dest.Elem()
+	var text string
+	switch x := src.(type) {
+	case nil:
+		list.Set(reflect.Zero(list.Type()))
+		return nil
+	case string:
+		text = x
+	case []byte:
+		text = string(x)
+	default:
+		return fmt.Errorf("list scan: unsupported source type %T", src)
+	}
+	if s.dialect != "postgresql" {
+		out := reflect.New(list.Type())
+		if err := json.Unmarshal([]byte(text), out.Interface()); err != nil {
+			return fmt.Errorf("list scan: %w", err)
+		}
+		list.Set(out.Elem())
+		return nil
+	}
+	elems, err := parsePGArray(text)
+	if err != nil {
+		return err
+	}
+	out := reflect.MakeSlice(list.Type(), len(elems), len(elems))
+	for i, elem := range elems {
+		if elem == nil {
+			continue
+		}
+		if err := setPGArrayElement(out.Index(i), *elem); err != nil {
+			return err
+		}
+	}
+	list.Set(out)
+	return nil
+}
+
+// parsePGArray splits a 1-D PostgreSQL array literal into its elements; nil
+// entries are NULL elements.
+func parsePGArray(text string) ([]*string, error) {
+	if strings.HasPrefix(text, "[") {
+		if eq := strings.IndexByte(text, '='); eq >= 0 {
+			text = text[eq+1:]
+		}
+	}
+	if len(text) < 2 || text[0] != '{' || text[len(text)-1] != '}' {
+		return nil, fmt.Errorf("list scan: invalid array literal %q", text)
+	}
+	body := text[1 : len(text)-1]
+	elems := []*string{}
+	if body == "" {
+		return elems, nil
+	}
+	for i := 0; ; {
+		var b strings.Builder
+		quoted := i < len(body) && body[i] == '"'
+		if quoted {
+			i++
+			for i < len(body) && body[i] != '"' {
+				if body[i] == '\\' && i+1 < len(body) {
+					i++
+				}
+				b.WriteByte(body[i])
+				i++
+			}
+			if i >= len(body) {
+				return nil, fmt.Errorf("list scan: unterminated quoted element in %q", text)
+			}
+			i++
+		} else {
+			for i < len(body) && body[i] != ',' {
+				switch body[i] {
+				case '{', '}', '"':
+					return nil, fmt.Errorf("list scan: only one-dimensional arrays are supported: %q", text)
+				case '\\':
+					if i+1 < len(body) {
+						i++
+					}
+				}
+				b.WriteByte(body[i])
+				i++
+			}
+		}
+		elem := b.String()
+		if !quoted {
+			elem = strings.TrimSpace(elem)
+		}
+		if !quoted && strings.EqualFold(elem, "NULL") {
+			elems = append(elems, nil)
+		} else {
+			elems = append(elems, &elem)
+		}
+		if i >= len(body) {
+			return elems, nil
+		}
+		if body[i] != ',' {
+			return nil, fmt.Errorf("list scan: unexpected %q in array literal %q", body[i], text)
+		}
+		i++
+	}
+}
+
+// timeScanner scans a DateTime column into *time.Time or **time.Time. Besides
+// time.Time it accepts the text and Unix-seconds forms some drivers return,
+// e.g. modernc.org/sqlite for columns not declared DATE/DATETIME/TIMESTAMP.
+type timeScanner struct {
+	dest any
+}
+
+// Scan implements sql.Scanner.
+func (s timeScanner) Scan(src any) error {
+	if src == nil {
+		switch d := s.dest.(type) {
+		case **time.Time:
+			*d = nil
+			return nil
+		case *time.Time:
+			return fmt.Errorf("time scan: converting NULL to time.Time is unsupported")
+		}
+		return fmt.Errorf("time scan: unsupported destination %T", s.dest)
+	}
+	t, err := parseScannedTime(src)
+	if err != nil {
+		return err
+	}
+	switch d := s.dest.(type) {
+	case *time.Time:
+		*d = t
+	case **time.Time:
+		*d = &t
+	default:
+		return fmt.Errorf("time scan: unsupported destination %T", s.dest)
+	}
+	return nil
+}
+
+var scannedTimeLayouts = []string{
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02T15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999 -0700 MST",
+	"2006-01-02 15:04:05.999999999Z07",
+	"2006-01-02T15:04:05.999999999Z07",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04",
+	"2006-01-02T15:04",
+	"2006-01-02",
+}
+
+func parseScannedTime(src any) (time.Time, error) {
+	var text string
+	switch x := src.(type) {
+	case time.Time:
+		return x, nil
+	case string:
+		text = x
+	case []byte:
+		text = string(x)
+	case int64:
+		return time.Unix(x, 0).UTC(), nil
+	default:
+		return time.Time{}, fmt.Errorf("time scan: unsupported source type %T", src)
+	}
+	text = strings.TrimSpace(text)
+	for _, layout := range scannedTimeLayouts {
+		if t, err := time.Parse(layout, text); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("time scan: invalid timestamp %q", text)
+}
+
+var pgTimeLayouts = []string{
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999Z07",
+	"2006-01-02 15:04:05.999999999",
+	time.RFC3339Nano,
+	"2006-01-02",
+}
+
+func setPGArrayElement(dst reflect.Value, text string) error {
+	switch p := dst.Addr().Interface().(type) {
+	case *time.Time:
+		for _, layout := range pgTimeLayouts {
+			if t, err := time.Parse(layout, text); err == nil {
+				*p = t
+				return nil
+			}
+		}
+		return fmt.Errorf("list scan: invalid timestamp %q", text)
+	case *json.RawMessage:
+		*p = json.RawMessage(text)
+		return nil
+	case *[]byte:
+		if !strings.HasPrefix(text, "\\x") {
+			return fmt.Errorf("list scan: invalid bytea element %q", text)
+		}
+		data, err := hex.DecodeString(text[2:])
+		if err != nil {
+			return fmt.Errorf("list scan: %w", err)
+		}
+		*p = data
+		return nil
+	}
+	switch dst.Kind() {
+	case reflect.String:
+		dst.SetString(text)
+	case reflect.Bool:
+		switch strings.ToLower(text) {
+		case "t", "true":
+			dst.SetBool(true)
+		case "f", "false":
+			dst.SetBool(false)
+		default:
+			return fmt.Errorf("list scan: invalid boolean %q", text)
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(text, 10, dst.Type().Bits())
+		if err != nil {
+			return fmt.Errorf("list scan: %w", err)
+		}
+		dst.SetInt(n)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(text, 10, dst.Type().Bits())
+		if err != nil {
+			return fmt.Errorf("list scan: %w", err)
+		}
+		dst.SetUint(n)
+	case reflect.Float32, reflect.Float64:
+		f, err := strconv.ParseFloat(text, dst.Type().Bits())
+		if err != nil {
+			return fmt.Errorf("list scan: %w", err)
+		}
+		dst.SetFloat(f)
+	default:
+		return fmt.Errorf("list scan: unsupported element type %s", dst.Type())
+	}
+	return nil
+}
+
+func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	var results []map[string]any
+	values := make([]any, len(cols))
+	dest := make([]any, len(cols))
+	for i := range values {
+		dest[i] = &values[i]
+	}
+	for rows.Next() {
+		clear(values)
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]any, len(cols))
+		for i, col := range cols {
+			if b, ok := values[i].([]byte); ok {
+				row[col] = string(b)
+				continue
+			}
+			row[col] = values[i]
+		}
+		results = append(results, row)
+	}
+	return results, rows.Err()
+}
+
+var (
+	sqlScannerType = reflect.TypeFor[sql.Scanner]()
+	timeType       = reflect.TypeFor[time.Time]()
+	timePtrType    = reflect.TypeFor[*time.Time]()
+	rawStructCache sync.Map
+)
+
+type rawFieldInfo struct {
+	index  int
+	isList bool
+	isTime bool
+}
+
+func rawStructFields(typ reflect.Type) map[string]rawFieldInfo {
+	if cached, ok := rawStructCache.Load(typ); ok {
+		return cached.(map[string]rawFieldInfo)
+	}
+	fields := make(map[string]rawFieldInfo, typ.NumField()*2)
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		if field.PkgPath != "" {
+			continue
+		}
+		dbName := field.Tag.Get("db")
+		if comma := strings.Index(dbName, ","); comma >= 0 {
+			dbName = dbName[:comma]
+		}
+		if dbName == "-" {
+			continue
+		}
+		ft := field.Type
+		info := rawFieldInfo{
+			index:  i,
+			isList: ft.Kind() == reflect.Slice && ft.Elem().Kind() != reflect.Uint8 && !reflect.PointerTo(ft).Implements(sqlScannerType),
+			isTime: ft == timeType || ft == timePtrType,
+		}
+		if dbName != "" {
+			fields[dbName] = info
+		}
+		fields[field.Name] = info
+	}
+	rawStructCache.Store(typ, fields)
+	return fields
+}
+
+func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+
+	var sample T
+	typ := reflect.TypeOf(sample)
+	if typ == nil {
+		return nil, fmt.Errorf("Raw: destination type must be a struct, got <nil>")
+	}
+	if typ.Kind() != reflect.Struct {
+		return nil, fmt.Errorf("Raw: destination type must be a struct, got %s", typ.Kind())
+	}
+
+	fieldByColumn := rawStructFields(typ)
+	colPlan := make([]rawFieldInfo, len(cols))
+	for i, col := range cols {
+		if info, ok := fieldByColumn[col]; ok {
+			colPlan[i] = info
+		} else {
+			colPlan[i].index = -1
+		}
+	}
+
+	var results []T
+	dest := make([]any, len(cols))
+	var discard any
+	for rows.Next() {
+		var item T
+		value := reflect.ValueOf(&item).Elem()
+		for i, info := range colPlan {
+			if info.index >= 0 {
+				field := value.Field(info.index)
+				if field.CanAddr() {
+					ptr := field.Addr().Interface()
+					if info.isList {
+						dest[i] = listScanner{dialect: dialect, dest: ptr}
+					} else if info.isTime {
+						dest[i] = timeScanner{dest: ptr}
+					} else {
+						dest[i] = ptr
+					}
+					continue
+				}
+			}
+			dest[i] = &discard
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		results = append(results, item)
+	}
+	return results, rows.Err()
+}
+
+func formatLikePattern(operator string, value any) string {
+	s, ok := value.(string)
+	if !ok {
+		s = fmt.Sprint(value)
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 6)
+	if operator != "STARTS_WITH" {
+		b.WriteByte('%')
+	}
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' || c == '%' || c == '_' {
+			if i > start {
+				b.WriteString(s[start:i])
+			}
+			b.WriteByte('\\')
+			b.WriteByte(c)
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		b.WriteString(s[start:])
+	}
+	if operator != "ENDS_WITH" {
+		b.WriteByte('%')
+	}
+	return b.String()
+}
+
+// Raw executes a custom SELECT query and scans rows into T using db tags.
+func Raw[T any](ctx context.Context, c *Client, query string, args ...any) ([]T, error) {
+	rows, err := c.executor.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, c.dbError(err)
+	}
+	defer rows.Close()
+	results, err := scanRowsToStructs[T](rows, c.dialect)
+	return results, c.dbError(err)
+}
+
+// RawRows executes a custom SELECT query and returns row maps keyed by column name.
+func (c *Client) RawRows(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	rows, err := c.executor.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, c.dbError(err)
+	}
+	defer rows.Close()
+	results, err := scanRowsToMaps(rows)
+	return results, c.dbError(err)
+}
+
+// RawExec executes custom SQL and returns affected rows.
+func (c *Client) RawExec(ctx context.Context, query string, args ...any) (int64, error) {
+	result, err := c.executor.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, c.dbError(err)
+	}
+	n, err := result.RowsAffected()
+	return n, c.dbError(err)
+}
+`
+
+// emitClient directly emits gofmt-formatted client/client.go.
+func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImport, dialect string) []byte {
+	hasModels := len(metas) > 0
+	est := 4096
+	if hasModels {
+		est = len(clientStaticHelpers) + 4096
+		for _, mm := range metas {
+			est += 42000 + len(mm.fields)*450 + len(includes[mm.model.Name])*1200
+		}
+	}
+	w := newCodeWriter(est)
+
+	w.line("// Code generated by GCORM. DO NOT EDIT.")
+	w.line("package client")
+	w.line("")
+	w.line("import (")
+	w.line("\t\"context\"")
+	if hasModels {
+		w.line("\tcryptorand \"crypto/rand\"")
+	}
+	w.line("\t\"database/sql\"")
+	if hasModels {
+		w.line("\t\"database/sql/driver\"")
+		w.line("\t\"encoding/binary\"")
+		w.line("\t\"encoding/hex\"")
+		w.line("\t\"encoding/json\"")
+		w.line("\t\"errors\"")
+	}
+	w.line("\t\"fmt\"")
+	if hasModels {
+		w.line("\t\"os\"")
+		w.line("\t\"reflect\"")
+		w.line("\t\"slices\"")
+		w.line("\t\"strconv\"")
+		w.line("\t\"strings\"")
+		w.line("\t\"sync\"")
+	}
+	w.line("\t\"sync/atomic\"")
+	if hasModels {
+		w.line("\t\"time\"")
+		w.line("")
+		w.str("\t\"")
+		w.str(baseImport)
+		w.line("/model\"")
+		w.str("\t\"")
+		w.str(baseImport)
+		w.line("/query\"")
+	}
+	w.line(")")
+
+	if hasModels {
+		w.line("")
+		w.line("// querier is the common interface for *sql.DB and *sql.Tx.")
+		w.line("type querier interface {")
+		w.line("\tExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)")
+		w.line("\tQueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)")
+		w.line("\tQueryRowContext(ctx context.Context, query string, args ...any) *sql.Row")
+		w.line("}")
+	}
+
+	w.line("")
+	w.line("// Client is the main entry point for database operations.")
+	w.line("type Client struct {")
+	maxClientField := 2 // "db", "tx"
+	if hasModels {
+		maxClientField = len("errorHandler")
+		for _, mm := range metas {
+			if len(mm.model.Name) > maxClientField {
+				maxClientField = len(mm.model.Name)
+			}
+		}
+	}
+	w.str("\tdb")
+	w.spaces(maxClientField - 2 + 1)
+	w.line("*sql.DB")
+	w.str("\ttx")
+	w.spaces(maxClientField - 2 + 1)
+	w.line("*clientTx")
+	if hasModels {
+		w.str("\texecutor")
+		w.spaces(maxClientField - len("executor") + 1)
+		w.line("querier")
+		w.str("\tdialect")
+		w.spaces(maxClientField - len("dialect") + 1)
+		w.line("string")
+		w.str("\terrorHandler")
+		w.spaces(maxClientField - len("errorHandler") + 1)
+		w.line("func(error) error")
+		for _, mm := range metas {
+			w.byte('\t')
+			w.str(mm.model.Name)
+			w.spaces(maxClientField - len(mm.model.Name) + 1)
+			w.str(mm.model.Name)
+			w.line("Actions")
+		}
+	}
+	w.line("}")
+
+	w.line("")
+	w.line("// clientTx is the transaction shared by a Tx client and its nested")
+	w.line("// savepoint clients.")
+	w.line("type clientTx struct {")
+	w.line("\tsqlTx      *sql.Tx")
+	w.line("\tsavepoints atomic.Int64")
+	w.line("}")
+
+	w.line("")
+	w.line("// New creates a new Client from a database connection.")
+	if hasModels {
+		w.line("func New(db *sql.DB, opts ...Option) *Client {")
+		w.str("\tc := &Client{db: db, executor: db, dialect: ")
+		w.quoted(dialect)
+		w.line("}")
+		w.line("\tfor _, opt := range opts {")
+		w.line("\t\topt(c)")
+		w.line("\t}")
+		for _, mm := range metas {
+			w.str("\tc.")
+			w.str(mm.model.Name)
+			w.str(" = ")
+			w.str(mm.model.Name)
+			w.line("Actions{client: c}")
+		}
+		w.line("\treturn c")
+		w.line("}")
+		w.str(clientStaticHelpers)
+	} else {
+		w.line("func New(db *sql.DB) *Client {")
+		w.line("\tc := &Client{db: db}")
+		w.line("\treturn c")
+		w.line("}")
+		w.line("")
+		w.line("// Close closes the underlying database connection.")
+		w.line("func (c *Client) Close() error {")
+		w.line("\treturn c.db.Close()")
+		w.line("}")
+		w.line("")
+		w.line("// DB returns the underlying *sql.DB.")
+		w.line("func (c *Client) DB() *sql.DB {")
+		w.line("\treturn c.db")
+		w.line("}")
+	}
+
+	// Tx, TxWithOptions, withTx, savepointTx
+	w.line("")
+	w.line("// Tx executes a function within a database transaction.")
+	w.line("// If the function returns nil, the transaction is committed.")
+	w.line("// If the function returns an error, the transaction is rolled back.")
+	w.line("// Calling Tx on a transaction client runs fn inside a SAVEPOINT of the")
+	w.line("// enclosing transaction, so an error rolls back only the nested work.")
+	w.line("func (c *Client) Tx(ctx context.Context, fn func(tx *Client) error) error {")
+	w.line("\treturn c.TxWithOptions(ctx, nil, fn)")
+	w.line("}")
+
+	w.line("")
+	w.line("// TxWithOptions executes a function within a database transaction configured")
+	w.line("// with opts (isolation level, read-only). When called on an active transaction")
+	w.line("// client, it opens a nested SAVEPOINT instead.")
+	w.line("func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Client) error) error {")
+	w.line("\tif c.tx != nil {")
+	w.line("\t\treturn c.savepointTx(ctx, fn)")
+	w.line("\t}")
+	w.line("\tsqlTx, err := c.db.BeginTx(ctx, opts)")
+	w.line("\tif err != nil {")
+	if hasModels {
+		w.line("\t\treturn c.dbError(err)")
+	} else {
+		w.line("\t\treturn err")
+	}
+	w.line("\t}")
+	w.line("")
+	w.line("\ttxClient := c.withTx(&clientTx{sqlTx: sqlTx})")
+	w.line("\tcompleted := false")
+	w.line("")
+	w.line("\tdefer func() {")
+	w.line("\t\tif !completed {")
+	w.line("\t\t\t_ = sqlTx.Rollback()")
+	w.line("\t\t}")
+	w.line("\t\tif p := recover(); p != nil {")
+	w.line("\t\t\tpanic(p)")
+	w.line("\t\t}")
+	w.line("\t}()")
+	w.line("")
+	w.line("\tif err := fn(txClient); err != nil {")
+	w.line("\t\tcompleted = true")
+	w.line("\t\t_ = sqlTx.Rollback()")
+	w.line("\t\treturn err")
+	w.line("\t}")
+	w.line("\tcompleted = true")
+	if hasModels {
+		w.line("\treturn c.dbError(sqlTx.Commit())")
+	} else {
+		w.line("\treturn sqlTx.Commit()")
+	}
+	w.line("}")
+
+	w.line("")
+	w.line("func (c *Client) withTx(state *clientTx) *Client {")
+	if hasModels {
+		w.line("\ttxClient := &Client{db: c.db, tx: state, executor: state.sqlTx, dialect: c.dialect, errorHandler: c.errorHandler}")
+		for _, mm := range metas {
+			w.str("\ttxClient.")
+			w.str(mm.model.Name)
+			w.str(" = ")
+			w.str(mm.model.Name)
+			w.line("Actions{client: txClient}")
+		}
+	} else {
+		w.line("\ttxClient := &Client{db: c.db, tx: state}")
+	}
+	w.line("\treturn txClient")
+	w.line("}")
+
+	w.line("")
+	w.line("// savepointTx runs fn inside a SAVEPOINT of the enclosing transaction.")
+	w.line("func (c *Client) savepointTx(ctx context.Context, fn func(tx *Client) error) error {")
+	w.line("\tspID := c.tx.savepoints.Add(1)")
+	w.line("\tname := fmt.Sprintf(\"gco_sp_%d\", spID)")
+	w.line("\tif _, err := c.tx.sqlTx.ExecContext(ctx, \"SAVEPOINT \"+name); err != nil {")
+	if hasModels {
+		w.line("\t\treturn c.dbError(err)")
+	} else {
+		w.line("\t\treturn err")
+	}
+	w.line("\t}")
+	w.line("\tcleanupCtx := context.WithoutCancel(ctx)")
+	w.line("\tcompleted := false")
+	w.line("")
+	w.line("\tdefer func() {")
+	w.line("\t\tif !completed {")
+	w.line("\t\t\t_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, \"ROLLBACK TO SAVEPOINT \"+name)")
+	w.line("\t\t}")
+	w.line("\t\tif p := recover(); p != nil {")
+	w.line("\t\t\tpanic(p)")
+	w.line("\t\t}")
+	w.line("\t}()")
+	w.line("")
+	w.line("\tif err := fn(c.withTx(c.tx)); err != nil {")
+	w.line("\t\tcompleted = true")
+	w.line("\t\tif _, rbErr := c.tx.sqlTx.ExecContext(cleanupCtx, \"ROLLBACK TO SAVEPOINT \"+name); rbErr != nil {")
+	if hasModels {
+		w.line("\t\t\treturn fmt.Errorf(\"%w (rollback to savepoint: %w)\", err, c.dbError(rbErr))")
+	} else {
+		w.line("\t\t\treturn fmt.Errorf(\"%w (rollback to savepoint: %w)\", err, rbErr)")
+	}
+	w.line("\t\t}")
+	w.line("\t\t_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, \"RELEASE SAVEPOINT \"+name)")
+	w.line("\t\treturn err")
+	w.line("\t}")
+	w.line("\tcompleted = true")
+	w.line("\tif _, err := c.tx.sqlTx.ExecContext(ctx, \"RELEASE SAVEPOINT \"+name); err != nil {")
+	if hasModels {
+		w.line("\t\treturn c.dbError(err)")
+	} else {
+		w.line("\t\treturn err")
+	}
+	w.line("\t}")
+	w.line("\treturn nil")
+	w.line("}")
+
+	for _, mm := range metas {
+		emitClientModel(&w, mm, includes[mm.model.Name])
+	}
+
+	return w.buf
+}
+
+func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
+	name := mm.model.Name
+	lower := mm.lowerName
+	hasLists := len(mm.listFields) > 0
+
+	// quoted<Model>Table
+	w.str("\nfunc quoted")
+	w.str(name)
+	w.line("Table(c *Client) string {")
+	if mm.model.Schema != "" {
+		w.line("\tif c.dialect == \"postgresql\" {")
+		w.str("\t\treturn c.quoteIdentifier(")
+		w.quoted(mm.model.Schema)
+		w.str(") + \".\" + c.quoteIdentifier(")
+		w.str(mm.tableQuoted)
+		w.line(")")
+		w.line("\t}")
+	}
+	w.str("\treturn c.pickQuote(")
+	w.str(mm.pgTableQuoted)
+	w.str(", ")
+	w.str(mm.myTableQuoted)
+	w.line(")")
+	w.line("}")
+
+	// quoted<Model>Columns
+	w.str("\nfunc quoted")
+	w.str(name)
+	w.line("Columns(c *Client) string {")
+	w.str("\treturn c.pickQuote(")
+	w.str(mm.pgColumnsCSVQuoted)
+	w.str(", ")
+	w.str(mm.myColumnsCSVQuoted)
+	w.line(")")
+	w.line("}")
+
+	// quote<Model>Field
+	w.str("\nfunc quote")
+	w.str(name)
+	w.line("Field(c *Client, field string) (string, error) {")
+	w.line("\tswitch field {")
+	for _, fm := range mm.scalarFields {
+		w.str("\tcase ")
+		w.str(fm.colQuoted)
+		w.line(":")
+		w.str("\t\treturn c.pickQuote(")
+		w.str(fm.pgColQuoted)
+		w.str(", ")
+		w.str(fm.myColQuoted)
+		w.line("), nil")
+	}
+	w.line("\tdefault:")
+	w.str("\t\treturn \"\", fmt.Errorf(\"unknown ")
+	w.str(name)
+	w.line(" field %q\", field)")
+	w.line("\t}")
+	w.line("}")
+
+	// quote<Model>WritableField (only emitted when model has generated columns)
+	hasGenerated := len(mm.generatedFields) > 0
+	writableQuoteFn := "quote" + name + "Field"
+	if hasGenerated {
+		writableQuoteFn = "quote" + name + "WritableField"
+		w.str("\n// quote")
+		w.str(name)
+		w.line("WritableField quotes a column the client may write.")
+		w.str("func quote")
+		w.str(name)
+		w.line("WritableField(c *Client, field string) (string, error) {")
+		w.line("\tswitch field {")
+		for _, fm := range mm.generatedFields {
+			w.str("\tcase ")
+			w.str(fm.colQuoted)
+			w.line(":")
+			w.str("\t\treturn \"\", fmt.Errorf(\"")
+			w.str(name)
+			w.line(" field %q is a generated column and cannot be written\", field)")
+		}
+		w.line("\t}")
+		w.str("\treturn quote")
+		w.str(name)
+		w.line("Field(c, field)")
+		w.line("}")
+	}
+
+	// encode<Model>Value (only emitted when model has list fields)
+	if hasLists {
+		w.str("\n// encode")
+		w.str(name)
+		w.line("Value converts list-field values into dialect-aware SQL values.")
+		w.str("func encode")
+		w.str(name)
+		w.line("Value(c *Client, field string, v any) any {")
+		w.line("\tswitch field {")
+		w.str("\tcase ")
+		for i, fm := range mm.listFields {
+			if i > 0 {
+				w.str(", ")
+			}
+			w.str(fm.colQuoted)
+		}
+		w.line(":")
+		w.line("\t\tif v != nil && reflect.TypeOf(v).Kind() == reflect.Slice {")
+		w.line("\t\t\treturn listValue{dialect: c.dialect, list: v}")
+		w.line("\t\t}")
+		w.line("\t}")
+		w.line("\treturn v")
+		w.line("}")
+	}
+
+	// fill<Model>CUIDs (only emitted when model has cuid() or @updatedAt fields)
+	if mm.hasAutoFill {
+		w.str("\n// fill")
+		w.str(name)
+		w.line("CUIDs adds client-generated cuid() and @updatedAt values missing from sets.")
+		w.str("func fill")
+		w.str(name)
+		w.str("CUIDs(sets []query.")
+		w.str(name)
+		w.str("SetClause) []query.")
+		w.str(name)
+		w.line("SetClause {")
+		w.str("\tout := append([]query.")
+		w.str(name)
+		w.line("SetClause(nil), sets...)")
+		for _, fm := range mm.cuidFields {
+			w.str("\tif !has")
+			w.str(name)
+			w.str("Set(out, ")
+			w.str(fm.colQuoted)
+			w.line(") {")
+			w.str("\t\tout = append(out, query.")
+			w.str(name)
+			w.str("SetClause{Field: ")
+			w.str(fm.colQuoted)
+			w.line(", Value: newCUID()})")
+			w.line("\t}")
+		}
+		for _, fm := range mm.updatedAtFields {
+			w.str("\tif !has")
+			w.str(name)
+			w.str("Set(out, ")
+			w.str(fm.colQuoted)
+			w.line(") {")
+			w.str("\t\tout = append(out, query.")
+			w.str(name)
+			w.str("SetClause{Field: ")
+			w.str(fm.colQuoted)
+			w.line(", Value: time.Now().UTC()})")
+			w.line("\t}")
+		}
+		w.line("\treturn out")
+		w.line("}")
+	}
+
+	if len(mm.updatedAtFields) > 0 {
+		w.str("\nfunc fill")
+		w.str(name)
+		w.str("UpdatedAt(sets []query.")
+		w.str(name)
+		w.str("SetClause) []query.")
+		w.str(name)
+		w.line("SetClause {")
+		w.str("\tout := append([]query.")
+		w.str(name)
+		w.line("SetClause(nil), sets...)")
+		for _, fm := range mm.updatedAtFields {
+			w.str("\tif !has")
+			w.str(name)
+			w.str("Set(out, ")
+			w.str(fm.colQuoted)
+			w.line(") {")
+			w.str("\t\tout = append(out, query.")
+			w.str(name)
+			w.str("SetClause{Field: ")
+			w.str(fm.colQuoted)
+			w.line(", Value: time.Now().UTC()})")
+			w.line("\t}")
+		}
+		w.line("\treturn out")
+		w.line("}")
+	}
+
+	if mm.hasAutoFill {
+		w.str("\nfunc has")
+		w.str(name)
+		w.str("Set(sets []query.")
+		w.str(name)
+		w.line("SetClause, field string) bool {")
+		w.line("\tfor _, s := range sets {")
+		w.line("\t\tif s.Field == field {")
+		w.line("\t\t\treturn true")
+		w.line("\t\t}")
+		w.line("\t}")
+		w.line("\treturn false")
+		w.line("}")
+	}
+
+	// <lower>CreateInputRow
+	w.str("\n// ")
+	w.str(lower)
+	w.line("CreateInputRow returns a CreateInput's values in writable-column")
+	w.line("// order; provided[i] is false when the column DEFAULT applies.")
+	w.str("func ")
+	w.str(lower)
+	w.str("CreateInputRow(c *Client, d query.")
+	w.str(name)
+	w.line("CreateInput) ([]any, []bool) {")
+	w.str("\tvalues := make([]any, ")
+	w.int(len(mm.writableFields))
+	w.line(")")
+	w.str("\tprovided := make([]bool, ")
+	w.int(len(mm.writableFields))
+	w.line(")")
+	for i, fm := range mm.writableFields {
+		switch {
+		case fm.isCUID:
+			if fm.field.IsOptional {
+				w.str("\tif d.")
+				w.str(fm.goName)
+				w.line(" != nil {")
+				w.str("\t\tvalues[")
+				w.int(i)
+				w.str("] = *d.")
+				w.line(fm.goName)
+				w.line("\t} else {")
+				w.str("\t\tvalues[")
+				w.int(i)
+				w.line("] = newCUID()")
+				w.line("\t}")
+			} else {
+				w.str("\tvalues[")
+				w.int(i)
+				w.str("] = d.")
+				w.line(fm.goName)
+				w.str("\tif d.")
+				w.str(fm.goName)
+				w.line(" == \"\" {")
+				w.str("\t\tvalues[")
+				w.int(i)
+				w.line("] = newCUID()")
+				w.line("\t}")
+			}
+			w.str("\tprovided[")
+			w.int(i)
+			w.line("] = true")
+		case fm.isUpdatedAt:
+			w.str("\tif d.")
+			w.str(fm.goName)
+			w.line(" != nil {")
+			w.str("\t\tvalues[")
+			w.int(i)
+			w.str("] = *d.")
+			w.line(fm.goName)
+			w.line("\t} else {")
+			w.str("\t\tvalues[")
+			w.int(i)
+			w.line("] = time.Now().UTC()")
+			w.line("\t}")
+			w.str("\tprovided[")
+			w.int(i)
+			w.line("] = true")
+		case fm.hasDBDefault:
+			w.str("\tif d.")
+			w.str(fm.goName)
+			w.line(" != nil {")
+			w.str("\t\tvalues[")
+			w.int(i)
+			w.str("], provided[")
+			w.int(i)
+			w.str("] = ")
+			if fm.isList {
+				w.str("listValue{dialect: c.dialect, list: *d.")
+				w.str(fm.goName)
+				w.line("}, true")
+			} else {
+				w.str("*d.")
+				w.str(fm.goName)
+				w.line(", true")
+			}
+			w.line("\t}")
+		default:
+			w.str("\tvalues[")
+			w.int(i)
+			w.str("], provided[")
+			w.int(i)
+			w.str("] = ")
+			if fm.isList {
+				w.str("listValue{dialect: c.dialect, list: d.")
+				w.str(fm.goName)
+				w.line("}, true")
+			} else {
+				w.str("d.")
+				w.str(fm.goName)
+				w.line(", true")
+			}
+		}
+	}
+	w.line("\treturn values, provided")
+	w.line("}")
+
+	// build<Model>Where & append<Model>Where & append<Model>Condition
+	w.str("\nfunc build")
+	w.str(name)
+	w.str("Where(c *Client, wheres []query.")
+	w.str(name)
+	w.line("WhereClause, argIdx *int) (string, []any, error) {")
+	w.line("\tif len(wheres) == 0 {")
+	w.line("\t\treturn \"\", nil, nil")
+	w.line("\t}")
+	w.line("\tvar b strings.Builder")
+	w.line("\targs := make([]any, 0, len(wheres))")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Where(&b, c, \"\", wheres, argIdx, &args); err != nil {")
+	w.line("\t\treturn \"\", nil, err")
+	w.line("\t}")
+	w.line("\treturn b.String(), args, nil")
+	w.line("}")
+
+	w.str("\nfunc append")
+	w.str(name)
+	w.str("Where(b *strings.Builder, c *Client, prefix string, wheres []query.")
+	w.str(name)
+	w.line("WhereClause, argIdx *int, args *[]any) error {")
+	w.line("\tif len(wheres) == 0 {")
+	w.line("\t\treturn nil")
+	w.line("\t}")
+	w.line("\tb.WriteString(prefix)")
+	w.line("\tfor i, w := range wheres {")
+	w.line("\t\tif i > 0 {")
+	w.line("\t\t\tb.WriteString(\" AND \")")
+	w.line("\t\t}")
+	w.str("\t\tif err := append")
+	w.str(name)
+	w.line("Condition(b, c, w, argIdx, args); err != nil {")
+	w.line("\t\t\treturn err")
+	w.line("\t\t}")
+	w.line("\t}")
+	w.line("\treturn nil")
+	w.line("}")
+
+	w.str("\nfunc append")
+	w.str(name)
+	w.str("Condition(b *strings.Builder, c *Client, w query.")
+	w.str(name)
+	w.line("WhereClause, argIdx *int, args *[]any) error {")
+	w.line("\tswitch w.Field {")
+	w.line("\tcase \"__AND__\":")
+	w.str("\t\tsubs, ok := w.Value.([]query.")
+	w.str(name)
+	w.line("WhereClause)")
+	w.line("\t\tif !ok {")
+	w.str("\t\t\treturn fmt.Errorf(\"")
+	w.str(name)
+	w.str(" where: AND expects []query.")
+	w.str(name)
+	w.line("WhereClause, got %T\", w.Value)")
+	w.line("\t\t}")
+	w.line("\t\tif len(subs) == 0 {")
+	w.line("\t\t\tb.WriteString(\"1 = 1\")")
+	w.line("\t\t\treturn nil")
+	w.line("\t\t}")
+	w.line("\t\tb.WriteByte('(')")
+	w.str("\t\tif err := append")
+	w.str(name)
+	w.line("Where(b, c, \"\", subs, argIdx, args); err != nil {")
+	w.line("\t\t\treturn err")
+	w.line("\t\t}")
+	w.line("\t\tb.WriteByte(')')")
+	w.line("\t\treturn nil")
+	w.line("\tcase \"__OR__\":")
+	w.str("\t\tsubs, ok := w.Value.([]query.")
+	w.str(name)
+	w.line("WhereClause)")
+	w.line("\t\tif !ok {")
+	w.str("\t\t\treturn fmt.Errorf(\"")
+	w.str(name)
+	w.str(" where: OR expects []query.")
+	w.str(name)
+	w.line("WhereClause, got %T\", w.Value)")
+	w.line("\t\t}")
+	w.line("\t\tif len(subs) == 0 {")
+	w.line("\t\t\tb.WriteString(\"1 = 0\")")
+	w.line("\t\t\treturn nil")
+	w.line("\t\t}")
+	w.line("\t\tb.WriteByte('(')")
+	w.line("\t\tfor i, sc := range subs {")
+	w.line("\t\t\tif i > 0 {")
+	w.line("\t\t\t\tb.WriteString(\" OR \")")
+	w.line("\t\t\t}")
+	w.str("\t\t\tif err := append")
+	w.str(name)
+	w.line("Condition(b, c, sc, argIdx, args); err != nil {")
+	w.line("\t\t\t\treturn err")
+	w.line("\t\t\t}")
+	w.line("\t\t}")
+	w.line("\t\tb.WriteByte(')')")
+	w.line("\t\treturn nil")
+	w.line("\tcase \"__NOT__\":")
+	w.str("\t\tsc, ok := w.Value.(query.")
+	w.str(name)
+	w.line("WhereClause)")
+	w.line("\t\tif !ok {")
+	w.str("\t\t\treturn fmt.Errorf(\"")
+	w.str(name)
+	w.str(" where: NOT expects query.")
+	w.str(name)
+	w.line("WhereClause, got %T\", w.Value)")
+	w.line("\t\t}")
+	w.line("\t\tb.WriteString(\"NOT (\")")
+	w.str("\t\tif err := append")
+	w.str(name)
+	w.line("Condition(b, c, sc, argIdx, args); err != nil {")
+	w.line("\t\t\treturn err")
+	w.line("\t\t}")
+	w.line("\t\tb.WriteByte(')')")
+	w.line("\t\treturn nil")
+	w.line("\t}")
+	w.str("\tfield, err := quote")
+	w.str(name)
+	w.line("Field(c, w.Field)")
+	w.line("\tif err != nil {")
+	w.line("\t\treturn err")
+	w.line("\t}")
+	if hasLists {
+		w.str("\treturn c.appendLeafCondition(b, field, w.Field, w.Operator, w.Value, encode")
+		w.str(name)
+		w.line("Value, argIdx, args)")
+	} else {
+		w.line("\treturn c.appendLeafCondition(b, field, w.Field, w.Operator, w.Value, nil, argIdx, args)")
+	}
+	w.line("}")
+
+	// build<Model>Set
+	w.str("\n// build")
+	w.str(name)
+	w.line("Set renders \"col = $n\" assignments for writable columns.")
+	w.str("func build")
+	w.str(name)
+	w.str("Set(c *Client, sets []query.")
+	w.str(name)
+	w.line("SetClause, argIdx *int) (string, []any, error) {")
+	w.line("\tvar b strings.Builder")
+	w.line("\targs := make([]any, len(sets))")
+	w.line("\tfor i, s := range sets {")
+	w.line("\t\tif i > 0 {")
+	w.line("\t\t\tb.WriteString(\", \")")
+	w.line("\t\t}")
+	w.str("\t\tfield, err := ")
+	w.str(writableQuoteFn)
+	w.line("(c, s.Field)")
+	w.line("\t\tif err != nil {")
+	w.line("\t\t\treturn \"\", nil, err")
+	w.line("\t\t}")
+	w.line("\t\t*argIdx++")
+	w.line("\t\tb.WriteString(field)")
+	w.line("\t\tb.WriteString(\" = \")")
+	w.line("\t\tc.appendPlaceholder(&b, *argIdx)")
+	if hasLists {
+		w.str("\t\targs[i] = encode")
+		w.str(name)
+		w.line("Value(c, s.Field, s.Value)")
+	} else {
+		w.line("\t\targs[i] = s.Value")
+	}
+	w.line("\t}")
+	w.line("\treturn b.String(), args, nil")
+	w.line("}")
+
+	// <lower>ConflictColumns
+	w.str("\n// ")
+	w.str(lower)
+	w.line("ConflictColumns returns the ON CONFLICT target of an upsert:")
+	w.line("// the columns of an equality or an AND of equalities.")
+	w.str("func ")
+	w.str(lower)
+	w.str("ConflictColumns(c *Client, where query.")
+	w.str(name)
+	w.line("WhereClause) ([]string, error) {")
+	w.line("\tif where.Field == \"__AND__\" {")
+	w.str("\t\tsubs, ok := where.Value.([]query.")
+	w.str(name)
+	w.line("WhereClause)")
+	w.line("\t\tif !ok || len(subs) == 0 {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: AND where clause needs equality clauses\")")
+	w.line("\t\t}")
+	w.line("\t\tvar cols []string")
+	w.line("\t\tfor _, sub := range subs {")
+	w.str("\t\t\tsubCols, err := ")
+	w.str(lower)
+	w.line("ConflictColumns(c, sub)")
+	w.line("\t\t\tif err != nil {")
+	w.line("\t\t\t\treturn nil, err")
+	w.line("\t\t\t}")
+	w.line("\t\t\tcols = append(cols, subCols...)")
+	w.line("\t\t}")
+	w.line("\t\treturn cols, nil")
+	w.line("\t}")
+	w.line("\tif where.Operator != \"=\" || strings.HasPrefix(where.Field, \"__\") {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: where must be an equality or an AND of equalities on unique fields\")")
+	w.line("\t}")
+	w.str("\tfield, err := quote")
+	w.str(name)
+	w.line("Field(c, where.Field)")
+	w.line("\tif err != nil {")
+	w.line("\t\treturn nil, err")
+	w.line("\t}")
+	w.line("\treturn []string{field}, nil")
+	w.line("}")
+
+	// <Model>Actions & Builders
+	w.str("\n// ")
+	w.str(name)
+	w.str("Actions provides database operations for the ")
+	w.str(name)
+	w.line(" model.")
+	w.str("type ")
+	w.str(name)
+	w.line("Actions struct {")
+	w.line("\tclient *Client")
+	w.line("}")
+
+	// CreateBuilder
+	w.str("\n// ")
+	w.str(name)
+	w.str("CreateBuilder builds a ")
+	w.str(name)
+	w.line(" create operation incrementally.")
+	w.str("type ")
+	w.str(name)
+	w.line("CreateBuilder struct {")
+	w.str("\taction ")
+	w.str(name)
+	w.line("Actions")
+	w.str("\tsets   []query.")
+	w.str(name)
+	w.line("SetClause")
+	w.line("}")
+
+	w.str("\n// Create starts a staged ")
+	w.str(name)
+	w.line(" create operation.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) Create() ")
+	w.str(name)
+	w.line("CreateBuilder {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("CreateBuilder{action: a}")
+	w.line("}")
+
+	w.line("\n// Set appends field assignments to the staged create operation.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("CreateBuilder) Set(sets ...query.")
+	w.str(name)
+	w.str("SetClause) ")
+	w.str(name)
+	w.line("CreateBuilder {")
+	w.line("\tb.sets = append(slices.Clip(b.sets), sets...)")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Do executes the staged create operation.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("CreateBuilder) Do(ctx context.Context) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\treturn b.action.CreateOne(ctx, b.sets...)")
+	w.line("}")
+
+	// CreateManyBuilder
+	w.str("\n// ")
+	w.str(name)
+	w.str("CreateManyBuilder builds a bulk ")
+	w.str(name)
+	w.line(" insert operation.")
+	w.str("type ")
+	w.str(name)
+	w.line("CreateManyBuilder struct {")
+	w.str("\taction            ")
+	w.str(name)
+	w.line("Actions")
+	w.str("\tdata              []query.")
+	w.str(name)
+	w.line("CreateInput")
+	w.line("\tconflictDoNothing bool")
+	w.line("\tconflictColumns   []string")
+	w.line("\treturningColumns  []string")
+	w.line("\tbatchSize         int")
+	w.line("}")
+
+	w.str("\n// BulkCreate starts a staged bulk ")
+	w.str(name)
+	w.line(" insert operation.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) BulkCreate(data []query.")
+	w.str(name)
+	w.str("CreateInput) ")
+	w.str(name)
+	w.line("CreateManyBuilder {")
+	w.str("\treturn ")
+	w.str(name)
+	w.str("CreateManyBuilder{action: a, data: append([]query.")
+	w.str(name)
+	w.line("CreateInput(nil), data...)}")
+	w.line("}")
+
+	w.line("\n// OnConflictDoNothing makes duplicate rows no-op instead of failing.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("CreateManyBuilder) OnConflictDoNothing(columns ...string) ")
+	w.str(name)
+	w.line("CreateManyBuilder {")
+	w.line("\tnext := b")
+	w.line("\tnext.conflictDoNothing = true")
+	w.line("\tnext.conflictColumns = append([]string(nil), columns...)")
+	w.line("\treturn next")
+	w.line("}")
+
+	w.line("\n// Returning sets the columns returned by DoReturningValues.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("CreateManyBuilder) Returning(columns ...string) ")
+	w.str(name)
+	w.line("CreateManyBuilder {")
+	w.line("\tnext := b")
+	w.line("\tnext.returningColumns = append([]string(nil), columns...)")
+	w.line("\treturn next")
+	w.line("}")
+
+	w.line("\n// BatchSize limits how many rows are inserted per statement. The effective")
+	w.line("// size never exceeds the dialect's bind-parameter limit (65535 on")
+	w.line("// postgresql/mysql, 32766 on sqlite); n <= 0 uses the largest size allowed.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("CreateManyBuilder) BatchSize(n int) ")
+	w.str(name)
+	w.line("CreateManyBuilder {")
+	w.line("\tnext := b")
+	w.line("\tnext.batchSize = n")
+	w.line("\treturn next")
+	w.line("}")
+
+	w.str("\nfunc (b ")
+	w.str(name)
+	w.line("CreateManyBuilder) statements(returningColumns []string) []bulkStatement {")
+	w.line("\trows := make([][]any, len(b.data))")
+	w.line("\tprovided := make([][]bool, len(b.data))")
+	w.line("\tfor i, d := range b.data {")
+	w.str("\t\trows[i], provided[i] = ")
+	w.str(lower)
+	w.line("CreateInputRow(b.action.client, d)")
+	w.line("\t}")
+	w.str("\tcolumns := []string{")
+	w.str(mm.writableColNamesCSV)
+	w.line("}")
+	w.str("\treturn b.action.client.buildBulkInsert(quoted")
+	w.str(name)
+	w.line("Table(b.action.client), columns, rows, provided, b.batchSize, b.conflictDoNothing, b.conflictColumns, returningColumns)")
+	w.line("}")
+
+	w.line("\n// Do executes the bulk insert and returns total affected rows.")
+	w.str("func (b ")
+	w.str(name)
+	w.line("CreateManyBuilder) Do(ctx context.Context) (int64, error) {")
+	w.line("\tif len(b.data) == 0 {")
+	w.line("\t\treturn 0, nil")
+	w.line("\t}")
+	w.line("\tvar total int64")
+	w.line("\tfor _, stmt := range b.statements(nil) {")
+	w.line("\t\tresult, err := b.action.client.executor.ExecContext(ctx, stmt.query, stmt.args...)")
+	w.line("\t\tif err != nil {")
+	w.str("\t\t\treturn total, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate: %w\", b.action.client.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\tn, err := result.RowsAffected()")
+	w.line("\t\tif err != nil {")
+	w.str("\t\t\treturn total, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate rows affected: %w\", b.action.client.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\ttotal += n")
+	w.line("\t}")
+	w.line("\treturn total, nil")
+	w.line("}")
+
+	w.line("\n// DoReturning executes the bulk insert and returns inserted rows.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("CreateManyBuilder) DoReturning(ctx context.Context) ([]model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tc := b.action.client")
+	w.line("\tif c.dialect != \"postgresql\" && c.dialect != \"sqlite\" {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturning: RETURNING is only supported for postgresql and sqlite\")")
+	w.line("\t}")
+	w.line("\tif len(b.returningColumns) > 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturning: custom returning columns require DoReturningValues\")")
+	w.line("\t}")
+	w.line("\tif len(b.data) == 0 {")
+	w.line("\t\treturn nil, nil")
+	w.line("\t}")
+	w.str("\tvar results []model.")
+	w.line(name)
+	w.str("\tfor _, stmt := range b.statements([]string{")
+	w.str(mm.scalarColNamesCSV)
+	w.line("}) {")
+	w.line("\t\trows, err := c.executor.QueryContext(ctx, stmt.query, stmt.args...)")
+	w.line("\t\tif err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturning: %w\", c.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\tfor rows.Next() {")
+	w.str("\t\t\tvar item model.")
+	w.line(name)
+	w.str("\t\t\tif err := rows.Scan(")
+	w.str(mm.scanDests)
+	w.line("); err != nil {")
+	w.line("\t\t\t\t_ = rows.Close()")
+	w.str("\t\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturning scan: %w\", c.dbError(err))")
+	w.line("\t\t\t}")
+	w.line("\t\t\tresults = append(results, item)")
+	w.line("\t\t}")
+	w.line("\t\tif err := rows.Err(); err != nil {")
+	w.line("\t\t\t_ = rows.Close()")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturning rows: %w\", c.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\tif err := rows.Close(); err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturning close: %w\", c.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t}")
+	w.line("\treturn results, nil")
+	w.line("}")
+
+	w.line("\n// DoReturningValues executes the bulk insert and returns selected column values.")
+	w.str("func (b ")
+	w.str(name)
+	w.line("CreateManyBuilder) DoReturningValues(ctx context.Context) ([]map[string]any, error) {")
+	w.line("\tc := b.action.client")
+	w.line("\tif c.dialect != \"postgresql\" && c.dialect != \"sqlite\" {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturningValues: RETURNING is only supported for postgresql and sqlite\")")
+	w.line("\t}")
+	w.line("\tif len(b.data) == 0 {")
+	w.line("\t\treturn nil, nil")
+	w.line("\t}")
+	w.line("\treturningColumns := b.returningColumns")
+	w.line("\tif len(returningColumns) == 0 {")
+	w.str("\t\treturningColumns = []string{")
+	w.str(mm.scalarColNamesCSV)
+	w.line("}")
+	w.line("\t}")
+	w.line("\tvar results []map[string]any")
+	w.line("\tfor _, stmt := range b.statements(returningColumns) {")
+	w.line("\t\trows, err := c.executor.QueryContext(ctx, stmt.query, stmt.args...)")
+	w.line("\t\tif err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturningValues: %w\", c.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\tbatch, err := scanRowsToMaps(rows)")
+	w.line("\t\tcloseErr := rows.Close()")
+	w.line("\t\tif err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturningValues scan: %w\", c.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\tif closeErr != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".BulkCreate.DoReturningValues close: %w\", c.dbError(closeErr))")
+	w.line("\t\t}")
+	w.line("\t\tresults = append(results, batch...)")
+	w.line("\t}")
+	w.line("\treturn results, nil")
+	w.line("}")
+
+	// QueryBuilder (typed fields, zero interface boxing!)
+	w.str("\n// ")
+	w.str(name)
+	w.str("QueryBuilder builds a ")
+	w.str(name)
+	w.line(" query incrementally.")
+	w.str("type ")
+	w.str(name)
+	w.line("QueryBuilder struct {")
+	w.str("\taction   ")
+	w.str(name)
+	w.line("Actions")
+	w.str("\twheres   []query.")
+	w.str(name)
+	w.line("WhereClause")
+	w.str("\torderBys []query.")
+	w.str(name)
+	w.line("OrderByClause")
+	w.str("\tincludes []query.")
+	w.str(name)
+	w.line("IncludeClause")
+	w.line("\ttake     int")
+	w.line("\thasTake  bool")
+	w.line("\tskip     int")
+	w.line("\thasSkip  bool")
+	w.line("}")
+
+	w.str("\n// Query starts a staged ")
+	w.str(name)
+	w.line(" query.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) Query() ")
+	w.str(name)
+	w.line("QueryBuilder {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("QueryBuilder{action: a}")
+	w.line("}")
+
+	w.line("\n// Where appends WHERE clauses to the staged query.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("QueryBuilder) Where(clauses ...query.")
+	w.str(name)
+	w.str("WhereClause) ")
+	w.str(name)
+	w.line("QueryBuilder {")
+	w.line("\tb.wheres = append(slices.Clip(b.wheres), clauses...)")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// OrderBy appends an ORDER BY clause to the staged query.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("QueryBuilder) OrderBy(clause query.")
+	w.str(name)
+	w.str("OrderByClause) ")
+	w.str(name)
+	w.line("QueryBuilder {")
+	w.line("\tb.orderBys = append(slices.Clip(b.orderBys), clause)")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Include appends include clauses to the staged query.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("QueryBuilder) Include(clauses ...query.")
+	w.str(name)
+	w.str("IncludeClause) ")
+	w.str(name)
+	w.line("QueryBuilder {")
+	w.line("\tb.includes = append(slices.Clip(b.includes), clauses...)")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Take applies a LIMIT to the staged query.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("QueryBuilder) Take(n int) ")
+	w.str(name)
+	w.line("QueryBuilder {")
+	w.line("\tb.take, b.hasTake = n, true")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Skip applies an OFFSET to the staged query.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("QueryBuilder) Skip(n int) ")
+	w.str(name)
+	w.line("QueryBuilder {")
+	w.line("\tb.skip, b.hasSkip = n, true")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Do executes the staged query and returns all matching rows.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("QueryBuilder) Do(ctx context.Context) ([]model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\treturn b.action.findMany(ctx, b.wheres, b.orderBys, b.includes, b.take, b.hasTake, b.skip, b.hasSkip)")
+	w.line("}")
+
+	w.line("\n// First executes the staged query and returns the first matching row.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("QueryBuilder) First(ctx context.Context) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tresults, err := b.action.findMany(ctx, b.wheres, b.orderBys, b.includes, 1, true, b.skip, b.hasSkip)")
+	w.line("\tif err != nil || len(results) == 0 {")
+	w.line("\t\treturn nil, err")
+	w.line("\t}")
+	w.line("\treturn &results[0], nil")
+	w.line("}")
+
+	w.line("\n// Count executes the staged query as a COUNT over its WHERE clauses.")
+	w.str("func (b ")
+	w.str(name)
+	w.line("QueryBuilder) Count(ctx context.Context) (int64, error) {")
+	w.line("\treturn b.action.Count(ctx, b.wheres...)")
+	w.line("}")
+
+	// UpdateBuilder
+	w.str("\n// ")
+	w.str(name)
+	w.str("UpdateBuilder builds a ")
+	w.str(name)
+	w.line(" update operation incrementally.")
+	w.str("type ")
+	w.str(name)
+	w.line("UpdateBuilder struct {")
+	w.str("\taction ")
+	w.str(name)
+	w.line("Actions")
+	w.str("\twheres []query.")
+	w.str(name)
+	w.line("WhereClause")
+	w.str("\tsets   []query.")
+	w.str(name)
+	w.line("SetClause")
+	w.line("}")
+
+	w.str("\n// Update starts a staged ")
+	w.str(name)
+	w.line(" update operation.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) Update() ")
+	w.str(name)
+	w.line("UpdateBuilder {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("UpdateBuilder{action: a}")
+	w.line("}")
+
+	w.line("\n// Where appends WHERE clauses to the staged update operation.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("UpdateBuilder) Where(clauses ...query.")
+	w.str(name)
+	w.str("WhereClause) ")
+	w.str(name)
+	w.line("UpdateBuilder {")
+	w.line("\tb.wheres = append(slices.Clip(b.wheres), clauses...)")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Set appends field assignments to the staged update operation.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("UpdateBuilder) Set(sets ...query.")
+	w.str(name)
+	w.str("SetClause) ")
+	w.str(name)
+	w.line("UpdateBuilder {")
+	w.line("\tb.sets = append(slices.Clip(b.sets), sets...)")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Do executes the staged update as a single-row update.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("UpdateBuilder) Do(ctx context.Context) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tif len(b.wheres) == 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".Update.Do: no where clause provided\")")
+	w.line("\t}")
+	w.line("\twhere := b.wheres[0]")
+	w.line("\tif len(b.wheres) > 1 {")
+	w.str("\t\twhere = query.")
+	w.str(name)
+	w.line(".AND(b.wheres...)")
+	w.line("\t}")
+	w.line("\treturn b.action.UpdateOne(ctx, where, b.sets...)")
+	w.line("}")
+
+	w.line("\n// DoMany executes the staged update as a multi-row update.")
+	w.str("func (b ")
+	w.str(name)
+	w.line("UpdateBuilder) DoMany(ctx context.Context) (int64, error) {")
+	w.line("\treturn b.action.UpdateMany(ctx, b.wheres, b.sets...)")
+	w.line("}")
+
+	// DeleteBuilder
+	w.str("\n// ")
+	w.str(name)
+	w.str("DeleteBuilder builds a ")
+	w.str(name)
+	w.line(" delete operation incrementally.")
+	w.str("type ")
+	w.str(name)
+	w.line("DeleteBuilder struct {")
+	w.str("\taction ")
+	w.str(name)
+	w.line("Actions")
+	w.str("\twheres []query.")
+	w.str(name)
+	w.line("WhereClause")
+	w.line("}")
+
+	w.str("\n// Delete starts a staged ")
+	w.str(name)
+	w.line(" delete operation.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) Delete() ")
+	w.str(name)
+	w.line("DeleteBuilder {")
+	w.str("\treturn ")
+	w.str(name)
+	w.line("DeleteBuilder{action: a}")
+	w.line("}")
+
+	w.line("\n// Where appends WHERE clauses to the staged delete operation.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("DeleteBuilder) Where(clauses ...query.")
+	w.str(name)
+	w.str("WhereClause) ")
+	w.str(name)
+	w.line("DeleteBuilder {")
+	w.line("\tb.wheres = append(slices.Clip(b.wheres), clauses...)")
+	w.line("\treturn b")
+	w.line("}")
+
+	w.line("\n// Do executes the staged delete as a single-row delete.")
+	w.str("func (b ")
+	w.str(name)
+	w.str("DeleteBuilder) Do(ctx context.Context) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tif len(b.wheres) == 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".Delete.Do: no where clause provided\")")
+	w.line("\t}")
+	w.line("\twhere := b.wheres[0]")
+	w.line("\tif len(b.wheres) > 1 {")
+	w.str("\t\twhere = query.")
+	w.str(name)
+	w.line(".AND(b.wheres...)")
+	w.line("\t}")
+	w.line("\treturn b.action.DeleteOne(ctx, where)")
+	w.line("}")
+
+	w.line("\n// DoMany executes the staged delete as a multi-row delete.")
+	w.str("func (b ")
+	w.str(name)
+	w.line("DeleteBuilder) DoMany(ctx context.Context) (int64, error) {")
+	w.line("\treturn b.action.DeleteMany(ctx, b.wheres...)")
+	w.line("}")
+
+	// FindMany & findMany
+	w.str("\n// FindMany retrieves multiple ")
+	w.str(name)
+	w.line(" records.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) FindMany(ctx context.Context, opts ...query.")
+	w.str(name)
+	w.str("QueryOption) ([]model.")
+	w.str(name)
+	w.line(", error) {")
+	w.str("\tcfg := query.Apply")
+	w.str(name)
+	w.line("Options(opts)")
+	w.line("\ttake, hasTake := optInt(cfg.Take)")
+	w.line("\tskip, hasSkip := optInt(cfg.Skip)")
+	w.line("\treturn a.findMany(ctx, cfg.Wheres, cfg.OrderBys, cfg.Includes, take, hasTake, skip, hasSkip)")
+	w.line("}")
+
+	w.str("\nfunc (a ")
+	w.str(name)
+	w.str("Actions) findMany(ctx context.Context, wheres []query.")
+	w.str(name)
+	w.str("WhereClause, orderBys []query.")
+	w.str(name)
+	w.str("OrderByClause, includes []query.")
+	w.str(name)
+	w.str("IncludeClause, take int, hasTake bool, skip int, hasSkip bool) ([]model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tvar qb strings.Builder")
+	w.line("\tqb.Grow(128)")
+	if mm.model.Schema == "" {
+		w.str("\tqb.WriteString(a.client.pickQuote(")
+		w.str(mm.pgSelectFromQuoted)
+		w.str(", ")
+		w.str(mm.mySelectFromQuoted)
+		w.line("))")
+	} else {
+		w.str("\twritePair(&qb, \"SELECT \", quoted")
+		w.str(name)
+		w.line("Columns(a.client))")
+		w.str("\twritePair(&qb, \" FROM \", quoted")
+		w.str(name)
+		w.line("Table(a.client))")
+	}
+	w.line("\targIdx := 0")
+	w.line("\tvar args []any")
+	w.line("\tif len(wheres) > 0 {")
+	w.line("\t\targs = make([]any, 0, len(wheres))")
+	w.line("\t}")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindMany: %w\", err)")
+	w.line("\t}")
+	w.line("\tif len(orderBys) > 0 {")
+	w.line("\t\tqb.WriteString(\" ORDER BY \")")
+	w.line("\t\tfor i, ob := range orderBys {")
+	w.line("\t\t\tif i > 0 {")
+	w.line("\t\t\t\tqb.WriteString(\", \")")
+	w.line("\t\t\t}")
+	w.str("\t\t\tfield, err := quote")
+	w.str(name)
+	w.line("Field(a.client, ob.Field)")
+	w.line("\t\t\tif err != nil {")
+	w.line("\t\t\t\treturn nil, err")
+	w.line("\t\t\t}")
+	w.line("\t\t\tdirection, err := validOrderDirection(ob.Direction)")
+	w.line("\t\t\tif err != nil {")
+	w.line("\t\t\t\treturn nil, err")
+	w.line("\t\t\t}")
+	w.line("\t\t\twritePair(&qb, field, \" \")")
+	w.line("\t\t\tqb.WriteString(direction)")
+	w.line("\t\t}")
+	w.line("\t}")
+	w.line("\tappendLimitOffset(&qb, a.client.dialect, take, hasTake, skip, hasSkip)")
+	w.line("\trows, err := a.client.executor.QueryContext(ctx, qb.String(), args...)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindMany: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\tdefer rows.Close()")
+	w.str("\tvar results []model.")
+	w.line(name)
+	w.line("\tfor rows.Next() {")
+	w.str("\t\tvar item model.")
+	w.line(name)
+	w.str("\t\tif err := rows.Scan(")
+	w.str(mm.scanDestsClient)
+	w.line("); err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindMany scan: %w\", a.client.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\tresults = append(results, item)")
+	w.line("\t}")
+	w.line("\tif err := rows.Err(); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindMany: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\tif len(includes) > 0 && len(results) > 0 {")
+	w.line("\t\tif err := a.loadIncludes(ctx, results, includes); err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindMany include: %w\", err)")
+	w.line("\t\t}")
+	w.line("\t}")
+	w.line("\treturn results, nil")
+	w.line("}")
+
+	// loadIncludes
+	w.str("\nfunc (a ")
+	w.str(name)
+	w.str("Actions) loadIncludes(ctx context.Context, results []model.")
+	w.str(name)
+	w.str(", includes []query.")
+	w.str(name)
+	w.line("IncludeClause) error {")
+	w.line("\tfor _, inc := range includes {")
+	w.line("\t\tswitch inc.Relation {")
+	for _, inc := range incSpecs {
+		w.str("\t\tcase ")
+		w.quoted(inc.RelationName)
+		w.line(":")
+		w.line("\t\t\tkeys := make([]any, 0, len(results))")
+		w.line("\t\t\tseen := make(map[any]struct{}, len(results))")
+		w.line("\t\t\tfor i := range results {")
+		if inc.LocalOptional {
+			w.str("\t\t\t\tif results[i].")
+			w.str(inc.LocalGoField)
+			w.line(" == nil {")
+			w.line("\t\t\t\t\tcontinue")
+			w.line("\t\t\t\t}")
+			w.str("\t\t\t\tk := *results[i].")
+			w.line(inc.LocalGoField)
+		} else {
+			w.str("\t\t\t\tk := results[i].")
+			w.line(inc.LocalGoField)
+		}
+		w.line("\t\t\t\tif _, ok := seen[k]; !ok {")
+		w.line("\t\t\t\t\tseen[k] = struct{}{}")
+		w.line("\t\t\t\t\tkeys = append(keys, k)")
+		w.line("\t\t\t\t}")
+		w.line("\t\t\t}")
+		w.line("\t\t\tif len(keys) == 0 {")
+		w.line("\t\t\t\tcontinue")
+		w.line("\t\t\t}")
+		w.str("\t\t\trelated, err := a.client.")
+		w.str(inc.RemoteModel)
+		w.str(".FindMany(ctx, query.")
+		w.str(inc.RemoteModel)
+		w.str("WhereClause{Field: ")
+		w.quoted(inc.RemoteCol)
+		w.line(", Operator: \"IN\", Value: keys})")
+		w.line("\t\t\tif err != nil {")
+		w.line("\t\t\t\treturn err")
+		w.line("\t\t\t}")
+		if inc.IsList {
+			w.str("\t\t\tgrouped := make(map[any][]*model.")
+			w.str(inc.RemoteModel)
+			w.line(", len(keys))")
+			w.line("\t\t\tfor i := range related {")
+			if inc.RemoteOptional {
+				w.str("\t\t\t\tif related[i].")
+				w.str(inc.RemoteGoField)
+				w.line(" == nil {")
+				w.line("\t\t\t\t\tcontinue")
+				w.line("\t\t\t\t}")
+				w.str("\t\t\t\trk := *related[i].")
+				w.line(inc.RemoteGoField)
+			} else {
+				w.str("\t\t\t\trk := related[i].")
+				w.line(inc.RemoteGoField)
+			}
+			w.line("\t\t\t\tgrouped[rk] = append(grouped[rk], &related[i])")
+			w.line("\t\t\t}")
+			w.line("\t\t\tfor i := range results {")
+			if inc.LocalOptional {
+				w.str("\t\t\t\tif results[i].")
+				w.str(inc.LocalGoField)
+				w.line(" != nil {")
+				w.str("\t\t\t\t\tresults[i].")
+				w.str(inc.GoField)
+				w.str(" = grouped[*results[i].")
+				w.str(inc.LocalGoField)
+				w.line("]")
+				w.line("\t\t\t\t}")
+			} else {
+				w.str("\t\t\t\tresults[i].")
+				w.str(inc.GoField)
+				w.str(" = grouped[results[i].")
+				w.str(inc.LocalGoField)
+				w.line("]")
+			}
+			w.line("\t\t\t}")
+		} else {
+			w.str("\t\t\tbyKey := make(map[any]*model.")
+			w.str(inc.RemoteModel)
+			w.line(", len(related))")
+			w.line("\t\t\tfor i := range related {")
+			if inc.RemoteOptional {
+				w.str("\t\t\t\tif related[i].")
+				w.str(inc.RemoteGoField)
+				w.line(" == nil {")
+				w.line("\t\t\t\t\tcontinue")
+				w.line("\t\t\t\t}")
+				w.str("\t\t\t\trk := *related[i].")
+				w.line(inc.RemoteGoField)
+			} else {
+				w.str("\t\t\t\trk := related[i].")
+				w.line(inc.RemoteGoField)
+			}
+			w.line("\t\t\t\tbyKey[rk] = &related[i]")
+			w.line("\t\t\t}")
+			w.line("\t\t\tfor i := range results {")
+			if inc.LocalOptional {
+				w.str("\t\t\t\tif results[i].")
+				w.str(inc.LocalGoField)
+				w.line(" != nil {")
+				w.str("\t\t\t\t\tresults[i].")
+				w.str(inc.GoField)
+				w.str(" = byKey[*results[i].")
+				w.str(inc.LocalGoField)
+				w.line("]")
+				w.line("\t\t\t\t}")
+			} else {
+				w.str("\t\t\t\tresults[i].")
+				w.str(inc.GoField)
+				w.str(" = byKey[results[i].")
+				w.str(inc.LocalGoField)
+				w.line("]")
+			}
+			w.line("\t\t\t}")
+		}
+	}
+	w.line("\t\tdefault:")
+	w.str("\t\t\treturn fmt.Errorf(\"unsupported include relation %q on ")
+	w.str(name)
+	w.line("\", inc.Relation)")
+	w.line("\t\t}")
+	w.line("\t}")
+	w.line("\treturn nil")
+	w.line("}")
+
+	// FindFirst
+	w.str("\n// FindFirst retrieves the first matching ")
+	w.str(name)
+	w.line(" record.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) FindFirst(ctx context.Context, opts ...query.")
+	w.str(name)
+	w.str("QueryOption) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.str("\tcfg := query.Apply")
+	w.str(name)
+	w.line("Options(opts)")
+	w.line("\tskip, hasSkip := optInt(cfg.Skip)")
+	w.line("\tresults, err := a.findMany(ctx, cfg.Wheres, cfg.OrderBys, cfg.Includes, 1, true, skip, hasSkip)")
+	w.line("\tif err != nil || len(results) == 0 {")
+	w.line("\t\treturn nil, err")
+	w.line("\t}")
+	w.line("\treturn &results[0], nil")
+	w.line("}")
+
+	// FindUnique
+	w.str("\n// FindUnique retrieves a single ")
+	w.str(name)
+	w.line(" record by unique constraint.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) FindUnique(ctx context.Context, where query.")
+	w.str(name)
+	w.str("WhereClause) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tvar qb strings.Builder")
+	w.line("\tqb.Grow(128)")
+	if mm.model.Schema == "" {
+		w.str("\tqb.WriteString(a.client.pickQuote(")
+		w.str(mm.pgSelectFromQuoted)
+		w.str(", ")
+		w.str(mm.mySelectFromQuoted)
+		w.line("))")
+	} else {
+		w.line("\tqb.WriteString(\"SELECT \")")
+		w.str("\tqb.WriteString(quoted")
+		w.str(name)
+		w.line("Columns(a.client))")
+		w.line("\tqb.WriteString(\" FROM \")")
+		w.str("\tqb.WriteString(quoted")
+		w.str(name)
+		w.line("Table(a.client))")
+	}
+	w.line("\tqb.WriteString(\" WHERE \")")
+	w.line("\targIdx := 0")
+	w.line("\targs := make([]any, 0, 2)")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Condition(&qb, a.client, where, &argIdx, &args); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindUnique: %w\", err)")
+	w.line("\t}")
+	w.line("\tqb.WriteString(\" LIMIT 1\")")
+	w.line("\trow := a.client.executor.QueryRowContext(ctx, qb.String(), args...)")
+	w.str("\tvar item model.")
+	w.line(name)
+	w.str("\tif err := row.Scan(")
+	w.str(mm.scanDestsClient)
+	w.line("); err != nil {")
+	w.line("\t\tif errors.Is(err, sql.ErrNoRows) {")
+	w.line("\t\t\treturn nil, nil")
+	w.line("\t\t}")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".FindUnique: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn &item, nil")
+	w.line("}")
+
+	// CreateOne
+	w.str("\n// CreateOne creates a single ")
+	w.str(name)
+	w.line(" record. Missing cuid() and @updatedAt")
+	w.line("// fields are populated client-side; omitted defaulted columns use the database DEFAULT.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) CreateOne(ctx context.Context, sets ...query.")
+	w.str(name)
+	w.str("SetClause) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tif len(sets) == 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".CreateOne: no fields provided\")")
+	w.line("\t}")
+	if mm.hasAutoFill {
+		w.str("\tsets = fill")
+		w.str(name)
+		w.line("CUIDs(sets)")
+	}
+	w.line("\tvar qb strings.Builder")
+	w.line("\tqb.Grow(128)")
+	w.str("\twritePair(&qb, \"INSERT INTO \", quoted")
+	w.str(name)
+	w.line("Table(a.client))")
+	w.line("\tqb.WriteString(\" (\")")
+	w.line("\tvals := make([]any, len(sets))")
+	w.line("\tfor i, s := range sets {")
+	w.line("\t\tif i > 0 {")
+	w.line("\t\t\tqb.WriteString(\", \")")
+	w.line("\t\t}")
+	w.str("\t\tfield, err := ")
+	w.str(writableQuoteFn)
+	w.line("(a.client, s.Field)")
+	w.line("\t\tif err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".CreateOne: %w\", err)")
+	w.line("\t\t}")
+	w.line("\t\tqb.WriteString(field)")
+	if hasLists {
+		w.str("\t\tvals[i] = encode")
+		w.str(name)
+		w.line("Value(a.client, s.Field, s.Value)")
+	} else {
+		w.line("\t\tvals[i] = s.Value")
+	}
+	w.line("\t}")
+	w.line("\ta.client.appendValuesPlaceholders(&qb, len(sets))")
+	w.line("\tif a.client.dialect == \"postgresql\" || a.client.dialect == \"sqlite\" {")
+	w.line("\t\tqb.WriteString(\" RETURNING \")")
+	w.str("\t\tqb.WriteString(quoted")
+	w.str(name)
+	w.line("Columns(a.client))")
+	w.line("\t\trow := a.client.executor.QueryRowContext(ctx, qb.String(), vals...)")
+	w.str("\t\tvar item model.")
+	w.line(name)
+	w.str("\t\tif err := row.Scan(")
+	w.str(mm.scanDestsClient)
+	w.line("); err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".CreateOne: %w\", a.client.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\treturn &item, nil")
+	w.line("\t}")
+	w.line("\tres, err := a.client.executor.ExecContext(ctx, qb.String(), vals...)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".CreateOne: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	if mm.singlePK != nil {
+		w.line("\tfor _, s := range sets {")
+		w.str("\t\tif s.Field == ")
+		w.str(mm.singlePK.colQuoted)
+		w.line(" && s.Value != nil {")
+		w.str("\t\t\treturn a.FindUnique(ctx, query.")
+		w.str(name)
+		w.str("WhereClause{Field: ")
+		w.str(mm.singlePK.colQuoted)
+		w.line(", Operator: \"=\", Value: s.Value})")
+		w.line("\t\t}")
+		w.line("\t}")
+		if isIntScalar(mm.singlePK.field) {
+			w.line("\tif id, idErr := res.LastInsertId(); idErr == nil && id > 0 {")
+			w.str("\t\treturn a.FindUnique(ctx, query.")
+			w.str(name)
+			w.str("WhereClause{Field: ")
+			w.str(mm.singlePK.colQuoted)
+			w.line(", Operator: \"=\", Value: id})")
+			w.line("\t}")
+		} else {
+			w.line("\t_ = res")
+		}
+	} else {
+		w.line("\t_ = res")
+	}
+	w.line("\treturn nil, nil")
+	w.line("}")
+
+	// CreateMany
+	w.str("\n// CreateMany creates multiple ")
+	w.str(name)
+	w.line(" records.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) CreateMany(ctx context.Context, data []query.")
+	w.str(name)
+	w.line("CreateInput) (int64, error) {")
+	w.line("\treturn a.BulkCreate(data).Do(ctx)")
+	w.line("}")
+
+	// UpdateOne
+	w.str("\n// UpdateOne updates at most one ")
+	w.str(name)
+	w.line(" record matching the where clause.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) UpdateOne(ctx context.Context, where query.")
+	w.str(name)
+	w.str("WhereClause, sets ...query.")
+	w.str(name)
+	w.str("SetClause) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tif len(sets) == 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateOne: no fields to update\")")
+	w.line("\t}")
+	if len(mm.updatedAtFields) > 0 {
+		w.str("\tsets = fill")
+		w.str(name)
+		w.line("UpdatedAt(sets)")
+	}
+	w.line("\targIdx := 0")
+	w.str("\tsetSQL, args, err := build")
+	w.str(name)
+	w.line("Set(a.client, sets, &argIdx)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateOne: %w\", err)")
+	w.line("\t}")
+	w.line("\tvar whereBuf strings.Builder")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Condition(&whereBuf, a.client, where, &argIdx, &args); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateOne: %w\", err)")
+	w.line("\t}")
+	w.line("\twhereSQL := whereBuf.String()")
+	w.str("\ttable := quoted")
+	w.str(name)
+	w.line("Table(a.client)")
+	w.str("\tq := \"UPDATE \" + table + \" SET \" + setSQL + a.client.singleRowWhere(table, ")
+	w.str(mm.pkColumnsLit)
+	w.line(", whereSQL)")
+	w.line("\tif a.client.dialect == \"postgresql\" || a.client.dialect == \"sqlite\" {")
+	w.str("\t\tq += \" RETURNING \" + quoted")
+	w.str(name)
+	w.line("Columns(a.client)")
+	w.line("\t\trow := a.client.executor.QueryRowContext(ctx, q, args...)")
+	w.str("\t\tvar item model.")
+	w.line(name)
+	w.str("\t\tif err := row.Scan(")
+	w.str(mm.scanDestsClient)
+	w.line("); err != nil {")
+	w.line("\t\t\tif errors.Is(err, sql.ErrNoRows) {")
+	w.line("\t\t\t\treturn nil, nil")
+	w.line("\t\t\t}")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateOne: %w\", a.client.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\treturn &item, nil")
+	w.line("\t}")
+	w.line("\tif _, err := a.client.executor.ExecContext(ctx, q, args...); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateOne: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn nil, nil")
+	w.line("}")
+
+	// UpdateMany
+	w.str("\n// UpdateMany updates multiple ")
+	w.str(name)
+	w.line(" records matching the where clauses.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) UpdateMany(ctx context.Context, wheres []query.")
+	w.str(name)
+	w.str("WhereClause, sets ...query.")
+	w.str(name)
+	w.line("SetClause) (int64, error) {")
+	w.line("\tif len(sets) == 0 {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateMany: no fields to update\")")
+	w.line("\t}")
+	if len(mm.updatedAtFields) > 0 {
+		w.str("\tsets = fill")
+		w.str(name)
+		w.line("UpdatedAt(sets)")
+	}
+	w.line("\targIdx := 0")
+	w.str("\tsetSQL, args, err := build")
+	w.str(name)
+	w.line("Set(a.client, sets, &argIdx)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateMany: %w\", err)")
+	w.line("\t}")
+	w.line("\tvar qb strings.Builder")
+	w.str("\twritePair(&qb, \"UPDATE \", quoted")
+	w.str(name)
+	w.line("Table(a.client))")
+	w.line("\twritePair(&qb, \" SET \", setSQL)")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateMany: %w\", err)")
+	w.line("\t}")
+	w.line("\tresult, err := a.client.executor.ExecContext(ctx, qb.String(), args...)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateMany: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\tn, err := result.RowsAffected()")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpdateMany rows affected: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn n, nil")
+	w.line("}")
+
+	// UpsertOne
+	w.str("\n// UpsertOne creates or updates a single ")
+	w.str(name)
+	w.line(" record. where must be an")
+	w.line("// equality, or an AND of equalities, over a unique key; it is the conflict")
+	w.line("// target. With no update fields an existing row is left unchanged and returned.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) UpsertOne(ctx context.Context, where query.")
+	w.str(name)
+	w.str("WhereClause, create []query.")
+	w.str(name)
+	w.str("SetClause, update []query.")
+	w.str(name)
+	w.str("SetClause) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\tif len(create) == 0 {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: no create fields provided\")")
+	w.line("\t}")
+	if mm.hasAutoFill {
+		w.str("\tcreate = fill")
+		w.str(name)
+		w.line("CUIDs(create)")
+	}
+	if len(mm.updatedAtFields) > 0 {
+		w.line("\tif len(update) > 0 {")
+		w.str("\t\tupdate = fill")
+		w.str(name)
+		w.line("UpdatedAt(update)")
+		w.line("\t}")
+	}
+	w.line("\targIdx := len(create)")
+	w.line("\tvar qb strings.Builder")
+	w.line("\tqb.Grow(160)")
+	w.str("\twritePair(&qb, \"INSERT INTO \", quoted")
+	w.str(name)
+	w.line("Table(a.client))")
+	w.line("\tqb.WriteString(\" (\")")
+	w.line("\tvar firstCol string")
+	w.line("\targs := make([]any, 0, len(create)+len(update))")
+	w.line("\tfor i, s := range create {")
+	w.line("\t\tif i > 0 {")
+	w.line("\t\t\tqb.WriteString(\", \")")
+	w.line("\t\t}")
+	w.str("\t\tfield, err := ")
+	w.str(writableQuoteFn)
+	w.line("(a.client, s.Field)")
+	w.line("\t\tif err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: %w\", err)")
+	w.line("\t\t}")
+	w.line("\t\tif i == 0 {")
+	w.line("\t\t\tfirstCol = field")
+	w.line("\t\t}")
+	w.line("\t\tqb.WriteString(field)")
+	if hasLists {
+		w.str("\t\targs = append(args, encode")
+		w.str(name)
+		w.line("Value(a.client, s.Field, s.Value))")
+	} else {
+		w.line("\t\targs = append(args, s.Value)")
+	}
+	w.line("\t}")
+	w.line("\ta.client.appendValuesPlaceholders(&qb, len(create))")
+	w.str("\tupdateSQL, updateArgs, err := build")
+	w.str(name)
+	w.line("Set(a.client, update, &argIdx)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: %w\", err)")
+	w.line("\t}")
+	w.line("\targs = append(args, updateArgs...)")
+	w.line("\tif a.client.dialect == \"mysql\" {")
+	w.line("\t\tif len(update) == 0 {")
+	w.line("\t\t\tupdateSQL = firstCol + \" = \" + firstCol")
+	w.line("\t\t}")
+	w.line("\t\twritePair(&qb, \" ON DUPLICATE KEY UPDATE \", updateSQL)")
+	w.line("\t} else {")
+	w.str("\t\tconflictCols, err := ")
+	w.str(lower)
+	w.line("ConflictColumns(a.client, where)")
+	w.line("\t\tif err != nil {")
+	w.line("\t\t\treturn nil, err")
+	w.line("\t\t}")
+	w.line("\t\twritePair(&qb, \" ON CONFLICT (\", strings.Join(conflictCols, \", \"))")
+	w.line("\t\tif len(update) > 0 {")
+	w.line("\t\t\twritePair(&qb, \") DO UPDATE SET \", updateSQL)")
+	w.line("\t\t} else {")
+	w.line("\t\t\tqb.WriteString(\") DO NOTHING\")")
+	w.line("\t\t}")
+	w.line("\t}")
+	w.line("\tif a.client.dialect == \"postgresql\" || a.client.dialect == \"sqlite\" {")
+	w.str("\t\twritePair(&qb, \" RETURNING \", quoted")
+	w.str(name)
+	w.line("Columns(a.client))")
+	w.line("\t\trow := a.client.executor.QueryRowContext(ctx, qb.String(), args...)")
+	w.str("\t\tvar item model.")
+	w.line(name)
+	w.str("\t\tif err := row.Scan(")
+	w.str(mm.scanDestsClient)
+	w.line("); err != nil {")
+	w.line("\t\t\tif !errors.Is(err, sql.ErrNoRows) || len(update) > 0 {")
+	w.str("\t\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: %w\", a.client.dbError(err))")
+	w.line("\t\t\t}")
+	w.line("\t\t\t// ON CONFLICT DO NOTHING returns no row for an existing record.")
+	w.line("\t\t\texisting, findErr := a.FindUnique(ctx, where)")
+	w.line("\t\t\tif findErr != nil {")
+	w.str("\t\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: load existing row: %w\", findErr)")
+	w.line("\t\t\t}")
+	w.line("\t\t\tif existing == nil {")
+	w.str("\t\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: existing row not found by where clause: %w\", sql.ErrNoRows)")
+	w.line("\t\t\t}")
+	w.line("\t\t\treturn existing, nil")
+	w.line("\t\t}")
+	w.line("\t\treturn &item, nil")
+	w.line("\t}")
+	w.line("\tif _, err := a.client.executor.ExecContext(ctx, qb.String(), args...); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".UpsertOne: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn a.FindUnique(ctx, where)")
+	w.line("}")
+
+	// DeleteOne
+	w.str("\n// DeleteOne deletes at most one ")
+	w.str(name)
+	w.line(" record matching the where clause.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) DeleteOne(ctx context.Context, where query.")
+	w.str(name)
+	w.str("WhereClause) (*model.")
+	w.str(name)
+	w.line(", error) {")
+	w.line("\targIdx := 0")
+	w.line("\tvar whereBuf strings.Builder")
+	w.line("\targs := make([]any, 0, 2)")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Condition(&whereBuf, a.client, where, &argIdx, &args); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".DeleteOne: %w\", err)")
+	w.line("\t}")
+	w.line("\twhereSQL := whereBuf.String()")
+	w.str("\ttable := quoted")
+	w.str(name)
+	w.line("Table(a.client)")
+	w.str("\tq := \"DELETE FROM \" + table + a.client.singleRowWhere(table, ")
+	w.str(mm.pkColumnsLit)
+	w.line(", whereSQL)")
+	w.line("\tif a.client.dialect == \"postgresql\" || a.client.dialect == \"sqlite\" {")
+	w.str("\t\tq += \" RETURNING \" + quoted")
+	w.str(name)
+	w.line("Columns(a.client)")
+	w.line("\t\trow := a.client.executor.QueryRowContext(ctx, q, args...)")
+	w.str("\t\tvar item model.")
+	w.line(name)
+	w.str("\t\tif err := row.Scan(")
+	w.str(mm.scanDestsClient)
+	w.line("); err != nil {")
+	w.line("\t\t\tif errors.Is(err, sql.ErrNoRows) {")
+	w.line("\t\t\t\treturn nil, nil")
+	w.line("\t\t\t}")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".DeleteOne: %w\", a.client.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\treturn &item, nil")
+	w.line("\t}")
+	w.line("\tif _, err := a.client.executor.ExecContext(ctx, q, args...); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".DeleteOne: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn nil, nil")
+	w.line("}")
+
+	// DeleteMany
+	w.str("\n// DeleteMany deletes multiple ")
+	w.str(name)
+	w.line(" records matching the where clauses.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) DeleteMany(ctx context.Context, wheres ...query.")
+	w.str(name)
+	w.line("WhereClause) (int64, error) {")
+	w.line("\tvar qb strings.Builder")
+	w.str("\twritePair(&qb, \"DELETE FROM \", quoted")
+	w.str(name)
+	w.line("Table(a.client))")
+	w.line("\targIdx := 0")
+	w.line("\tvar args []any")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".DeleteMany: %w\", err)")
+	w.line("\t}")
+	w.line("\tresult, err := a.client.executor.ExecContext(ctx, qb.String(), args...)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".DeleteMany: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\tn, err := result.RowsAffected()")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".DeleteMany rows affected: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn n, nil")
+	w.line("}")
+
+	// Count
+	w.str("\n// Count returns the number of ")
+	w.str(name)
+	w.line(" records matching the where clauses.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) Count(ctx context.Context, wheres ...query.")
+	w.str(name)
+	w.line("WhereClause) (int64, error) {")
+	w.line("\tvar qb strings.Builder")
+	w.str("\twritePair(&qb, \"SELECT COUNT(*) FROM \", quoted")
+	w.str(name)
+	w.line("Table(a.client))")
+	w.line("\targIdx := 0")
+	w.line("\tvar args []any")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".Count: %w\", err)")
+	w.line("\t}")
+	w.line("\tvar count int64")
+	w.line("\tif err := a.client.executor.QueryRowContext(ctx, qb.String(), args...).Scan(&count); err != nil {")
+	w.str("\t\treturn 0, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".Count: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn count, nil")
+	w.line("}")
+
+	// Aggregate & AggregateWhere
+	w.str("\n// Aggregate computes aggregate values over all ")
+	w.str(name)
+	w.line(" records.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) Aggregate(ctx context.Context, opts ...query.")
+	w.str(name)
+	w.str("AggregateOption) (*query.")
+	w.str(name)
+	w.line("AggregateResult, error) {")
+	w.line("\treturn a.AggregateWhere(ctx, nil, opts...)")
+	w.line("}")
+
+	w.str("\n// AggregateWhere computes aggregate values over ")
+	w.str(name)
+	w.line(" records matching")
+	w.line("// the where clauses. AVG/SUM are float64; MIN/MAX keep the column's value type.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) AggregateWhere(ctx context.Context, wheres []query.")
+	w.str(name)
+	w.str("WhereClause, opts ...query.")
+	w.str(name)
+	w.str("AggregateOption) (*query.")
+	w.str(name)
+	w.line("AggregateResult, error) {")
+	w.line("\tvar qb strings.Builder")
+	w.line("\tqb.WriteString(\"SELECT COUNT(*)\")")
+	w.line("\tfns := make([]string, len(opts))")
+	w.line("\tfor i, opt := range opts {")
+	w.line("\t\tfn, err := validAggregateFn(opt.Fn)")
+	w.line("\t\tif err != nil {")
+	w.line("\t\t\treturn nil, err")
+	w.line("\t\t}")
+	w.str("\t\tfield, err := quote")
+	w.str(name)
+	w.line("Field(a.client, opt.Field)")
+	w.line("\t\tif err != nil {")
+	w.line("\t\t\treturn nil, err")
+	w.line("\t\t}")
+	w.line("\t\tfns[i] = fn")
+	w.line("\t\tappendAggExpr(&qb, fn, field)")
+	w.line("\t}")
+	w.str("\twritePair(&qb, \" FROM \", quoted")
+	w.str(name)
+	w.line("Table(a.client))")
+	w.line("\targIdx := 0")
+	w.line("\tvar args []any")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".Aggregate: %w\", err)")
+	w.line("\t}")
+	w.str("\tresult := &query.")
+	w.str(name)
+	w.line("AggregateResult{")
+	w.line("\t\tAvg: make(map[string]*float64),")
+	w.line("\t\tSum: make(map[string]*float64),")
+	w.line("\t\tMin: make(map[string]any),")
+	w.line("\t\tMax: make(map[string]any),")
+	w.line("\t}")
+	w.line("\tscanDest := make([]any, 0, 1+len(opts))")
+	w.line("\tscanDest = append(scanDest, &result.Count)")
+	w.line("\tfor _, fn := range fns {")
+	w.line("\t\tscanDest = append(scanDest, newAggregateDest(fn))")
+	w.line("\t}")
+	w.line("\tif err := a.client.executor.QueryRowContext(ctx, qb.String(), args...).Scan(scanDest...); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".Aggregate: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\tfor i, opt := range opts {")
+	w.line("\t\tstoreAggregate(fns[i], opt.Field, scanDest[i+1], result.Avg, result.Sum, result.Min, result.Max)")
+	w.line("\t}")
+	w.line("\treturn result, nil")
+	w.line("}")
+
+	// GroupBy & GroupByWhere
+	w.str("\n// GroupBy performs a GROUP BY query over all ")
+	w.str(name)
+	w.line(" records.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) GroupBy(ctx context.Context, fields []string, opts ...query.")
+	w.str(name)
+	w.str("AggregateOption) ([]query.")
+	w.str(name)
+	w.line("GroupByResult, error) {")
+	w.line("\treturn a.GroupByWhere(ctx, fields, nil, opts...)")
+	w.line("}")
+
+	w.str("\n// GroupByWhere performs a GROUP BY query over ")
+	w.str(name)
+	w.line(" records matching the")
+	w.line("// where clauses.")
+	w.str("func (a ")
+	w.str(name)
+	w.str("Actions) GroupByWhere(ctx context.Context, fields []string, wheres []query.")
+	w.str(name)
+	w.str("WhereClause, opts ...query.")
+	w.str(name)
+	w.str("AggregateOption) ([]query.")
+	w.str(name)
+	w.line("GroupByResult, error) {")
+	w.line("\tgroupFields := make([]string, len(fields))")
+	w.line("\tvar qb strings.Builder")
+	w.line("\tqb.WriteString(\"SELECT \")")
+	w.line("\tfor i, field := range fields {")
+	w.str("\t\tquoted, err := quote")
+	w.str(name)
+	w.line("Field(a.client, field)")
+	w.line("\t\tif err != nil {")
+	w.line("\t\t\treturn nil, err")
+	w.line("\t\t}")
+	w.line("\t\tgroupFields[i] = quoted")
+	w.line("\t\tif i > 0 {")
+	w.line("\t\t\tqb.WriteString(\", \")")
+	w.line("\t\t}")
+	w.line("\t\tqb.WriteString(quoted)")
+	w.line("\t}")
+	w.line("\tif len(fields) > 0 {")
+	w.line("\t\tqb.WriteString(\", \")")
+	w.line("\t}")
+	w.line("\tqb.WriteString(\"COUNT(*)\")")
+	w.line("\tfns := make([]string, len(opts))")
+	w.line("\tfor i, opt := range opts {")
+	w.line("\t\tfn, err := validAggregateFn(opt.Fn)")
+	w.line("\t\tif err != nil {")
+	w.line("\t\t\treturn nil, err")
+	w.line("\t\t}")
+	w.str("\t\tfield, err := quote")
+	w.str(name)
+	w.line("Field(a.client, opt.Field)")
+	w.line("\t\tif err != nil {")
+	w.line("\t\t\treturn nil, err")
+	w.line("\t\t}")
+	w.line("\t\tfns[i] = fn")
+	w.line("\t\tappendAggExpr(&qb, fn, field)")
+	w.line("\t}")
+	w.str("\twritePair(&qb, \" FROM \", quoted")
+	w.str(name)
+	w.line("Table(a.client))")
+	w.line("\targIdx := 0")
+	w.line("\tvar args []any")
+	w.str("\tif err := append")
+	w.str(name)
+	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".GroupBy: %w\", err)")
+	w.line("\t}")
+	w.line("\twritePair(&qb, \" GROUP BY \", strings.Join(groupFields, \", \"))")
+	w.line("\trows, err := a.client.executor.QueryContext(ctx, qb.String(), args...)")
+	w.line("\tif err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".GroupBy: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\tdefer rows.Close()")
+	w.str("\tvar results []query.")
+	w.str(name)
+	w.line("GroupByResult")
+	w.line("\tfor rows.Next() {")
+	w.str("\t\tr := query.")
+	w.str(name)
+	w.line("GroupByResult{")
+	w.line("\t\t\tGroup: make(map[string]any),")
+	w.line("\t\t\tAvg:   make(map[string]*float64),")
+	w.line("\t\t\tSum:   make(map[string]*float64),")
+	w.line("\t\t\tMin:   make(map[string]any),")
+	w.line("\t\t\tMax:   make(map[string]any),")
+	w.line("\t\t}")
+	w.line("\t\tgroupVals := make([]any, len(fields))")
+	w.line("\t\tscanDest := make([]any, 0, len(fields)+1+len(opts))")
+	w.line("\t\tfor i := range fields {")
+	w.line("\t\t\tscanDest = append(scanDest, &groupVals[i])")
+	w.line("\t\t}")
+	w.line("\t\tscanDest = append(scanDest, &r.Count)")
+	w.line("\t\taggDest := make([]any, len(fns))")
+	w.line("\t\tfor i, fn := range fns {")
+	w.line("\t\t\taggDest[i] = newAggregateDest(fn)")
+	w.line("\t\t\tscanDest = append(scanDest, aggDest[i])")
+	w.line("\t\t}")
+	w.line("\t\tif err := rows.Scan(scanDest...); err != nil {")
+	w.str("\t\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".GroupBy scan: %w\", a.client.dbError(err))")
+	w.line("\t\t}")
+	w.line("\t\tfor i, f := range fields {")
+	w.line("\t\t\tv := groupVals[i]")
+	w.line("\t\t\tif b, ok := v.([]byte); ok {")
+	w.line("\t\t\t\tv = string(b)")
+	w.line("\t\t\t}")
+	w.line("\t\t\tr.Group[f] = v")
+	w.line("\t\t}")
+	w.line("\t\tfor i, opt := range opts {")
+	w.line("\t\t\tstoreAggregate(fns[i], opt.Field, aggDest[i], r.Avg, r.Sum, r.Min, r.Max)")
+	w.line("\t\t}")
+	w.line("\t\tresults = append(results, r)")
+	w.line("\t}")
+	w.line("\tif err := rows.Err(); err != nil {")
+	w.str("\t\treturn nil, fmt.Errorf(\"")
+	w.str(name)
+	w.line(".GroupBy: %w\", a.client.dbError(err))")
+	w.line("\t}")
+	w.line("\treturn results, nil")
+	w.line("}")
+}

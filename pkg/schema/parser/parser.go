@@ -4,10 +4,18 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 )
+
+var parserTokenPool = sync.Pool{
+	New: func() any {
+		s := make([]Token, 0, 256)
+		return &s
+	},
+}
 
 // ParseError represents a parsing error with source location.
 type ParseError struct {
@@ -21,12 +29,24 @@ func (e *ParseError) Error() string {
 
 // Parse parses a single schema file into a Document AST.
 func Parse(filename string, src []byte) (*ast.Document, error) {
-	lex := NewLexer(filename, src)
-	tokens, lexErr := lex.Tokenize()
+	lex := Lexer{
+		filename: filename,
+		src:      src,
+		srcStr:   string(src),
+		line:     1,
+		column:   1,
+	}
+	bufPtr := parserTokenPool.Get().(*[]Token)
+	tokens, lexErr := lex.tokenizeForParser(*bufPtr)
+	defer func() {
+		clear(tokens)
+		*bufPtr = tokens[:0]
+		parserTokenPool.Put(bufPtr)
+	}()
 	if lexErr != nil {
 		return nil, lexErr
 	}
-	p := &parser{
+	p := parser{
 		tokens:   tokens,
 		filename: filename,
 	}
@@ -39,13 +59,29 @@ func Parse(filename string, src []byte) (*ast.Document, error) {
 
 // ParseMulti parses multiple schema files into a DocumentSet.
 func ParseMulti(files map[string][]byte) (*ast.DocumentSet, error) {
+	if len(files) == 1 {
+		for name, src := range files {
+			doc, err := Parse(name, src)
+			if err != nil {
+				return &ast.DocumentSet{}, err
+			}
+			return &ast.DocumentSet{
+				Documents: []*ast.Document{doc},
+				Files:     []string{name},
+			}, nil
+		}
+	}
+
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 
-	ds := &ast.DocumentSet{}
+	ds := &ast.DocumentSet{
+		Documents: make([]*ast.Document, 0, len(files)),
+		Files:     make([]string, 0, len(files)),
+	}
 	var firstErr error
 	for _, name := range names {
 		doc, err := Parse(name, files[name])
@@ -82,26 +118,32 @@ func (p *parser) current() Token {
 	return p.tokens[p.pos]
 }
 
-func (p *parser) peek() TokenType { return p.current().Type }
+func (p *parser) peek() TokenType {
+	if p.pos >= len(p.tokens) {
+		return TokenEOF
+	}
+	return p.tokens[p.pos].Type
+}
 
 func (p *parser) advance() Token {
-	tok := p.current()
-	if p.pos < len(p.tokens) {
-		p.pos++
+	if p.pos >= len(p.tokens) {
+		return Token{Type: TokenEOF, Pos: ast.Position{File: p.filename}}
 	}
+	tok := p.tokens[p.pos]
+	p.pos++
 	return tok
 }
 
 // skipTrivia skips whitespace, newlines, and comments. Comments are collected
 // into the pending slice so they can be attached to the next AST node.
 func (p *parser) skipTrivia() {
-	for {
-		switch p.peek() {
+	for p.pos < len(p.tokens) {
+		switch p.tokens[p.pos].Type {
 		case TokenWhitespace, TokenNewline:
-			p.advance()
+			p.pos++
 		case TokenLineComment, TokenDocComment:
-			p.pending = append(p.pending, p.makeComment(p.current()))
-			p.advance()
+			p.pending = append(p.pending, p.makeComment(p.tokens[p.pos]))
+			p.pos++
 		default:
 			return
 		}
@@ -168,13 +210,24 @@ func (p *parser) peekNextMeaningful() TokenType {
 // Span helpers
 // ---------------------------------------------------------------------------
 
+func asciiRuneCount(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return utf8.RuneCountInString(s)
+		}
+	}
+	return len(s)
+}
+
 func tokenSpan(tok Token) ast.Span {
 	end := tok.Pos
-	length := len(tok.Value)
-	columns := utf8.RuneCountInString(tok.Value)
+	var length, columns int
 	if tok.RawLen > 0 {
 		length = tok.RawLen
 		columns = tok.RawColumns
+	} else {
+		length = len(tok.Value)
+		columns = asciiRuneCount(tok.Value)
 	}
 	end.Column += columns
 	end.Offset += length
@@ -303,7 +356,7 @@ func (p *parser) parseModel() ast.ModelDecl {
 	nameTok, _ := p.expect(TokenIdent)
 	p.expect(TokenLBrace)
 
-	var fields []ast.FieldDecl
+	fields := make([]ast.FieldDecl, 0, 8)
 	var attrs []ast.Attribute
 	var comments []ast.Comment
 
@@ -349,6 +402,9 @@ func (p *parser) parseField() ast.FieldDecl {
 		p.skipTrivia()
 		if p.peek() != TokenAt {
 			break
+		}
+		if attrs == nil {
+			attrs = make([]ast.Attribute, 0, 2)
 		}
 		attrs = append(attrs, p.parseAttribute(false))
 	}
@@ -439,6 +495,9 @@ func (p *parser) parseEnumValue() ast.EnumValue {
 		p.skipTrivia()
 		if p.peek() != TokenAt {
 			break
+		}
+		if attrs == nil {
+			attrs = make([]ast.Attribute, 0, 2)
 		}
 		attrs = append(attrs, p.parseAttribute(false))
 	}
@@ -621,7 +680,12 @@ func (p *parser) parseIdentOrFuncCall() ast.Expression {
 		}
 	}
 
-	parts := strings.Split(name, ".")
+	var parts []string
+	if strings.IndexByte(name, '.') < 0 {
+		parts = []string{name}
+	} else {
+		parts = strings.Split(name, ".")
+	}
 	return ast.Identifier{
 		Name:  name,
 		Parts: parts,
