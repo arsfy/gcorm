@@ -3,7 +3,7 @@ package sqlbuilder
 import "testing"
 
 func BenchmarkSelectWherePostgres(b *testing.B) {
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		q, args := New("postgresql").
 			Select("id", "name", "email").
 			From("users").
@@ -19,7 +19,7 @@ func BenchmarkSelectWherePostgres(b *testing.B) {
 }
 
 func BenchmarkSelectWhereMySQL(b *testing.B) {
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		q, args := New("mysql").
 			Select("id", "name", "email").
 			From("users").
@@ -35,7 +35,7 @@ func BenchmarkSelectWhereMySQL(b *testing.B) {
 }
 
 func BenchmarkComplexWherePostgres(b *testing.B) {
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		q, args := New("postgresql").
 			Select("*").
 			From("events").

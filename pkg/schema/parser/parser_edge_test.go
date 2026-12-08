@@ -219,14 +219,14 @@ func TestParseConcurrentTokenPoolIsolation(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			modelName := fmt.Sprintf("Model%d", id)
-			src := []byte(fmt.Sprintf(`
+			src := fmt.Appendf(nil, `
 model %s {
   id    String @id @default(uuid())
   email String @unique
   count Int    @default(%d)
   @@map("table_%d")
 }
-`, modelName, id, id))
+`, modelName, id, id)
 			for i := 0; i < iters; i++ {
 				doc, err := Parse(fmt.Sprintf("f%d.gcorm", id), src)
 				if err != nil {

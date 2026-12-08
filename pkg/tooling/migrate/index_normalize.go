@@ -332,7 +332,9 @@ func spaceOperators(s string) string {
 		run := s[i:end]
 		switch {
 		case run == "<" || run == ">" || run == "=" || run == "<=" || run == ">=" || run == "<>":
-			b.WriteString(" " + run + " ")
+			b.WriteString(" ")
+			b.WriteString(run)
+			b.WriteString(" ")
 		case run == "-" && isUnaryPosition(s, i) && end < len(s) && (isSQLIdentifierStart(s[end]) || s[end] == '"' || s[end] == '('):
 			b.WriteString("- ")
 		default:
@@ -479,7 +481,10 @@ func rewriteCastSyntax(s string) string {
 				if end := matchingParenIndex(s, open); end > open {
 					inner := s[open+1 : end]
 					if as := lastTopLevelKeyword(inner, "AS"); as >= 0 {
-						b.WriteString("(" + strings.TrimSpace(rewriteCastSyntax(inner[:as])) + ")::" + strings.TrimSpace(inner[as+len("AS"):]))
+						b.WriteString("(")
+						b.WriteString(strings.TrimSpace(rewriteCastSyntax(inner[:as])))
+						b.WriteString(")::")
+						b.WriteString(strings.TrimSpace(inner[as+len("AS"):]))
 						i = end + 1
 						continue
 					}
