@@ -263,9 +263,8 @@ model Item {
 		t.Fatalf("native type change was not detected: %+v", result)
 	}
 	requireTriggerNoop(t, db, dsn, changed)
-	if _, err := Push(t.Context(), db, Options{SchemaFS: triggerFS(schema), DatabaseURL: dsn}); err == nil || !strings.Contains(err.Error(), "AlterType") {
-		t.Fatalf("expected shrinking VARCHAR to require --force, got %v", err)
-	}
+	_, err := Push(t.Context(), db, Options{SchemaFS: triggerFS(schema), DatabaseURL: dsn})
+	requireEmbeddedRefusal(t, err, "AlterType items.label")
 }
 
 func TestPushSQLiteDescendingIndexConverges(t *testing.T) {

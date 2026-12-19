@@ -144,7 +144,5 @@ model Post {
 		SchemaFS:    triggerFS(initial),
 		DatabaseURL: dsn,
 	})
-	if err == nil || !strings.Contains(err.Error(), "--force") {
-		t.Fatalf("expected destructive push refusal, got %v", err)
-	}
+	requireEmbeddedRefusal(t, err, "DropColumn users.bio [destructive]")
 }

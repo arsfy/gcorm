@@ -13,7 +13,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
 
-func pushCompiledSQLite(ctx context.Context, db *sql.DB, target *ir.Schema, hash, dsn string, opts Options) (result *Result, err error) {
+func pushCompiledSQLite(ctx context.Context, db *sql.DB, target *ir.Schema, hash, dsn string, opts pushOptions) (result *Result, err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire SQLite connection: %w", err)

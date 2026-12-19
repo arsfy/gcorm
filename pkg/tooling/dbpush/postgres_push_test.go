@@ -404,7 +404,5 @@ func TestPostgresPushIntegerWidening(t *testing.T) {
 		t.Fatalf("unexpected values after widening: %d, %d", min, max)
 	}
 	_, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(p.content(original)), DatabaseURL: p.dsn})
-	if err == nil || !strings.Contains(err.Error(), "AlterType") {
-		t.Fatalf("expected narrowing to require --force, got %v", err)
-	}
+	requireEmbeddedRefusal(t, err, "AlterType items.value")
 }

@@ -59,6 +59,22 @@ type Options struct {
 	SkipIntrospection bool
 }
 
+type pushOptions struct {
+	Options
+	cli bool
+}
+
+func (opts pushOptions) checkDestructive(risky []string) error {
+	if opts.AllowDestructive || len(risky) == 0 {
+		return nil
+	}
+	reason := "because AllowDestructive is false"
+	if opts.cli {
+		reason = "without --force"
+	}
+	return fmt.Errorf("db push refused to apply %d potentially destructive change(s) %s:\n%s", len(risky), reason, strings.Join(risky, "\n"))
+}
+
 // Result summarizes a db push operation.
 type Result struct {
 	Provider          string
@@ -100,7 +116,7 @@ func Push(ctx context.Context, db *sql.DB, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return pushCompiled(ctx, db, loaded.Schema, loaded.Hash, dsn, opts)
+	return pushCompiled(ctx, db, loaded.Schema, loaded.Hash, dsn, pushOptions{Options: opts})
 }
 
 // Run executes `gco db push`.
@@ -159,9 +175,9 @@ func Run(args []string) error {
 		return fmt.Errorf("ping database: %w", err)
 	}
 
-	result, err := pushCompiled(ctx, db, targetSchema, loaded.Hash, dsn, Options{
-		DatabaseURL:      explicitURL,
-		AllowDestructive: force,
+	result, err := pushCompiled(ctx, db, targetSchema, loaded.Hash, dsn, pushOptions{
+		Options: Options{DatabaseURL: explicitURL, AllowDestructive: force},
+		cli:     true,
 	})
 	if err != nil {
 		return err
@@ -178,7 +194,7 @@ func Run(args []string) error {
 	return nil
 }
 
-func pushCompiled(ctx context.Context, db *sql.DB, targetSchema *ir.Schema, schemaHash, dsn string, opts Options) (*Result, error) {
+func pushCompiled(ctx context.Context, db *sql.DB, targetSchema *ir.Schema, schemaHash, dsn string, opts pushOptions) (*Result, error) {
 	provider, err := detectProvider(targetSchema)
 	if err != nil {
 		return nil, err
@@ -195,7 +211,7 @@ func pushCompiled(ctx context.Context, db *sql.DB, targetSchema *ir.Schema, sche
 	return pushTransactional(ctx, db, provider, targetSchema, schemaHash, dsn, opts, false)
 }
 
-func pushTransactional(ctx context.Context, db transactionalRunner, provider string, targetSchema *ir.Schema, schemaHash, dsn string, opts Options, checkForeignKeys bool) (*Result, error) {
+func pushTransactional(ctx context.Context, db transactionalRunner, provider string, targetSchema *ir.Schema, schemaHash, dsn string, opts pushOptions, checkForeignKeys bool) (*Result, error) {
 	return pushTransactionalPhase(ctx, db, provider, targetSchema, schemaHash, dsn, opts, checkForeignKeys, nil)
 }
 
@@ -234,12 +250,12 @@ func beginPushTransaction(ctx context.Context, db transactionalRunner, provider 
 // committed first, and the remaining changes are planned again in a new
 // locked transaction from the updated database. committed carries the result
 // of that first phase.
-func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provider string, targetSchema *ir.Schema, schemaHash, dsn string, opts Options, checkForeignKeys bool, committed *Result) (*Result, error) {
+func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provider string, targetSchema *ir.Schema, schemaHash, dsn string, opts pushOptions, checkForeignKeys bool, committed *Result) (*Result, error) {
 	var tx *sql.Tx
 	var runner sqlRunner = db
 	if !opts.DryRun {
 		var err error
-		tx, err = beginPushTransaction(ctx, db, provider, targetSchema, dsn, opts)
+		tx, err = beginPushTransaction(ctx, db, provider, targetSchema, dsn, opts.Options)
 		if err != nil {
 			return nil, err
 		}
@@ -288,8 +304,8 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 	}
 
 	risky := riskyChanges(cs)
-	if len(risky) > 0 && !opts.AllowDestructive {
-		return nil, fmt.Errorf("db push refused to apply %d potentially destructive change(s) without --force:\n%s", len(risky), strings.Join(risky, "\n"))
+	if err := opts.checkDestructive(risky); err != nil {
+		return nil, err
 	}
 
 	gen := migrate.DDLGenerator{Dialect: provider, Schema: targetSchema}
@@ -367,7 +383,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 	return result, nil
 }
 
-func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema, schemaHash, dsn string, opts Options) (result *Result, err error) {
+func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema, schemaHash, dsn string, opts pushOptions) (result *Result, err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire mysql connection: %w", err)
@@ -418,8 +434,8 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 	}
 
 	risky := append(riskyChanges(cs), reviews.modifiedColumns(cs)...)
-	if len(risky) > 0 && !opts.AllowDestructive {
-		return nil, fmt.Errorf("db push refused to apply %d potentially destructive change(s) without --force:\n%s", len(risky), strings.Join(risky, "\n"))
+	if err := opts.checkDestructive(risky); err != nil {
+		return nil, err
 	}
 
 	gen := migrate.DDLGenerator{Dialect: "mysql", Schema: targetSchema}

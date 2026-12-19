@@ -121,9 +121,8 @@ model Item {
 		VALUES (2, 'OWNER', 1.5, 1, 1, 'test', X'00', 1)`); err != nil {
 		t.Fatalf("new enum label and datetime default: %v", err)
 	}
-	if _, err := Push(t.Context(), db, Options{SchemaFS: triggerFS(original), DatabaseURL: dsn}); err == nil || !strings.Contains(err.Error(), "--force") {
-		t.Fatalf("expected narrowing refusal, got %v", err)
-	}
+	_, err = Push(t.Context(), db, Options{SchemaFS: triggerFS(original), DatabaseURL: dsn})
+	requireEmbeddedRefusal(t, err, "AlterType items.amount")
 }
 
 func TestPushMySQLModifyRequiresReview(t *testing.T) {
@@ -153,14 +152,10 @@ model Item {
 		t.Fatal(err)
 	}
 	for _, next := range []string{strings.Replace(schema, "value Int", "value BigInt", 1), strings.Replace(schema, "updated DateTime", "updated DateTime?", 1)} {
-		if err := push(next); err == nil || !strings.Contains(err.Error(), "--force") {
-			t.Fatalf("expected column review, got %v", err)
-		}
+		requireEmbeddedRefusal(t, push(next), "MODIFY items.")
 	}
 	if _, err := db.Exec("ALTER TABLE items MODIFY other ENUM('USER','ADMIN','EXTERNAL') NOT NULL"); err != nil {
 		t.Fatal(err)
 	}
-	if err := push(strings.Replace(schema, " ADMIN", " ADMIN\n OWNER", 1)); err == nil || !strings.Contains(err.Error(), "--force") {
-		t.Fatalf("expected enum review, got %v", err)
-	}
+	requireEmbeddedRefusal(t, push(strings.Replace(schema, " ADMIN", " ADMIN\n OWNER", 1)), "enum column requires review")
 }

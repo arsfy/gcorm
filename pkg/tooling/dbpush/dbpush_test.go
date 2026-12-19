@@ -1399,7 +1399,14 @@ model User {
 	}
 }
 
-func TestPushEmbeddedRefusesDestructiveChangeWithoutForce(t *testing.T) {
+func requireEmbeddedRefusal(t *testing.T, err error, detail string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "AllowDestructive is false") || strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), detail) {
+		t.Fatalf("expected AllowDestructive refusal with %q, got %v", detail, err)
+	}
+}
+
+func TestPushEmbeddedRefusesDestructiveChange(t *testing.T) {
 	db, dsn := openTestSQLite(t)
 
 	v1 := fstest.MapFS{
@@ -1412,6 +1419,7 @@ model User {
   id    String @id
   email String @unique
   name  String?
+  bio   String?
 }
 `)},
 	}
@@ -1434,8 +1442,25 @@ model User {
 	}
 
 	_, err := Push(ctx, db, Options{SchemaFS: v2, SchemaRoot: "schema", DatabaseURL: dsn})
-	if err == nil || !strings.Contains(err.Error(), "refused to apply") {
-		t.Fatalf("destructive Push() error = %v, want refusal without force", err)
+	requireEmbeddedRefusal(t, err, "refused to apply 2 potentially destructive change(s)")
+	_, details, _ := strings.Cut(err.Error(), "\n")
+	for _, column := range []string{"bio", "name"} {
+		if !strings.Contains(details, "DropColumn User."+column+" [destructive]") {
+			t.Fatalf("missing dropped column %s in %q", column, details)
+		}
+	}
+
+	// Both entry points must report the same changes with caller-specific guidance.
+	path := filepath.Join(t.TempDir(), "main.gcorm")
+	if err := os.WriteFile(path, v2["schema/main.gcorm"].Data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cliErr := Run([]string{"--schema", path, "--url", dsn})
+	if cliErr == nil || !strings.Contains(cliErr.Error(), "without --force") || strings.Contains(cliErr.Error(), "AllowDestructive") {
+		t.Fatalf("expected CLI refusal mentioning --force, got %v", cliErr)
+	}
+	if _, cliDetails, _ := strings.Cut(cliErr.Error(), "\n"); cliDetails != details {
+		t.Fatalf("CLI details %q differ from embedded details %q", cliDetails, details)
 	}
 
 	var count int
