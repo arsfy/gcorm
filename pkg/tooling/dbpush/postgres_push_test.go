@@ -381,3 +381,30 @@ func TestPostgresPushMatchesTruncatedLegacyNames(t *testing.T) {
 	p.exec(`CREATE INDEX "idx_Item_` + column + `" ON "Item" ("` + column + `")`)
 	p.requireNoop(body)
 }
+
+func TestPostgresPushIntegerWidening(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const original = `model Item {
+  id Int @id
+  value Int
+  @@map("items")
+}`
+	p.push(original, false)
+	if _, err := p.db.Exec("INSERT INTO items (id, value) VALUES (1, -2147483648), (2, 2147483647)"); err != nil {
+		t.Fatal(err)
+	}
+	wider := strings.Replace(original, "value Int", "value BigInt", 1)
+	p.push(wider, false)
+	p.requireNoop(wider)
+	var min, max int64
+	if err := p.db.QueryRow("SELECT min(value), max(value) FROM items").Scan(&min, &max); err != nil {
+		t.Fatal(err)
+	}
+	if min != -2147483648 || max != 2147483647 {
+		t.Fatalf("unexpected values after widening: %d, %d", min, max)
+	}
+	_, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(p.content(original)), DatabaseURL: p.dsn})
+	if err == nil || !strings.Contains(err.Error(), "AlterType") {
+		t.Fatalf("expected narrowing to require --force, got %v", err)
+	}
+}

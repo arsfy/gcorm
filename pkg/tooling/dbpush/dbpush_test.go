@@ -408,6 +408,77 @@ func TestValidateNoInternalTableConflict(t *testing.T) {
 	}
 }
 
+func TestVarCharPushSafety(t *testing.T) {
+	varchar := func(n string) *ir.NativeType {
+		return &ir.NativeType{Name: "VarChar", Args: []string{n}}
+	}
+	for _, tt := range []struct {
+		name, provider string
+		from, to       *ir.NativeType
+		safe           bool
+	}{
+		{"expand", "postgresql", varchar("64"), varchar("128"), true},
+		{"unbounded", "postgresql", varchar("64"), &ir.NativeType{Name: "VarChar"}, true},
+		{"text", "postgresql", varchar("64"), nil, true},
+		{"mysql expand", "mysql", varchar("255"), varchar("512"), true},
+		{"mysql default", "mysql", varchar("64"), nil, true},
+		{"mysql narrower default", "mysql", varchar("512"), nil, false},
+		{"mysql text limit", "mysql", varchar("64"), &ir.NativeType{Name: "Text"}, false},
+		{"narrow", "postgresql", varchar("128"), varchar("64"), false},
+		{"unknown source", "mysql", nil, varchar("512"), false},
+		{"invalid length", "postgresql", varchar("bad"), varchar("128"), false},
+		{"different type", "postgresql", &ir.NativeType{Name: "Char", Args: []string{"32"}}, varchar("64"), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			schema := func(nt *ir.NativeType, optional bool) *ir.Schema {
+				f := &ir.Field{Name: "label", Type: ir.FieldKindScalar, ScalarType: "String", NativeType: nt, IsOptional: optional}
+				return &ir.Schema{Datasource: &ir.Datasource{Provider: tt.provider}, Models: []*ir.Model{{Name: "Item", Fields: []*ir.Field{f}}}}
+			}
+			cs := migrate.Diff(schema(tt.from, true), schema(tt.to, false))
+			got := strings.Join(riskyChanges(cs), " ")
+			if strings.Contains(got, "AlterType") == tt.safe || !strings.Contains(got, "AlterNull") {
+				t.Fatalf("unexpected risky changes: %s", got)
+			}
+		})
+	}
+}
+
+func TestPostgresIntegerPushSafety(t *testing.T) {
+	for _, tt := range []struct {
+		from, to, native string
+		safe             bool
+	}{
+		{"int2", "Int", "", true},
+		{"int2", "BigInt", "", true},
+		{"int4", "BigInt", "", true},
+		{"int4", "Int", "BigInt", true},
+		{"int4", "BigInt", "SmallInt", false},
+		{"int8", "Int", "", false},
+		{"int4", "SmallInt", "", false},
+		{"int4", "Float", "", false},
+		{"float4", "BigInt", "", false},
+	} {
+		t.Run(tt.from+" to "+tt.to+tt.native, func(t *testing.T) {
+			old := &ir.Field{Type: ir.FieldKindScalar, ScalarType: postgresScalarType("", tt.from)}
+			next := &ir.Field{Type: ir.FieldKindScalar, ScalarType: tt.to}
+			if tt.native != "" {
+				next.NativeType = &ir.NativeType{Name: tt.native}
+			}
+			c := migrate.Change{Type: migrate.AlterType, Rollback: migrate.ReviewRequired, OldField: old, NewField: next}
+			if got := isSafeTypeWidening("postgresql", c); got != tt.safe {
+				t.Fatalf("safe widening = %v, want %v", got, tt.safe)
+			}
+			if isSafeTypeWidening("mysql", c) {
+				t.Fatal("PostgreSQL integer rule applied to MySQL")
+			}
+			next.IsList = true
+			if isSafeTypeWidening("postgresql", c) {
+				t.Fatal("scalar to array conversion considered safe")
+			}
+		})
+	}
+}
+
 func TestRiskyChanges(t *testing.T) {
 	cs := &migrate.Changeset{
 		Changes: []migrate.Change{

@@ -259,10 +259,13 @@ model Item {
 
 	// Changing the @db annotation is still detected.
 	changed := strings.Replace(schema, "@db.VarChar(64)", "@db.VarChar(128)", 1)
-	if result := pushTriggerSchema(t, db, dsn, changed, true); result.Noop {
+	if result := pushTriggerSchema(t, db, dsn, changed, false); result.Noop {
 		t.Fatalf("native type change was not detected: %+v", result)
 	}
 	requireTriggerNoop(t, db, dsn, changed)
+	if _, err := Push(t.Context(), db, Options{SchemaFS: triggerFS(schema), DatabaseURL: dsn}); err == nil || !strings.Contains(err.Error(), "AlterType") {
+		t.Fatalf("expected shrinking VARCHAR to require --force, got %v", err)
+	}
 }
 
 func TestPushSQLiteDescendingIndexConverges(t *testing.T) {

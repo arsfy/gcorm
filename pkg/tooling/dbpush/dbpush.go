@@ -730,10 +730,76 @@ func isLocalPostgresHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// Widening preserves existing values on push. Rolling back can still truncate
+// values written after the change, so keep the migration's review flag.
+func isSafeTypeWidening(provider string, c migrate.Change) bool {
+	if c.Type != migrate.AlterType || c.Rollback != migrate.ReviewRequired {
+		return false
+	}
+	for _, f := range []*ir.Field{c.OldField, c.NewField} {
+		if f == nil || f.Type != ir.FieldKindScalar || f.IsList {
+			return false
+		}
+	}
+	if provider == "postgresql" {
+		if bits := postgresIntegerBits(c.OldField); bits > 0 {
+			return postgresIntegerBits(c.NewField) > bits
+		}
+	}
+	if c.OldField.ScalarType != "String" || c.NewField.ScalarType != "String" {
+		return false
+	}
+	old := varcharLength(c.OldField.NativeType)
+	if old == 0 {
+		return false
+	}
+	next := c.NewField.NativeType
+	if next == nil {
+		return provider == "postgresql" || (provider == "mysql" && old < 255)
+	}
+	if provider == "postgresql" && len(next.Args) == 0 {
+		return strings.EqualFold(next.Name, "VarChar") || strings.EqualFold(next.Name, "Text")
+	}
+	return varcharLength(next) > old
+}
+
+// An explicit @db type determines the stored range, overriding the scalar.
+func postgresIntegerBits(f *ir.Field) int {
+	name := f.ScalarType
+	if f.NativeType != nil {
+		if len(f.NativeType.Args) != 0 {
+			return 0
+		}
+		name = f.NativeType.Name
+	}
+	switch strings.ToLower(name) {
+	case "smallint", "int2":
+		return 16
+	case "int", "integer", "int4":
+		return 32
+	case "bigint", "int8":
+		return 64
+	default:
+		return 0
+	}
+}
+
+func varcharLength(nt *ir.NativeType) uint64 {
+	if nt == nil || !strings.EqualFold(nt.Name, "VarChar") || len(nt.Args) != 1 {
+		return 0
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(nt.Args[0]), 10, 32)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 func riskyChanges(cs *migrate.Changeset) []string {
+	provider, _ := detectProvider(cs.New)
 	var out []string
 	for _, c := range cs.Changes {
-		if c.Rollback == migrate.SafeRollback {
+		if c.Rollback == migrate.SafeRollback || isSafeTypeWidening(provider, c) {
 			continue
 		}
 		table := c.Model
@@ -1408,6 +1474,10 @@ ORDER BY table_name, ordinal_position`)
 			}
 		} else {
 			field.NativeType = mysqlNativeType(columnType, field.ScalarType)
+			// Preserve MySQL's default length when comparing explicit VARCHARs.
+			if targetField != nil && varcharLength(targetField.NativeType) > 0 && strings.EqualFold(columnType, "varchar(255)") {
+				field.NativeType = &ir.NativeType{Name: "VarChar", Args: []string{"255"}}
+			}
 		}
 		model.Fields = append(model.Fields, field)
 	}
@@ -1738,13 +1808,21 @@ func loadSQLiteColumns(ctx context.Context, db sqlRunner, models map[string]*ir.
 // applySQLiteNativeType restores the @db type of a column whose declared type
 // is exactly what DDL renders for the target field's @db annotation. SQLite
 // accepts any declared type name, so only this exact match identifies a
-// column created from that annotation; other columns keep a nil NativeType.
+// column created from that annotation. For VARCHAR, retain a differing live
+// length as well so the push can distinguish widening from narrowing.
 func applySQLiteNativeType(field *ir.Field, dataType string, targetField *ir.Field) {
 	if targetField == nil || targetField.NativeType == nil || targetField.Type != ir.FieldKindScalar {
 		return
 	}
 	want := migrate.DDLGenerator{Dialect: "sqlite"}.NativeTypeSQL(targetField.NativeType)
 	if normalizeSQLiteDeclaredType(dataType) != normalizeSQLiteDeclaredType(want) {
+		decl := strings.ToUpper(strings.TrimSpace(dataType))
+		if varcharLength(targetField.NativeType) > 0 && strings.HasPrefix(decl, "VARCHAR(") && strings.HasSuffix(decl, ")") {
+			live := &ir.NativeType{Name: "VarChar", Args: []string{decl[len("VARCHAR(") : len(decl)-1]}}
+			if varcharLength(live) > 0 {
+				field.NativeType = live
+			}
+		}
 		return
 	}
 	clone := *targetField.NativeType
