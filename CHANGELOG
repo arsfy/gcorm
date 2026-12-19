@@ -1,3 +1,33 @@
+## v0.2.9
+
+### Added
+
+- Provider-specific `@db.*` native types for MySQL (`Float`, `Double`,
+  `TinyText`, `MediumText`, `LongText`, `TinyBlob`, `MediumBlob`, `LongBlob`,
+  `DateTime(p)`, `MediumInt`, `UnsignedTinyInt`, `UnsignedSmallInt`,
+  `UnsignedMediumInt`) and PostgreSQL (`Float4`, `Float8`), documented in
+  `wiki/Schema-Guide.md`.
+- `(*Changeset).IsEnumAppend` in `pkg/tooling/migrate` to detect append-only
+  enum additions.
+
+### Changed
+
+- `db push` no longer requires `--force` for lossless type widenings
+  (`VARCHAR`, integers, floats, `Decimal`, temporal precision, and MySQL
+  `Text`/`Blob` families), making a required column optional, or appending
+  trailing enum values. Narrowing and other risky changes still require
+  `--force`, and migrations retain `ReviewRequired`.
+- Improved MySQL, PostgreSQL, and SQLite column type introspection so explicit
+  `@db.*` annotations, widths, and narrower SQL types are preserved accurately.
+
+### Fixed
+
+- `pkg/tooling/migrate`: matched MySQL `NOW(p)` default expressions to the
+  precision of `@db.DateTime(p)` / `@db.Timestamp(p)` (including `@updatedAt`).
+- `pkg/tooling/dbpush`: required `--force` on MySQL when `MODIFY` would affect
+  a column with unmodeled attributes (comments, custom collations, `ON UPDATE`,
+  extra defaults, or mismatched shared enum definitions).
+
 ## v0.2.8
 
 ### Fixed
