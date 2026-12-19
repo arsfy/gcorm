@@ -1628,6 +1628,12 @@ func (g DDLGenerator) nativeTypeSQL(nt *ir.NativeType) string {
 	if g.Dialect == "mysql" && len(nt.Args) == 0 {
 		// MySQL spells unsigned integers as a modifier, not a type name.
 		switch name {
+		case "UnsignedTinyInt":
+			return "TINYINT UNSIGNED"
+		case "UnsignedSmallInt":
+			return "SMALLINT UNSIGNED"
+		case "UnsignedMediumInt":
+			return "MEDIUMINT UNSIGNED"
 		case "UnsignedInt":
 			return "INT UNSIGNED"
 		case "UnsignedBigInt":
@@ -1678,6 +1684,16 @@ func enumValueDBLabel(schema *ir.Schema, enumName, value string) string {
 func (g DDLGenerator) defaultExprForField(f *ir.Field) string {
 	if f == nil {
 		return "''"
+	}
+	// MySQL requires the timestamp default to match the column precision.
+	if g.Dialect == "mysql" && f.NativeType != nil && (f.NativeType.Name == "DateTime" || f.NativeType.Name == "Timestamp") &&
+		(f.Default == nil && f.IsUpdatedAt || f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "now") {
+		if len(f.NativeType.Args) == 0 {
+			return "NOW()"
+		}
+		if p, err := strconv.Atoi(f.NativeType.Args[0]); err == nil && p >= 0 && p <= 6 {
+			return fmt.Sprintf("NOW(%d)", p)
+		}
 	}
 	if f.Default == nil {
 		if f.IsUpdatedAt {

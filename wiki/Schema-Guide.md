@@ -163,6 +163,12 @@ type. Arguments must be integers.
 | `@db.VarChar(n)` | `String` | all (MySQL requires `n`) | 1 |
 | `@db.Char(n)` | `String` | all | 1 |
 | `@db.Text` | `String` | all | 0 |
+| `@db.Float`, `@db.Double` | `Float` | mysql | 0 |
+| `@db.TinyText`, `@db.MediumText`, `@db.LongText` | `String` | mysql | 0 |
+| `@db.TinyBlob`, `@db.MediumBlob`, `@db.LongBlob` | `Bytes` | mysql | 0 |
+| `@db.DateTime(p)` | `DateTime` | mysql | 1 |
+| `@db.MediumInt`, `@db.UnsignedTinyInt`, `@db.UnsignedSmallInt`, `@db.UnsignedMediumInt` | `Int`, `SmallInt`, `BigInt` | mysql | 0 |
+| `@db.Float4`, `@db.Float8` | `Float` | postgresql | 0 |
 | `@db.Decimal(p, s)` | `Decimal` | all | 2 |
 | `@db.Json` | `Json` | all | 0 |
 | `@db.JsonB` | `Json` | postgresql, sqlite | 0 |

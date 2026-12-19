@@ -468,9 +468,6 @@ func TestPostgresIntegerPushSafety(t *testing.T) {
 			if got := isSafeTypeWidening("postgresql", c); got != tt.safe {
 				t.Fatalf("safe widening = %v, want %v", got, tt.safe)
 			}
-			if isSafeTypeWidening("mysql", c) {
-				t.Fatal("PostgreSQL integer rule applied to MySQL")
-			}
 			next.IsList = true
 			if isSafeTypeWidening("postgresql", c) {
 				t.Fatal("scalar to array conversion considered safe")

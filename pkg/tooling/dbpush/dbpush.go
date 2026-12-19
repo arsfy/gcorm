@@ -390,7 +390,8 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 		}
 	}()
 
-	currentSchema, err := introspectDatabase(ctx, conn, "mysql", targetSchema, dsn)
+	reviews := make(mysqlColumnReviews)
+	currentSchema, err := readMySQLSchema(ctx, conn, targetSchema, reviews)
 	if err != nil {
 		return nil, fmt.Errorf("introspect database: %w", err)
 	}
@@ -416,7 +417,7 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 		return result, nil
 	}
 
-	risky := riskyChanges(cs)
+	risky := append(riskyChanges(cs), reviews.modifiedColumns(cs)...)
 	if len(risky) > 0 && !opts.AllowDestructive {
 		return nil, fmt.Errorf("db push refused to apply %d potentially destructive change(s) without --force:\n%s", len(risky), strings.Join(risky, "\n"))
 	}
@@ -741,7 +742,13 @@ func isSafeTypeWidening(provider string, c migrate.Change) bool {
 			return false
 		}
 	}
+	if provider == "mysql" && mysqlTypeWidening(c.OldField, c.NewField) {
+		return true
+	}
 	if provider == "postgresql" {
+		if postgresPrecisionWidening(c.OldField, c.NewField) {
+			return true
+		}
 		if bits := postgresIntegerBits(c.OldField); bits > 0 {
 			return postgresIntegerBits(c.NewField) > bits
 		}
@@ -801,6 +808,11 @@ func riskyChanges(cs *migrate.Changeset) []string {
 	for _, c := range cs.Changes {
 		if c.Rollback == migrate.SafeRollback || isSafeTypeWidening(provider, c) {
 			continue
+		}
+		if (provider == "postgresql" || provider == "mysql") && c.Rollback == migrate.ReviewRequired {
+			if (c.Type == migrate.AlterNull && c.OldValue == "required" && c.NewValue == "optional") || cs.IsEnumAppend(c) {
+				continue
+			}
 		}
 		table := c.Model
 		if c.Schema != "" {
@@ -1267,13 +1279,17 @@ func introspectMySQL(ctx context.Context, db sqlRunner) (*ir.Schema, error) {
 }
 
 func introspectMySQLWithTarget(ctx context.Context, db sqlRunner, targetSchema *ir.Schema) (*ir.Schema, error) {
+	return readMySQLSchema(ctx, db, targetSchema, nil)
+}
+
+func readMySQLSchema(ctx context.Context, db sqlRunner, targetSchema *ir.Schema, reviews mysqlColumnReviews) (*ir.Schema, error) {
 	schema := &ir.Schema{Datasource: &ir.Datasource{Provider: "mysql"}}
 
 	models, err := loadMySQLTables(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	if err := loadMySQLColumns(ctx, db, models, schema, targetSchema); err != nil {
+	if err := loadMySQLColumns(ctx, db, models, schema, targetSchema, reviews); err != nil {
 		return nil, err
 	}
 	if err := loadMySQLPrimaryKeys(ctx, db, models); err != nil {
@@ -1414,22 +1430,25 @@ ORDER BY table_name`)
 	return models, rows.Err()
 }
 
-func loadMySQLColumns(ctx context.Context, db sqlRunner, models map[string]*ir.Model, schema, targetSchema *ir.Schema) error {
+func loadMySQLColumns(ctx context.Context, db sqlRunner, models map[string]*ir.Model, schema, targetSchema *ir.Schema, reviews mysqlColumnReviews) error {
 	rows, err := db.QueryContext(ctx, `
-SELECT table_name, column_name, is_nullable, data_type, column_type, column_default, extra
-FROM information_schema.columns
-WHERE table_schema = DATABASE()
-ORDER BY table_name, ordinal_position`)
+SELECT c.table_name, c.column_name, c.is_nullable, c.data_type, c.column_type, c.column_default, c.extra,
+       c.column_comment <> '' OR (c.collation_name IS NOT NULL AND c.collation_name <> t.table_collation)
+FROM information_schema.columns c
+JOIN information_schema.tables t USING (table_schema, table_name)
+WHERE c.table_schema = DATABASE()
+ORDER BY c.table_name, c.ordinal_position`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
-	seenEnums := make(map[string]bool)
+	seenEnums := make(map[string]*ir.Enum)
 	for rows.Next() {
 		var tableName, columnName, isNullable, dataType, columnType, extra string
 		var columnDefault sql.NullString
-		if err := rows.Scan(&tableName, &columnName, &isNullable, &dataType, &columnType, &columnDefault, &extra); err != nil {
+		var customAttributes bool
+		if err := rows.Scan(&tableName, &columnName, &isNullable, &dataType, &columnType, &columnDefault, &extra, &customAttributes); err != nil {
 			return err
 		}
 		model := models[tableName]
@@ -1458,26 +1477,39 @@ ORDER BY table_name, ordinal_position`)
 				field.Default.Value = resolveTargetEnumMemberName(targetSchema, field.EnumType, field.Default.Value)
 				field.Default.IsString = false
 			}
-			if !seenEnums[targetField.EnumType] {
-				seenEnums[targetField.EnumType] = true
-				liveLabels := parseMySQLEnumValues(columnType)
-				liveEnum := &ir.Enum{Name: targetField.EnumType}
+			liveLabels := parseMySQLEnumValues(columnType)
+			previous := seenEnums[field.EnumType]
+			if previous == nil || !sameMySQLEnumLabels(previous, liveLabels) {
+				// MODIFY rewrites every column sharing the enum. If their definitions
+				// differ, retain a nonmatching definition for the diff and require review.
+				if previous != nil {
+					customAttributes = true
+				}
+				liveEnum := &ir.Enum{Name: field.EnumType}
 				for _, label := range liveLabels {
-					memberName := resolveTargetEnumMemberName(targetSchema, targetField.EnumType, label)
+					memberName := resolveTargetEnumMemberName(targetSchema, field.EnumType, label)
 					ev := &ir.EnumValue{Name: memberName}
 					if memberName != label {
 						ev.DBName = label
 					}
 					liveEnum.Values = append(liveEnum.Values, ev)
 				}
-				schema.Enums = append(schema.Enums, liveEnum)
+				if previous == nil {
+					seenEnums[field.EnumType] = liveEnum
+					schema.Enums = append(schema.Enums, liveEnum)
+				} else {
+					for _, target := range targetSchema.Enums {
+						if target.Name == field.EnumType && !sameMySQLEnumLabels(target, liveLabels) {
+							previous.Values = liveEnum.Values
+						}
+					}
+				}
 			}
 		} else {
-			field.NativeType = mysqlNativeType(columnType, field.ScalarType)
-			// Preserve MySQL's default length when comparing explicit VARCHARs.
-			if targetField != nil && varcharLength(targetField.NativeType) > 0 && strings.EqualFold(columnType, "varchar(255)") {
-				field.NativeType = &ir.NativeType{Name: "VarChar", Args: []string{"255"}}
-			}
+			applyMySQLColumnType(field, columnType, targetField)
+		}
+		if reviews != nil && (customAttributes || mysqlUnmodeledColumn(columnType, extra, columnDefault, field)) {
+			reviews[field] = tableName + "." + columnName
 		}
 		model.Fields = append(model.Fields, field)
 	}
@@ -2395,34 +2427,6 @@ func mysqlScalarType(dataType, columnType string) string {
 	default:
 		return "String"
 	}
-}
-
-func mysqlNativeType(columnType, scalar string) *ir.NativeType {
-	lower := strings.ToLower(strings.TrimSpace(columnType))
-	name := ""
-	if (scalar == "String" && lower == "varchar(255)") || (scalar == "Decimal" && lower == "decimal(65,30)") {
-		return nil
-	}
-	switch {
-	case strings.HasPrefix(lower, "varchar("):
-		name = "VarChar"
-	case strings.HasPrefix(lower, "char(") && scalar != "UUID":
-		name = "Char"
-	case strings.HasPrefix(lower, "decimal("):
-		name = "Decimal"
-	default:
-		return nil
-	}
-	start := strings.Index(lower, "(")
-	end := strings.LastIndex(lower, ")")
-	var args []string
-	if start >= 0 && end > start {
-		args = strings.Split(lower[start+1:end], ",")
-		for i := range args {
-			args[i] = strings.TrimSpace(args[i])
-		}
-	}
-	return &ir.NativeType{Name: name, Args: args}
 }
 
 func mysqlDefaultValue(def, extra string) *ir.DefaultValue {

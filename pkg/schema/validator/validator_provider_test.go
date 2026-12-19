@@ -86,7 +86,9 @@ func TestValidateNativeTypeAcceptsSupportedCombinations(t *testing.T) {
   l DateTime @db.Time
   m Int @db.SmallInt
   n BigInt @db.BigInt
-  o Int @db.Int`},
+  o Int @db.Int
+  p Float @db.Float4
+  q Float @db.Float8`},
 		{"mysql", `
   a String @db.VarChar(191)
   b Bytes @db.Blob

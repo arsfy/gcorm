@@ -468,6 +468,13 @@ func postgresNativeType(formatted, scalar string) *ir.NativeType {
 	lower := strings.ToLower(strings.TrimSpace(formatted))
 	name := ""
 	switch {
+	case lower == "real":
+		return &ir.NativeType{Name:"Float4"}
+	case lower == "numeric":
+		// Unconstrained NUMERIC is distinct from the default Decimal(65,30).
+		return &ir.NativeType{Name:"Decimal"}
+	case strings.HasPrefix(lower, "time(") && strings.HasSuffix(lower, "without time zone"):
+		name = "Time"
 	case strings.HasPrefix(lower, "character varying("):
 		name = "VarChar"
 	case strings.HasPrefix(lower, "character("):
@@ -544,6 +551,10 @@ func postgresNativeTypeMatches(formatted string, native *ir.NativeType, isList b
 	// format_type places type modifiers between the base name and any
 	// trailing qualifiers, e.g. "timestamp(6) without time zone".
 	actualBase, actualArgs, actualIsList := splitPostgresFormattedTypeArgs(actual)
+	// PostgreSQL reports NUMERIC(p) as NUMERIC(p,0).
+	if expected == "numeric" && len(native.Args) == 1 {
+		expectedArgs += ",0"
+	}
 	if actualBase != expected || actualIsList != isList {
 		return false
 	}

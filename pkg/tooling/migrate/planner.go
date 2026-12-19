@@ -288,6 +288,25 @@ func removedEnumLabels(old, new *ir.Enum) []string {
 	return removed
 }
 
+// IsEnumAppend reports whether only trailing labels were added, with every
+// existing database label in place.
+func (cs *Changeset) IsEnumAppend(c Change) bool {
+	if c.Type != AlterEnum {
+		return false
+	}
+	old, next := findEnum(cs.Old, c.Model), findEnum(cs.New, c.Model)
+	if old == nil || next == nil || enumTypeName(old) != enumTypeName(next) ||
+		len(old.Values) >= len(next.Values) || len(enumLabelRenames(old, next)) != 0 {
+		return false
+	}
+	for i, v := range old.Values {
+		if enumValueLabel(v) != enumValueLabel(next.Values[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // enumSignature lists an enum's database labels in declaration order.
 // Renaming a value while keeping its @map label changes nothing in the
 // database.
