@@ -469,10 +469,10 @@ func postgresNativeType(formatted, scalar string) *ir.NativeType {
 	name := ""
 	switch {
 	case lower == "real":
-		return &ir.NativeType{Name:"Float4"}
+		return &ir.NativeType{Name: "Float4"}
 	case lower == "numeric":
 		// Unconstrained NUMERIC is distinct from the default Decimal(65,30).
-		return &ir.NativeType{Name:"Decimal"}
+		return &ir.NativeType{Name: "Decimal"}
 	case strings.HasPrefix(lower, "time(") && strings.HasSuffix(lower, "without time zone"):
 		name = "Time"
 	case strings.HasPrefix(lower, "character varying("):
