@@ -71,6 +71,7 @@ func TestPostgresPushDropsSerialDefault(t *testing.T) {
 func TestPostgresPushSchemasListLeavesUnlistedDefaultAlone(t *testing.T) {
 	p := openPostgresPushDB(t)
 	p.exec(`CREATE TABLE "` + p.base + `"."legacy" (id integer PRIMARY KEY)`)
+	p.exec(`INSERT INTO "` + p.base + `"."legacy" VALUES (17)`)
 	content := strings.ReplaceAll(`datasource db {
   provider = "postgresql"
   url      = "unused"
@@ -100,6 +101,8 @@ model Invoice {
 			t.Fatalf("push touched the unmanaged default schema: %s", stmt)
 		}
 	}
-	p.check("legacy", `SELECT table_name FROM information_schema.tables WHERE table_schema = $1`, p.base)
+	// Catalog order relative to __gco_schema_pushes is unspecified.
+	// Check that the original data still exists.
+	p.check("17", `SELECT id FROM "`+p.base+`"."legacy"`)
 	p.check("1", `SELECT count(*) FROM information_schema.tables WHERE table_schema = $1 AND table_name = 'accounts'`, p.base+"_app")
 }
