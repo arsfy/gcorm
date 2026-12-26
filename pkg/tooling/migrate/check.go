@@ -8,6 +8,15 @@ import (
 )
 
 func compareChecks(cs *Changeset, before, after *ir.Model) {
+	if after == nil {
+		for _, c := range before.Checks {
+			if c.Unsupported != "" {
+				cs.Err = fmt.Errorf("cannot drop %s with CHECK %q: %s", qualifiedModel(before), c.Name, c.Unsupported)
+				return
+			}
+		}
+		return
+	}
 	if len(before.Checks)+len(after.Checks) == 0 {
 		return
 	}
@@ -27,6 +36,13 @@ func compareChecks(cs *Changeset, before, after *ir.Model) {
 				cs.Err = fmt.Errorf("%s", msg)
 			} else {
 				cs.Warnings = append(cs.Warnings, msg)
+				// PostgreSQL drops a column's CHECK implicitly, even without CASCADE.
+				for _, col := range a.DependentColumns {
+					if !findColumnInModel(after, col) {
+						cs.Err = fmt.Errorf("cannot drop column %s.%s with CHECK %q: %s", qualifiedModel(before), col, a.Name, a.Unsupported)
+						return
+					}
+				}
 			}
 			continue
 		}

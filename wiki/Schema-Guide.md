@@ -387,8 +387,9 @@ Give each check a distinct name on the table. A check rejects a row when
 its expression is false. An unknown result from a null operand can pass.
 Use required fields or explicit null tests where needed. Write a single
 trusted expression without comments or a statement terminator. GCORM
-manages validated local checks and stops on unsupported catalog states
-such as `NOT VALID`. See [migration review](Migrations.md#postgresql-objects-and-ordering).
+manages validated local checks. It warns about unsupported states such
+as `NOT VALID` and blocks replacing those checks or dropping their table
+or referenced columns, even with `--force`. See [migration review](Migrations.md#postgresql-objects-and-ordering).
 
 ## PostgreSQL functions and SQL files
 

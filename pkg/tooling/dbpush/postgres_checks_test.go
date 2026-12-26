@@ -65,3 +65,36 @@ func TestPostgresPushChecks(t *testing.T) {
 	}
 	p.check("false", "SELECT convalidated::text FROM pg_constraint WHERE conrelid='broadcast'::regclass AND conname='valid_id'")
 }
+
+func TestPostgresPushPreservesUnsupportedChecks(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const keep = `model Clock { id Int @id }`
+	const base = keep + `
+model Entry {
+ id Int @id
+ postId Int? @map("post_id")
+ extra Int?
+ @@map("entry")
+}`
+	p.push(base, false)
+	p.exec("ALTER TABLE entry ADD CONSTRAINT manual CHECK (post_id > 0) NOT VALID")
+	// Dropping an independent column is still allowed after review.
+	after := strings.Replace(base, "extra Int?", "", 1)
+	result := p.push(after, true)
+	if !strings.Contains(strings.Join(result.Warnings, " "), "entry.manual") {
+		t.Fatal(result.Warnings)
+	}
+	for _, target := range []string{keep, strings.Replace(after, `postId Int? @map("post_id")`, "", 1)} {
+		for _, preview := range []bool{true, false} {
+			_, err := Push(t.Context(), p.db, Options{
+				SchemaFS: triggerFS(p.content(target)), DatabaseURL: p.dsn, DryRun: preview, AllowDestructive: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), "manual") || !strings.Contains(err.Error(), "NOT VALID") {
+				t.Fatal(err)
+			}
+		}
+	}
+	p.check("false", "SELECT convalidated::text FROM pg_constraint WHERE conrelid='entry'::regclass AND conname='manual'")
+	_, err := p.db.Exec("INSERT INTO entry VALUES(1,-1)")
+	requirePGError(t, err, "23514", "manual")
+}

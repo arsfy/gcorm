@@ -148,6 +148,7 @@ func Diff(old, new *ir.Schema) *Changeset {
 				continue
 			}
 			cs.checkIndexOwnership(oldM, nil)
+			compareChecks(cs, oldM, nil)
 			cs.add(Change{Type: DropTable, Model: oldM.TableName(), Schema: oldM.Schema})
 		default:
 			compareModels(cs, old, new, oldM, newM)

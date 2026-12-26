@@ -15,6 +15,10 @@ SELECT ns.nspname,t.relname,c.conname,pg_catalog.pg_get_expr(c.conbin,c.conrelid
  CASE WHEN NOT c.convalidated THEN 'NOT VALID'
       WHEN NOT c.conislocal OR c.coninhcount>0 OR c.conparentid<>0 THEN 'inherited'
       WHEN c.connoinherit THEN 'NO INHERIT'
+      ELSE '' END,
+ CASE WHEN NOT c.convalidated OR NOT c.conislocal OR c.coninhcount>0 OR c.conparentid<>0 OR c.connoinherit
+      THEN ARRAY(SELECT a.attname FROM pg_catalog.pg_attribute a
+                 WHERE a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey))::text
       ELSE '' END
 FROM pg_catalog.pg_constraint c
 JOIN pg_catalog.pg_class t ON c.conrelid=t.oid
@@ -32,15 +36,16 @@ ORDER BY ns.nspname,t.relname,c.conname`, postgresTextArray(schemas))
 	}
 	var probes []*probe
 	for rows.Next() {
-		var ns, name string
+		var ns, name, columns string
 		c := new(ir.Check)
-		if err := rows.Scan(&ns, &name, &c.Name, &c.Expression, &c.Unsupported); err != nil {
+		if err := rows.Scan(&ns, &name, &c.Name, &c.Expression, &c.Unsupported, &columns); err != nil {
 			return err
 		}
 		m := catalog.model(ns, name)
 		if m == nil {
 			continue
 		}
+		c.DependentColumns = parsePostgresTextArray(columns)
 		m.Checks = append(m.Checks, c)
 		target := catalog.target(ns, name)
 		if target == nil || c.Unsupported != "" {

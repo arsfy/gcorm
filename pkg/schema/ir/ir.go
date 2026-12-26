@@ -58,10 +58,11 @@ type Model struct {
 
 // Check is a named PostgreSQL table constraint. Expressions use physical column names.
 type Check struct {
-	Name        string
-	Expression  string
-	Span        ast.Span
-	Unsupported string `json:"-"`
+	Name             string
+	Expression       string
+	Span             ast.Span
+	Unsupported      string   `json:"-"`
+	DependentColumns []string `json:"-"` // Live dependencies of an unrepresentable CHECK.
 }
 
 // Trigger is a GCORM-managed, row-level database trigger.
