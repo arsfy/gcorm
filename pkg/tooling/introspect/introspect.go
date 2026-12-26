@@ -4,7 +4,9 @@ package introspect
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +15,6 @@ import (
 	"unicode"
 
 	"github.com/arsfy/gcorm/pkg/schema/ast"
-	"github.com/arsfy/gcorm/pkg/schema/compiler"
 	"github.com/arsfy/gcorm/pkg/schema/formatter"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/dbpush"
@@ -138,12 +139,14 @@ func Run(args []string) error {
 		return fmt.Errorf("connect database: %w", err)
 	}
 	var target *ir.Schema
+	var sqlSources map[string][]byte
 	if schemaPath != "" {
 		source, err := schemautil.LoadFromConfig(schemaPath, "")
 		if err != nil {
 			return err
 		}
 		target = source.Schema
+		sqlSources = source.SQLSources
 		if target.Datasource == nil || target.Datasource.Provider != provider {
 			return fmt.Errorf("--schema provider does not match introspection provider")
 		}
@@ -163,10 +166,7 @@ func Run(args []string) error {
 		dbSchema = schema.Datasource.Schema
 	}
 	content := GenerateProject(provider, dbSchema, schema, target)
-	if compiled := compiler.CompileFile("schema.gcorm", []byte(content)); compiled.HasErrors() {
-		return fmt.Errorf("generated schema is invalid: %v", compiled.Errors[0])
-	}
-	if err := WriteSchemaFile(output, "schema.gcorm", content); err != nil {
+	if err := writeProject(output, content, sqlSources); err != nil {
 		return err
 	}
 	fmt.Printf("Introspected %d table(s) into %s\n", len(schema.Models), filepath.Join(output, "schema.gcorm"))
@@ -456,6 +456,9 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 				event = "events: [" + strings.Join(trigger.Events, ", ") + "]"
 			}
 			action := "body: " + formatter.FormatExpression(ast.StringLiteral{Value: trigger.Body})
+			if trigger.Source != "" {
+				action = "body: sqlFile(" + formatter.FormatExpression(ast.StringLiteral{Value: trigger.Source}) + ")"
+			}
 			if trigger.Function != "" {
 				action = "function: " + trigger.Function
 				if len(trigger.Args) > 0 {
@@ -635,9 +638,25 @@ func WriteSchemaFile(dir, filename, content string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
-	path := filepath.Join(dir, filename)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// Replace a directory entry atomically. Never truncate the target of
+	// a pre-existing link, even when it points into the output directory.
+	tmp := ".schema-" + rand.Text()
+	file, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return fmt.Errorf("create temporary schema: %w", err)
+	}
+	defer root.Remove(tmp)
+	_, err = file.WriteString(content)
+	if err = errors.Join(err, file.Close()); err != nil {
 		return fmt.Errorf("write schema file: %w", err)
+	}
+	if err = root.Rename(tmp, filename); err != nil {
+		return fmt.Errorf("replace schema file: %w", err)
 	}
 	return nil
 }

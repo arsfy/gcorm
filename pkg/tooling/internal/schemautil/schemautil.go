@@ -18,8 +18,9 @@ import (
 
 // LoadedSchema is a compiled schema plus a deterministic hash of its source files.
 type LoadedSchema struct {
-	Schema *ir.Schema
-	Hash   string
+	Schema     *ir.Schema
+	Hash       string
+	SQLSources map[string][]byte // Exact bytes of explicitly referenced SQL sources.
 }
 
 // LoadFromConfig discovers, reads, parses, and compiles schema files from the OS filesystem.
@@ -115,7 +116,7 @@ func loaded(project *schemasource.Project, err error) (*LoadedSchema, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &LoadedSchema{Schema: project.Schema, Hash: HashFiles(project.Inputs)}, nil
+	return &LoadedSchema{Schema: project.Schema, Hash: HashFiles(project.Inputs), SQLSources: project.SQLSources}, nil
 }
 
 // HashFiles returns a deterministic SHA-256 hash of schema filenames and contents.

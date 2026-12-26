@@ -19,8 +19,9 @@ import (
 // Project retains the exact hash inputs, including the historical filenames
 // for projects that have no external SQL.
 type Project struct {
-	Schema *ir.Schema
-	Inputs map[string][]byte
+	Schema     *ir.Schema
+	Inputs     map[string][]byte
+	SQLSources map[string][]byte
 }
 
 type sourceRoot struct {
@@ -104,7 +105,7 @@ func load(roots []sourceRoot, files []string) (*Project, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse error: %w", err)
 	}
-	external := false
+	var sqlSources map[string][]byte
 	result := compiler.CompileWithSQL(ds, func(name string) ([]byte, error) {
 		for _, r := range roots {
 			rel, ok := strings.CutPrefix(name, r.prefix)
@@ -115,7 +116,10 @@ func load(roots []sourceRoot, files []string) (*Project, error) {
 			if err != nil {
 				return nil, err
 			}
-			external = true
+			if sqlSources == nil {
+				sqlSources = make(map[string][]byte)
+			}
+			sqlSources[name] = data
 			inputs[name] = data
 			return data, nil
 		}
@@ -124,10 +128,10 @@ func load(roots []sourceRoot, files []string) (*Project, error) {
 	if result.HasErrors() {
 		return nil, fmt.Errorf("schema compilation failed with %d error(s): %w", len(result.Errors), errors.Join(result.Errors...))
 	}
-	if !external {
+	if len(sqlSources) == 0 {
 		inputs = legacy
 	}
-	return &Project{Schema: result.Schema, Inputs: inputs}, nil
+	return &Project{Schema: result.Schema, Inputs: inputs, SQLSources: sqlSources}, nil
 }
 
 func (r sourceRoot) physical(name string) string {

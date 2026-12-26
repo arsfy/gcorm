@@ -1,0 +1,104 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schema   = "{{b}}"
+}
+
+model User {
+  uid           BigInt         @id
+  notifications Notification[]
+
+  @@map("app_user")
+}
+
+model Notification {
+  id     BigInt    @id @default(autoincrement())
+  uid    BigInt
+  user   User      @relation(fields: [uid], references: [uid], onDelete: Cascade)
+  bid    BigInt?
+  kind   String    @db.Text
+  readAt DateTime? @map("read_at") @db.Timestamptz(6)
+  total  Int       @default(1)
+
+  @@unique([uid, bid], name: "one_open_book", where: "kind = 'comic_update' AND read_at IS NULL")
+  @@unmanagedIndex("by_total")
+  @@schema("{{b}}_inbox")
+  @@map("notification")
+}
+
+model Clock {
+  singleton Boolean @id @default(true)
+  revision  BigInt  @default(0)
+
+  @@check(name: "clock_true", expression: "singleton")
+  @@schema("{{b}}_inbox")
+  @@map("clock")
+}
+
+model Broadcast {
+  id       BigInt  @id @identity(ByDefault)
+  kind     String  @db.Text
+  audience String  @db.Text
+  postId   BigInt? @map("post_id")
+
+  @@check(name: "broadcast_kind", expression: "kind IN ('announcement', 'post_announcement')")
+  @@check(name: "broadcast_audience", expression: "audience IN ('all', 'uids')")
+  @@check(name: "broadcast_post", expression: "(kind = 'post_announcement') = (post_id IS NOT NULL)")
+  @@schema("{{b}}_inbox")
+  @@map("broadcast")
+}
+
+model Outbox {
+  id        BigInt @id @identity(Always)
+  bid       BigInt
+  chapterId BigInt @unique @map("chapter_id")
+
+  @@schema("{{b}}_inbox")
+  @@map("outbox")
+}
+
+model Signal {
+  id  BigInt @id @default(autoincrement())
+  uid BigInt
+
+  @@schema("{{b}}_inbox")
+  @@map("signal")
+}
+
+model Audit {
+  id          BigInt @id @default(autoincrement())
+  sourceTable String @map("source_table") @db.Text
+  sourceId    BigInt @map("source_id")
+  op          String @db.Text
+
+  @@schema("{{b}}_inbox")
+  @@map("audit")
+}
+
+model Comment {
+  cid     BigInt @id
+  content String @db.Text
+  likes   Int    @default(0)
+
+  @@map("comment")
+  @@index([likes], name: "by_total")
+  @@trigger(name: "inbox_comment", timing: After, events: [Insert, Delete, Update], columns: [content], function: InboxSourceChange, args: ["cid"])
+}
+
+model Reply {
+  rid     BigInt @id
+  content String @db.Text
+  likes   Int    @default(0)
+
+  @@map("reply")
+  @@trigger(name: "inbox_reply", timing: After, events: [Insert, Delete, Update], columns: [content], function: InboxSourceChange, args: ["rid"])
+}
+
+model SystemMessage {
+  mid     BigInt @id
+  content String @db.Text
+  likes   Int    @default(0)
+
+  @@map("system_message")
+  @@trigger(name: "inbox_message", timing: After, events: [Insert, Delete, Update], columns: [content], function: InboxSourceChange, args: ["mid"])
+}
