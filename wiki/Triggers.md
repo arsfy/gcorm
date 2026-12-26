@@ -214,8 +214,10 @@ trigger.
 
 `gco introspect` writes managed trigger definitions back to `.gcorm`. Existing
 triggers created by custom SQL stay external until explicitly adopted.
-An external trigger with a matching name can block creation. Dropping a
-table also drops its triggers, so inspect native bindings before approval.
+An external trigger with a matching name can block creation. PostgreSQL
+Push also blocks dropping its table or any column in its `UPDATE OF` list.
+Check dependencies inside native trigger bodies manually. Offline migrations
+cannot see external bindings, so inspect them before deployment.
 
 During a SQLite table rebuild, `db push` restores native triggers attached to
 the rebuilt table and checks that managed triggers compile against the new

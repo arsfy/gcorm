@@ -200,8 +200,19 @@ func compareTriggers(cs *Changeset, oldModel, newModel *ir.Model) {
 	for _, name := range mergedSortedKeys(oldTriggers, newTriggers) {
 		old, new := oldTriggers[name], newTriggers[name]
 		if old != nil && old.External {
-			if new != nil {
-				cs.Err = fmt.Errorf("external trigger %s.%s requires explicit adoption", qualifiedModel(oldModel), name)
+			table := qualifiedModel(oldModel)
+			switch {
+			case new != nil:
+				cs.Err = fmt.Errorf("external trigger %s.%s requires explicit adoption", table, name)
+			case newModel == nil:
+				cs.Err = fmt.Errorf("cannot drop %s with external trigger %q", table, name)
+			default:
+				for _, column := range old.Columns {
+					if !findColumnInModel(newModel, column) {
+						cs.Err = fmt.Errorf("cannot drop column %s.%s with external trigger %q", table, column, name)
+						break
+					}
+				}
 			}
 			continue
 		}

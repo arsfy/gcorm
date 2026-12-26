@@ -134,3 +134,34 @@ model Other {
 	p.exec("UPDATE item SET id=2")
 	p.check("there:"+arg, "SELECT tag FROM item")
 }
+
+func TestPostgresPushExternalTriggerDependencies(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const keep = `model Clock { id Int @id }`
+	const source = keep + `
+model Comment {
+ id Int @id
+ content String? @map("body")
+ likes Int?
+ @@map("comment")
+}`
+	p.push(source, false)
+	p.exec("CREATE FUNCTION outside() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$")
+	p.exec("CREATE TRIGGER other BEFORE UPDATE OF body ON comment FOR EACH ROW EXECUTE FUNCTION outside()")
+	p.exec("CREATE TRIGGER statement AFTER TRUNCATE ON comment FOR EACH STATEMENT EXECUTE FUNCTION outside()")
+	p.requireNoop(source)
+	withoutLikes := strings.Replace(source, "likes Int?", "", 1)
+	p.push(withoutLikes, true)
+	for _, target := range []string{keep, strings.Replace(withoutLikes, `content String? @map("body")`, "", 1)} {
+		for _, dryRun := range []bool{true, false} {
+			_, err := Push(t.Context(), p.db, Options{
+				SchemaFS: triggerFS(p.content(target)), DatabaseURL: p.dsn, DryRun: dryRun, AllowDestructive: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), "external trigger") || !strings.Contains(err.Error(), "comment") {
+				t.Fatal(err)
+			}
+		}
+	}
+	p.check("2", "SELECT count(*) FROM pg_trigger WHERE tgrelid='comment'::regclass AND NOT tgisinternal")
+	p.requireNoop(withoutLikes)
+}

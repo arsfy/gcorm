@@ -847,6 +847,11 @@ ORDER BY n.nspname, c.relname, t.tgname`, postgresTextArray(schemas))
 					}
 				}
 				if !declared {
+					// Keep the binding for drop protection and export warnings. An
+					// external trigger need not use a supported language or event.
+					model.Triggers = append(model.Triggers, &ir.Trigger{
+						Name: trigger.Name, External: true, Columns: trigger.Columns,
+					})
 					continue
 				}
 			}

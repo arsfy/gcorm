@@ -65,7 +65,8 @@ type Check struct {
 	DependentColumns []string `json:"-"` // Live dependencies of an unrepresentable CHECK.
 }
 
-// Trigger is a GCORM-managed, row-level database trigger.
+// Trigger describes a managed row-level trigger or an external catalog
+// binding retained to protect the owning table and its UPDATE OF columns.
 type Trigger struct {
 	Name           string
 	Timing         string   // BEFORE or AFTER.
