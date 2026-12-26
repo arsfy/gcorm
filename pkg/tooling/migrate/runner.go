@@ -496,7 +496,7 @@ func normalizeMySQLMigrateURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid mysql URL: %w", err)
+		return "", fmt.Errorf("invalid mysql URL")
 	}
 	var b strings.Builder
 	if u.User != nil {
@@ -559,7 +559,7 @@ func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 	}
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("invalid %s connection configuration", p)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()

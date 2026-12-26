@@ -785,3 +785,21 @@ func TestRunDiffExplicitDefaultDirIgnoresConfig(t *testing.T) {
 		t.Fatalf("config directory must not be used: %v", err)
 	}
 }
+
+func TestRejectUnsafeMigrationFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"deploy", "--dry-run"}, {"dev", "--url", "--schema"}, {"init-sql", "--output="},
+		{"diff", "--dir"}, {"status", "--url", "postgresql://user:secret@host", "--url", "other"},
+		{"resolve", "--applied", "a", "--rolled-back", "b"},
+	} {
+		if err := Run(args); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%q: %v", args, err)
+		}
+	}
+	for _, provider := range []string{"postgresql", "mysql"} {
+		_, _, err := openMigrateDB(provider, provider+"://user:secret@h%zz/db")
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: %v", provider, err)
+		}
+	}
+}

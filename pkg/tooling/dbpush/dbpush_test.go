@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -2997,5 +2998,44 @@ func TestSplitPostgresArrayDefaultElementsNestedParens(t *testing.T) {
 	parts := splitPostgresArrayDefaultElements("(a,(b,c)), d")
 	if len(parts) != 2 || strings.TrimSpace(parts[1]) != "d" {
 		t.Fatalf("splitPostgresArrayDefaultElements() = %#v", parts)
+	}
+}
+
+func TestRunRejectsUnsafeFlagFallback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "schema.gcorm")
+	dsn := "file:" + filepath.ToSlash(filepath.Join(dir, "guard.db"))
+	schema := fmt.Sprintf("datasource db {provider=\"sqlite\" url=%q}\nmodel Item {\n id Int @id\n}", dsn)
+	if err := os.WriteFile(path, []byte(schema), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{
+		{"--dryrun"}, {"--dry-run=false"}, {"--force", "--url"}, {"--url", "--dry-run"}, {"--schema="}, {"--adopt-function", "--force"}, {"--adopt-trigger="}, {"--config"}, {"postgres://user:secret@host"},
+	} {
+		args := append([]string{"--schema", path}, bad...)
+		if err := Run(args); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("unexpected result for %q: %v", bad, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "guard.db")); !os.IsNotExist(err) {
+		t.Fatal("bad flags reached the database")
+	}
+	if err := Run([]string{"--schema=" + path, "--url=" + dsn, "--dry-run"}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	checkSQLiteInt(t, db, "SELECT count(*) FROM sqlite_schema WHERE type='table'", 0)
+}
+
+func TestInvalidURLsDoNotExposeSecrets(t *testing.T) {
+	for _, provider := range []string{"postgresql", "mysql", "sqlite"} {
+		_, err := NormalizeConnectionURL(provider+"://user:secret@h%zz/db?password=secret", provider)
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: %v", provider, err)
+		}
 	}
 }

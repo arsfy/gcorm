@@ -18,6 +18,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/formatter"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/dbpush"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/dbflags"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
 
@@ -91,30 +92,11 @@ func Run(args []string) error {
 	output := "schema"
 	var schemaPath string
 
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--schema":
-			if i+1 >= len(args) {
-				return fmt.Errorf("--schema requires a path")
-			}
-			i++
-			schemaPath = args[i]
-		case "--url":
-			if i+1 < len(args) {
-				dsn = args[i+1]
-				i++
-			}
-		case "--provider":
-			if i+1 < len(args) {
-				provider = args[i+1]
-				i++
-			}
-		case "--output":
-			if i+1 < len(args) {
-				output = args[i+1]
-				i++
-			}
-		}
+	flags := dbflags.Flags{Values: map[string]*string{
+		"--schema": &schemaPath, "--url": &dsn, "--provider": &provider, "--output": &output,
+	}}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("introspect: %w", err)
 	}
 
 	if dsn == "" {
@@ -131,7 +113,7 @@ func Run(args []string) error {
 	}
 	db, err := sql.Open(introspectDriver(provider), normalized)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return fmt.Errorf("open database: invalid %s connection configuration", provider)
 	}
 	defer db.Close()
 	ctx := context.Background()

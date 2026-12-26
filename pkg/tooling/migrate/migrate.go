@@ -16,6 +16,7 @@ import (
 	"github.com/arsfy/gcorm/internal/config"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/dbflags"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
 
@@ -78,36 +79,21 @@ func Run(args []string) error {
 
 func runDiff(args []string) error {
 	name := "migration"
-	migrationDir := "migrations"
-	migrationDirSet := false
+	migrationDir := ""
 	schemaPath := ""
 	configPath := ""
 
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--name":
-			if i+1 < len(args) {
-				name = args[i+1]
-				i++
-			}
-		case "--dir":
-			if i+1 < len(args) {
-				migrationDir = args[i+1]
-				migrationDirSet = true
-				i++
-			}
-		case "--schema":
-			if i+1 < len(args) {
-				schemaPath = args[i+1]
-				i++
-			}
-		case "--config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		}
+	flags := dbflags.Flags{Values: map[string]*string{
+		"--schema": &schemaPath, "--config": &configPath, "--dir": &migrationDir, "--name": &name,
+	}}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("migrate diff: %w", err)
 	}
+	migrationDirSet := migrationDir != ""
+	if !migrationDirSet {
+		migrationDir = "migrations"
+	}
+
 	if err := validateMigrationName(name); err != nil {
 		return err
 	}
@@ -256,24 +242,11 @@ func runInitSQL(args []string) error {
 	configPath := ""
 	outputPath := ""
 
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--schema":
-			if i+1 < len(args) {
-				schemaPath = args[i+1]
-				i++
-			}
-		case "--config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		case "--output", "-o":
-			if i+1 < len(args) {
-				outputPath = args[i+1]
-				i++
-			}
-		}
+	flags := dbflags.Flags{Values: map[string]*string{
+		"--schema": &schemaPath, "--config": &configPath, "--output": &outputPath, "-o": &outputPath,
+	}}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("migrate init-sql: %w", err)
 	}
 
 	loaded, err := schemautil.LoadFromConfig(schemaPath, configPath)
@@ -318,39 +291,12 @@ func runDev(args []string) error {
 	connURL := ""
 	provider := ""
 
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--name":
-			if i+1 < len(args) {
-				name = args[i+1]
-				i++
-			}
-		case "--dir":
-			if i+1 < len(args) {
-				migrationDir = args[i+1]
-				i++
-			}
-		case "--schema":
-			if i+1 < len(args) {
-				schemaPath = args[i+1]
-				i++
-			}
-		case "--config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		case "--url":
-			if i+1 < len(args) {
-				connURL = args[i+1]
-				i++
-			}
-		case "--provider":
-			if i+1 < len(args) {
-				provider = args[i+1]
-				i++
-			}
-		}
+	flags := dbflags.Flags{Values: map[string]*string{
+		"--schema": &schemaPath, "--config": &configPath, "--dir": &migrationDir,
+		"--url": &connURL, "--provider": &provider, "--name": &name,
+	}}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("migrate dev: %w", err)
 	}
 
 	// Reuse diff logic to generate migration.
@@ -391,34 +337,12 @@ func runDeploy(args []string) error {
 	configPath := ""
 	connURL := ""
 	provider := ""
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--dir":
-			if i+1 < len(args) {
-				migrationDir = args[i+1]
-				i++
-			}
-		case "--schema":
-			if i+1 < len(args) {
-				schemaPath = args[i+1]
-				i++
-			}
-		case "--config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		case "--url":
-			if i+1 < len(args) {
-				connURL = args[i+1]
-				i++
-			}
-		case "--provider":
-			if i+1 < len(args) {
-				provider = args[i+1]
-				i++
-			}
-		}
+	flags := dbflags.Flags{Values: map[string]*string{
+		"--schema": &schemaPath, "--config": &configPath, "--dir": &migrationDir,
+		"--url": &connURL, "--provider": &provider,
+	}}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("migrate deploy: %w", err)
 	}
 
 	entries, err := os.ReadDir(migrationDir)
@@ -480,34 +404,12 @@ func runStatus(args []string) error {
 	configPath := ""
 	connURL := ""
 	provider := ""
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--dir":
-			if i+1 < len(args) {
-				migrationDir = args[i+1]
-				i++
-			}
-		case "--schema":
-			if i+1 < len(args) {
-				schemaPath = args[i+1]
-				i++
-			}
-		case "--config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		case "--url":
-			if i+1 < len(args) {
-				connURL = args[i+1]
-				i++
-			}
-		case "--provider":
-			if i+1 < len(args) {
-				provider = args[i+1]
-				i++
-			}
-		}
+	flags := dbflags.Flags{Values: map[string]*string{
+		"--schema": &schemaPath, "--config": &configPath, "--dir": &migrationDir,
+		"--url": &connURL, "--provider": &provider,
+	}}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("migrate status: %w", err)
 	}
 
 	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
@@ -536,56 +438,29 @@ func runStatus(args []string) error {
 
 func runResolve(args []string) error {
 	migrationDir := "migrations"
-	action := ""
-	migrationId := ""
+	var applied, rolledBack string
 	schemaPath := ""
 	configPath := ""
 	connURL := ""
 	provider := ""
 
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--applied":
-			action = "applied"
-			if i+1 < len(args) {
-				migrationId = args[i+1]
-				i++
-			}
-		case "--rolled-back":
-			action = "rolled_back"
-			if i+1 < len(args) {
-				migrationId = args[i+1]
-				i++
-			}
-		case "--dir":
-			if i+1 < len(args) {
-				migrationDir = args[i+1]
-				i++
-			}
-		case "--schema":
-			if i+1 < len(args) {
-				schemaPath = args[i+1]
-				i++
-			}
-		case "--config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		case "--url":
-			if i+1 < len(args) {
-				connURL = args[i+1]
-				i++
-			}
-		case "--provider":
-			if i+1 < len(args) {
-				provider = args[i+1]
-				i++
-			}
-		}
+	flags := dbflags.Flags{Values: map[string]*string{
+		"--schema": &schemaPath, "--config": &configPath, "--dir": &migrationDir,
+		"--url": &connURL, "--provider": &provider,
+		"--applied": &applied, "--rolled-back": &rolledBack,
+	}}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("migrate resolve: %w", err)
+	}
+	if applied != "" && rolledBack != "" {
+		return fmt.Errorf("migrate resolve: choose only one of --applied and --rolled-back")
+	}
+	action, migrationId := "applied", applied
+	if rolledBack != "" {
+		action, migrationId = "rolled_back", rolledBack
 	}
 
-	if action == "" || migrationId == "" {
+	if migrationId == "" {
 		return fmt.Errorf("usage: gco migrate resolve --applied|--rolled-back <migration_id> [--dir <path>] [--url <url>]")
 	}
 

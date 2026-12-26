@@ -934,3 +934,13 @@ func TestFunctionExportPreservesLogicalReferences(t *testing.T) {
 		t.Fatalf("%s\n%v", source, r.Errors)
 	}
 }
+
+func TestRejectMissingIntrospectionPaths(t *testing.T) {
+	for _, args := range [][]string{
+		{"--output", "--url", "secret"}, {"--schema=", "--url", "secret"}, {"--url", "secret", "--out", "review"},
+	} {
+		if err := Run(args); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%q: %v", args, err)
+		}
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/arsfy/gcorm/internal/sqlitelex"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/buildinfo"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/dbflags"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
@@ -174,40 +175,13 @@ func Run(args []string) error {
 	dryRun := false
 	var adopt, adoptTriggers []string
 
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--schema":
-			if i+1 < len(args) {
-				schemaPath = args[i+1]
-				i++
-			}
-		case "--config":
-			if i+1 < len(args) {
-				configPath = args[i+1]
-				i++
-			}
-		case "--url":
-			if i+1 < len(args) {
-				explicitURL = args[i+1]
-				i++
-			}
-		case "--adopt-trigger":
-			if i+1 >= len(args) {
-				return fmt.Errorf("--adopt-trigger requires Model.trigger")
-			}
-			i++
-			adoptTriggers = append(adoptTriggers, args[i])
-		case "--adopt-function":
-			if i+1 >= len(args) {
-				return fmt.Errorf("--adopt-function requires a logical name")
-			}
-			i++
-			adopt = append(adopt, args[i])
-		case "--dry-run":
-			dryRun = true
-		case "--force":
-			force = true
-		}
+	flags := dbflags.Flags{
+		Values:   map[string]*string{"--schema": &schemaPath, "--config": &configPath, "--url": &explicitURL},
+		Switches: map[string]*bool{"--dry-run": &dryRun, "--force": &force},
+		Repeated: map[string]*[]string{"--adopt-function": &adopt, "--adopt-trigger": &adoptTriggers},
+	}
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("db push: %w", err)
 	}
 
 	loaded, err := schemautil.LoadFromConfig(schemaPath, configPath)
@@ -228,7 +202,7 @@ func Run(args []string) error {
 
 	db, err := sql.Open(driverName(provider), dsn)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return fmt.Errorf("open database: invalid %s connection configuration", provider)
 	}
 	defer db.Close()
 
@@ -704,7 +678,7 @@ func withPostgresSearchPath(rawURL string, ds *ir.Datasource) (string, error) {
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("parse postgresql connection URL: invalid syntax")
 	}
 	if u.Scheme == "" {
 		return rawURL, nil
@@ -767,7 +741,7 @@ func normalizeConnectionURL(rawURL, provider string) (string, error) {
 func normalizePostgresURL(rawURL string) (string, error) {
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("parse postgresql connection URL: %w", err)
+		return "", fmt.Errorf("parse postgresql connection URL: invalid syntax")
 	}
 	if parsedURL.Scheme == "" {
 		return rawURL, nil
@@ -799,7 +773,7 @@ func normalizeMySQLURL(rawURL string) (string, error) {
 
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("parse mysql connection URL: %w", err)
+		return "", fmt.Errorf("parse mysql connection URL: invalid syntax")
 	}
 	if parsedURL.Scheme == "" || parsedURL.Scheme != "mysql" {
 		return rawURL, nil
@@ -833,7 +807,7 @@ func normalizeSQLiteURL(rawURL string) (string, error) {
 	case strings.HasPrefix(lower, "sqlite://"):
 		parsedURL, err := url.Parse(rawURL)
 		if err != nil {
-			return "", fmt.Errorf("parse sqlite connection URL: %w", err)
+			return "", fmt.Errorf("parse sqlite connection URL: invalid syntax")
 		}
 		if parsedURL.Host != "" {
 			return filepath.Join(string(filepath.Separator), parsedURL.Host, parsedURL.Path), nil

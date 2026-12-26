@@ -101,8 +101,13 @@ Commands:
     init-sql   Generate full initialization SQL from schema
     dev        Apply migrations in development mode
     deploy     Apply migrations in production mode
+    status     Show migration status
     resolve    Resolve migration state
   db push      Push schema changes directly to database
+    --dry-run                        Preview changes without applying them
+    --force                          Allow destructive changes
+    --adopt-function <Name>          Adopt an equivalent PostgreSQL function
+    --adopt-trigger <Model.trigger>  Adopt an equivalent PostgreSQL trigger
   version      Print version information
   upgrade      Upgrade gco when installed with go install
   help         Show this help message
