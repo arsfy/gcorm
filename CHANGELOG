@@ -30,6 +30,12 @@
 - Database commands reject unknown flags and missing values before connecting.
   Push reports ownership changes and seed actions separately from structural
   changes. `Noop` can be true when initialization work is performed.
+- PostgreSQL Push blocks implicit drops of protected indexes, unsupported
+  checks and external trigger bindings. Introspection leaves unrepresentable
+  indexes external and stops before weakening native key constraints.
+- The compiler reserves internal table names by provider. Generated
+  `UpsertOne` rejects partial and expression-only conflict targets before
+  sending SQL. An independent global key on the same columns still works.
 - PostgreSQL migration deployment pins the history namespace and advisory
   lock through enum and final transaction phases. Generated migrations
   within one second use their manifest creation order.

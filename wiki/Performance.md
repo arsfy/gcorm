@@ -115,18 +115,18 @@ go test -run '^$' -bench '^(BenchmarkInbox|BenchmarkPostgresInboxPush)$' \
 These are medians of three runs on an Apple M1 Pro, darwin/arm64, Go
 1.27.5. The baseline used the same inbox features before the planner
 optimization in `97e69ff`. The second run includes validation and ownership
-hardening through `0ecb6c0`. The figures measure tooling work.
+hardening through `f5ac5c9`. The figures measure tooling work.
 
 | In-memory operation | Earlier time | Later time | Earlier bytes/op | Later bytes/op | Allocations/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Load and compile MapFS | 109.17 µs | 107.95 µs | 135,643 | 137,446 | 827 → 843 |
-| Compare unchanged schemas | 58.80 µs | 33.59 µs | 58,168 | 26,264 | 1,183 → 492 |
-| Plan and render initial DDL | 78.91 µs | 55.68 µs | 125,112 | 81,798 | 1,258 → 902 |
+| Load and compile MapFS | 109.17 µs | 108.04 µs | 135,643 | 131,185 | 827 → 817 |
+| Compare unchanged schemas | 58.80 µs | 34.18 µs | 58,168 | 26,264 | 1,183 → 492 |
+| Plan and render initial DDL | 78.91 µs | 58.15 µs | 125,112 | 81,801 | 1,258 → 902 |
 
 The planner reuses static normalization data and avoids building maps for
-absent objects. The unchanged diff used about 43% less time and 55% fewer
-allocated bytes in this sample. The extra validation added a small amount
-of compiler allocation. Run the benchmarks again on your workload.
+absent objects. The unchanged diff used about 42% less time and 55% fewer
+allocated bytes in this sample. The compiler also reuses field metadata
+for indexes, triggers and constraints. Run the benchmarks again on your workload.
 
 The live cases used PostgreSQL 17.12 in local Docker through a warm
 connection pool. Every iteration includes source compilation and live
@@ -134,9 +134,9 @@ catalog comparisons on an already provisioned database.
 
 | Live operation | Median | Range across runs |
 | --- | ---: | ---: |
-| Dry run | 19.52 ms | 18.88–20.17 ms |
-| Push with no seeds | 22.88 ms | 22.83–23.42 ms |
-| Push with one idempotent seed | 23.26 ms | 23.16–24.09 ms |
+| Dry run | 20.07 ms | 19.13–20.99 ms |
+| Push with no seeds | 25.69 ms | 25.25–26.07 ms |
+| Push with one idempotent seed | 25.03 ms | 23.31–25.96 ms |
 
 The two real Push ranges overlap. This sample cannot isolate the incremental
 seed cost. It also does not estimate cold startup, large-table validation,
@@ -154,20 +154,20 @@ especially SQLite rebuilds and MySQL multi-statement DDL.
 ### Cost for existing projects
 
 The same four-model project in `testdata/full_schema.gcorm` compiles and
-generates clients on both the starting commit `7456bac` and `acff606`.
+generates clients on both the starting commit `7456bac` and `f5ac5c9`.
 On the machine above, six one-second samples per revision alternated
 execution order with `-cpu=1`. These are medians. The compiler measurement
 includes parsing. Client generation starts from a compiled schema.
 
 | Operation | Starting time | Updated time | Bytes/op | Allocations/op |
 | --- | ---: | ---: | ---: | ---: |
-| Compile the original schema | 37.89 µs | 39.42 µs | 40,497 → 42,188 | 224 → 240 |
-| Generate the Go client | 145.59 µs | 151.17 µs | 314,992 → 314,993 | 610 → 610 |
+| Compile the original schema | 37.85 µs | 39.80 µs | 40,497 → 42,316 | 224 → 240 |
+| Generate the Go client | 142.99 µs | 151.00 µs | 314,992 → 314,993 | 610 → 610 |
 
-Both operations took about 4% longer in this small sample. The compiler
-now checks physical index names and ownership across models. The client
-generator checks whether unique indexes can identify a row globally.
-These measurements do not include executing a generated query.
+In this small sample, compilation took 5.1% longer and client generation
+took 5.6% longer. The compiler now checks physical index names and ownership
+across models. The client generator checks whether unique indexes can identify
+a row globally. These measurements exclude execution of generated queries.
 
 A separate synthetic model contains a primary key, 100 mapped integer
 fields, 20 composite unique constraints and 20 conditional unique indexes.
