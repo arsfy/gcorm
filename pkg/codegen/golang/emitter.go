@@ -136,7 +136,8 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 	mm.pgTableQuoted = strconv.Quote(quotePGIdent(mm.tableName))
 	mm.myTableQuoted = strconv.Quote(quoteMySQLIdent(mm.tableName))
 
-	keys := singleColumnKeys(m)
+	keys := make(map[string]bool)
+	collectSingleColumnKeys(m, keys)
 	var singlePKName string
 	if m.PrimaryKey != nil && len(m.PrimaryKey.Fields) == 1 {
 		singlePKName = m.PrimaryKey.Fields[0]
@@ -191,7 +192,7 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 			}
 		}
 		fm.isGenerated = f.ReadOnly()
-		fm.isWritable = !f.ReadOnly()
+		fm.isWritable = !fm.isGenerated
 		fm.isCUID = isCUIDField(f)
 		fm.isUpdatedAt = isUpdatedAtField(f)
 		fm.hasDBDefault = hasDBDefault(f)

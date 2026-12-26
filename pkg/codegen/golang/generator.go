@@ -945,10 +945,9 @@ func isNumericField(f *ir.Field) bool {
 	return false
 }
 
-// singleColumnKeys excludes expression and partial indexes. Their fields
+// collectSingleColumnKeys excludes expression and partial indexes. Their fields
 // cannot identify a row across the entire table.
-func singleColumnKeys(m *ir.Model) map[string]bool {
-	keys := make(map[string]bool)
+func collectSingleColumnKeys(m *ir.Model, keys map[string]bool) {
 	if m.PrimaryKey != nil && len(m.PrimaryKey.Fields) == 1 {
 		keys[m.PrimaryKey.Fields[0]] = true
 	}
@@ -962,7 +961,6 @@ func singleColumnKeys(m *ir.Model) map[string]bool {
 			keys[idx.Fields[0]] = true
 		}
 	}
-	return keys
 }
 
 func globalUniqueIndex(idx *ir.Index) bool {
@@ -1025,7 +1023,8 @@ func upsertIndexGuard(m *ir.Model) string {
 
 // uniqueFields returns fields that are ID or unique.
 func uniqueFields(m *ir.Model) []*ir.Field {
-	keys := singleColumnKeys(m)
+	keys := make(map[string]bool)
+	collectSingleColumnKeys(m, keys)
 	var result []*ir.Field
 	for _, f := range m.ScalarFields() {
 		if f.IsID || f.IsUnique || keys[f.Name] {
