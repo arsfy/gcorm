@@ -184,9 +184,10 @@ func postgresTextArray(values []string) string {
 // physical schema and table name, together with the target model each one
 // corresponds to.
 type postgresCatalog struct {
-	defaultSchema string
-	models        map[string]*ir.Model
-	targets       map[string]*ir.Model
+	defaultSchema    string
+	hasIndexRegistry bool
+	models           map[string]*ir.Model
+	targets          map[string]*ir.Model
 }
 
 func postgresTableKey(schemaName, table string) string {
@@ -229,7 +230,7 @@ func introspectPostgres(ctx context.Context, db sqlRunner, schemaName string) (*
 // unqualified target models resolve. Enum types are read from the default
 // schema, where unqualified CREATE TYPE statements place them.
 func introspectPostgresWithTarget(ctx context.Context, db sqlRunner, defaultSchema string, target *ir.Schema) (*ir.Schema, error) {
-	schema := &ir.Schema{Datasource: &ir.Datasource{Provider: "postgresql", Schema: defaultSchema}}
+	schema := &ir.Schema{Live: true, Datasource: &ir.Datasource{Provider: "postgresql", Schema: defaultSchema}}
 	schemas := postgresIntrospectionSchemas(target, defaultSchema)
 	catalog := &postgresCatalog{defaultSchema: defaultSchema, models: map[string]*ir.Model{}, targets: map[string]*ir.Model{}}
 
@@ -255,6 +256,11 @@ func introspectPostgresWithTarget(ctx context.Context, db sqlRunner, defaultSche
 	}
 	if err := loadPostgresTriggers(ctx, db, schemas, catalog); err != nil {
 		return nil, err
+	}
+	if catalog.hasIndexRegistry {
+		if err := loadIndexRegistry(ctx, db, catalog); err != nil {
+			return nil, err
+		}
 	}
 	matchTruncatedPostgresNames(catalog)
 	adoptDeclaredUniqueIndexes(catalog)
@@ -291,6 +297,9 @@ ORDER BY n.nspname, c.relname`, postgresTextArray(schemas))
 		var t table
 		if err := rows.Scan(&t.schema, &t.name); err != nil {
 			return err
+		}
+		if t.name == indexRegistry && t.schema == catalog.defaultSchema {
+			catalog.hasIndexRegistry = true
 		}
 		if isInternalTable(t.name) {
 			continue
@@ -607,6 +616,7 @@ ORDER BY n.nspname, c.relname, con.conname, keys.ord`, postgresTextArray(schemas
 
 	for _, c := range constraints {
 		if c.kind == "p" {
+			c.model.PrimaryKeyName = c.name
 			c.model.PrimaryKey = &ir.PrimaryKey{Fields: c.columns, IsComposite: len(c.columns) > 1}
 			if len(c.columns) == 1 {
 				if field := findFieldByColumn(c.model, c.columns[0]); field != nil {
@@ -645,11 +655,22 @@ SELECT
     WHEN coll.oid IS NULL OR index_collations.colloid = a.attcollation
       OR (a.attnum IS NULL AND coll.collname = 'default') THEN ''
     ELSE collns.nspname || '.' || coll.collname END ORDER BY keys.ord) AS collations,
-  pg_get_expr(ix.indpred, ix.indrelid) AS predicate
+  pg_get_expr(ix.indpred, ix.indrelid) AS predicate,
+  ARRAY(SELECT DISTINCT col.attname FROM pg_catalog.pg_depend d
+        JOIN pg_catalog.pg_attribute col ON col.attrelid = d.refobjid AND col.attnum = d.refobjsubid
+        WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = ix.indexrelid
+          AND d.refclassid = d.classid AND d.refobjid = ix.indrelid ORDER BY col.attname) AS dependencies,
+  CASE WHEN NOT ix.indisvalid OR NOT ix.indisready THEN 'invalid or incomplete index'
+       WHEN ix.indnatts <> ix.indnkeyatts THEN 'INCLUDE columns'
+       WHEN bool_or(coalesce((to_jsonb(ix)->>'indnullsnotdistinct')::boolean,false)) THEN 'NULLS NOT DISTINCT'
+       WHEN am.amname <> 'btree' THEN 'access method ' || am.amname
+       WHEN i.reloptions IS NOT NULL THEN 'custom storage parameters'
+       ELSE '' END
 FROM pg_catalog.pg_class t
 JOIN pg_catalog.pg_namespace ns ON ns.oid = t.relnamespace
 JOIN pg_catalog.pg_index ix ON t.oid = ix.indrelid
 JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+JOIN pg_catalog.pg_am am ON am.oid=i.relam
 JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS keys(attnum, ord) ON true
 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = keys.attnum
 JOIN LATERAL unnest(ix.indclass) WITH ORDINALITY AS classes(opcoid, ord) ON classes.ord = keys.ord
@@ -663,7 +684,7 @@ WHERE ns.nspname = ANY($1::text[])
   AND NOT t.relispartition
   AND NOT ix.indisprimary
   AND c.oid IS NULL
-GROUP BY ns.nspname, t.relname, i.relname, ix.indisunique, ix.indpred, ix.indrelid, ix.indexrelid
+GROUP BY ns.nspname, t.relname, i.relname, ix.indisunique, ix.indpred, ix.indrelid, ix.indexrelid, ix.indisvalid, ix.indisready, ix.indnatts, ix.indnkeyatts, am.amname, i.reloptions
 ORDER BY ns.nspname, t.relname, i.relname`, postgresTextArray(schemas))
 	if err != nil {
 		return err
@@ -675,7 +696,9 @@ ORDER BY ns.nspname, t.relname, i.relname`, postgresTextArray(schemas))
 		var isUnique bool
 		var columns, columnDefs, columnOptions, opclasses, collations []byte
 		var predicate sql.NullString
-		if err := rows.Scan(&schemaName, &tableName, &indexName, &isUnique, &columns, &columnDefs, &columnOptions, &opclasses, &collations, &predicate); err != nil {
+		var deps []byte
+		var unsupported string
+		if err := rows.Scan(&schemaName, &tableName, &indexName, &isUnique, &columns, &columnDefs, &columnOptions, &opclasses, &collations, &predicate, &deps, &unsupported); err != nil {
 			return err
 		}
 		model := catalog.model(schemaName, tableName)
@@ -684,7 +707,8 @@ ORDER BY ns.nspname, t.relname, i.relname`, postgresTextArray(schemas))
 		}
 		fields := parsePostgresTextArray(string(columns))
 		model.Indexes = append(model.Indexes, &ir.Index{
-			Name:     indexName,
+			Name:             indexName,
+			DependentColumns: parsePostgresTextArray(string(deps)), Unsupported: unsupported,
 			Fields:   fields,
 			Columns:  parsePostgresIndexColumns(fields, parsePostgresTextArray(string(columnDefs)), parsePostgresTextArray(string(columnOptions)), parsePostgresTextArray(string(opclasses)), parsePostgresTextArray(string(collations))),
 			Where:    strings.TrimSpace(predicate.String),
@@ -891,7 +915,7 @@ func adoptDeclaredUniqueIndexes(catalog *postgresCatalog) {
 		kept := live.Indexes[:0]
 		for _, idx := range live.Indexes {
 			columns := strings.Join(idx.Fields, "\x00")
-			if !idx.IsUnique || !declared[columns] || !isPlainPostgresIndex(idx) {
+			if idx.Unsupported != "" || target.ProtectsIndex(idx.Name) || !idx.IsUnique || !declared[columns] || !isPlainPostgresIndex(idx) {
 				kept = append(kept, idx)
 				continue
 			}

@@ -17,16 +17,18 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/formatter"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/dbpush"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
 
 // TableInfo represents a database table discovered during introspection.
 type TableInfo struct {
-	Name     string
-	Schema   string // database schema/namespace
-	Columns  []ColumnInfo
-	Indexes  []IndexInfo
-	FKs      []ForeignKeyInfo
-	Triggers []*ir.Trigger
+	Name             string
+	Schema           string // database schema/namespace
+	Columns          []ColumnInfo
+	Indexes          []IndexInfo
+	FKs              []ForeignKeyInfo
+	Triggers         []*ir.Trigger
+	UnmanagedIndexes []string
 }
 
 // ColumnInfo describes a single database column.
@@ -83,9 +85,16 @@ func Run(args []string) error {
 	dsn := ""
 	provider := ""
 	output := "schema"
+	var schemaPath string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "--schema":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--schema requires a path")
+			}
+			i++
+			schemaPath = args[i]
 		case "--url":
 			if i+1 < len(args) {
 				dsn = args[i+1]
@@ -125,9 +134,23 @@ func Run(args []string) error {
 	if err := db.PingContext(ctx); err != nil {
 		return fmt.Errorf("connect database: %w", err)
 	}
-	schema, err := dbpush.IntrospectDatabase(ctx, db, provider, nil, normalized)
+	var target *ir.Schema
+	if schemaPath != "" {
+		source, err := schemautil.LoadFromConfig(schemaPath, "")
+		if err != nil {
+			return err
+		}
+		target = source.Schema
+		if target.Datasource == nil || target.Datasource.Provider != provider {
+			return fmt.Errorf("--schema provider does not match introspection provider")
+		}
+	}
+	schema, err := dbpush.IntrospectDatabase(ctx, db, provider, target, normalized)
 	if err != nil {
 		return fmt.Errorf("introspect database: %w", err)
+	}
+	if provider == "postgresql" && target == nil {
+		fmt.Fprintln(os.Stderr, "warning: standalone indexes without ownership metadata are exported as managed; use --schema to retain external declarations")
 	}
 	// Record the PostgreSQL schema the tables were actually read from (the
 	// same resolution db push uses), so later pushes target it even when the
@@ -157,13 +180,26 @@ func introspectDriver(provider string) string {
 	return provider
 }
 
+// The unique syntax cannot express non-default per-column options.
+func providerIndexOptionsUnsupported(idx *ir.Index) bool {
+	if !idx.IsUnique {
+		return false
+	}
+	for _, col := range idx.Columns {
+		if col.Sort == "DESC" || col.Nulls == "FIRST" || col.OpClass != "" || col.Collation != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func tablesFromIR(schema *ir.Schema) []TableInfo {
 	if schema == nil {
 		return nil
 	}
 	out := make([]TableInfo, 0, len(schema.Models))
 	for _, model := range schema.Models {
-		t := TableInfo{Name: model.TableName(), Schema: model.Schema, Triggers: model.Triggers}
+		t := TableInfo{Name: model.TableName(), Schema: model.Schema, Triggers: model.Triggers, UnmanagedIndexes: append([]string(nil), model.UnmanagedIndexes...)}
 		pk := map[string]bool{}
 		if model.PrimaryKey != nil {
 			for _, f := range model.PrimaryKey.Fields {
@@ -189,6 +225,13 @@ func tablesFromIR(schema *ir.Schema) []TableInfo {
 			t.Columns = append(t.Columns, c)
 		}
 		for _, idx := range model.Indexes {
+			if model.ProtectsIndex(idx.Name) {
+				continue
+			}
+			if idx.Unsupported != "" || schema.Live && providerIndexOptionsUnsupported(idx) {
+				t.UnmanagedIndexes = append(t.UnmanagedIndexes, idx.Name)
+				continue
+			}
 			info := IndexInfo{Name: idx.Name, Columns: append([]string(nil), idx.Fields...), IsUnique: idx.IsUnique, Where: idx.Where}
 			if len(idx.Columns) > 0 {
 				n := len(idx.Columns)
@@ -344,6 +387,9 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			fmt.Fprintf(&b, "\n  @@id([%s])\n", strings.Join(cols, ", "))
 		}
 
+		for _, name := range t.UnmanagedIndexes {
+			fmt.Fprintf(&b, "\n  @@unmanagedIndex(%q)\n", name)
+		}
 		// Model-level indexes.
 		uniqueCols := make(map[string]bool)
 		for _, col := range t.Columns {

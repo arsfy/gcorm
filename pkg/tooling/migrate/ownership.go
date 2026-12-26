@@ -1,0 +1,130 @@
+package migrate
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/arsfy/gcorm/pkg/schema/ir"
+)
+
+func qualifiedModel(m *ir.Model) string {
+	if m.Schema != "" {
+		return m.Schema + "." + m.TableName()
+	}
+	return m.TableName()
+}
+
+func sameIndexNames(old []string, target *ir.Model) bool {
+	if len(old) != len(target.UnmanagedIndexes) {
+		return false
+	}
+	for _, name := range old {
+		if !target.ProtectsIndex(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkIndexOwnership runs before index comparison, while both live indexes
+// and the target's declaration of ownership are still available.
+func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
+	if target == nil {
+		if len(old.UnmanagedIndexes) > 0 {
+			cs.Err = fmt.Errorf("cannot drop %s with protected index %q; release protection first", qualifiedModel(old), old.UnmanagedIndexes[0])
+		}
+		return
+	}
+	var previous []string
+	if old != nil {
+		previous = old.UnmanagedIndexes
+	}
+	if !slices.Equal(previous, target.UnmanagedIndexes) && !sameIndexNames(previous, target) {
+		cs.OwnershipChanged = true
+	}
+	table := qualifiedModel(target)
+	if old != nil {
+		for _, idx := range old.Indexes {
+			if idx.Unsupported == "" || target.ProtectsIndex(idx.Name) {
+				continue
+			}
+			cs.Warnings = append(cs.Warnings, fmt.Sprintf("preserving %s.%s: %s", table, idx.Name, idx.Unsupported))
+			for _, declared := range target.Indexes {
+				if effectiveIndexName("postgresql", target, declared) == idx.Name {
+					cs.Err = fmt.Errorf("cannot replace index %s.%s: %s", table, idx.Name, idx.Unsupported)
+				}
+			}
+			cs.guardIndexColumns(old, target, idx.Name, idx)
+		}
+	}
+	for _, name := range target.UnmanagedIndexes {
+		for _, m := range []*ir.Model{old, target} {
+			if m == nil {
+				continue
+			}
+			if m.PrimaryKeyName == name || m.PrimaryKey != nil && name == PostgresPrimaryKeyName(m.TableName()) {
+				cs.Err = fmt.Errorf("%s.%s is a primary key and cannot be protected as an index", table, name)
+				return
+			}
+			for _, uc := range mapUniqueConstraints(m) {
+				if uc.Name == name || uc.Name == "" && DefaultUniqueName(m.TableName(), uc.Fields) == name {
+					cs.Err = fmt.Errorf("%s.%s is a unique constraint, not a standalone index", table, name)
+					return
+				}
+			}
+		}
+		for _, idx := range target.Indexes {
+			if effectiveIndexName("postgresql", target, idx) == name {
+				cs.Err = fmt.Errorf("%s.%s cannot be both managed and unmanaged", table, name)
+				return
+			}
+		}
+		var live *ir.Index
+		if old != nil {
+			for _, idx := range old.Indexes {
+				if idx.Name == name {
+					live = idx
+					break
+				}
+			}
+			if live != nil || (!cs.Old.Live && old.ProtectsIndex(name)) {
+				cs.guardIndexColumns(old, target, name, live)
+			}
+		}
+		if live == nil && (cs.Old == nil || cs.Old.Live || !old.ProtectsIndex(name)) {
+			cs.Warnings = append(cs.Warnings, fmt.Sprintf("external index %s.%s is missing; gcorm will not create it", table, name))
+		}
+	}
+}
+
+func (cs *Changeset) guardIndexColumns(old, target *ir.Model, name string, idx *ir.Index) {
+	// Snapshots omit external definitions. Without a catalog dependency list,
+	// conservatively block column removal for expression and predicate indexes.
+	for _, f := range old.ScalarFields() {
+		column := columnName(f)
+		if findColumnInModel(target, column) {
+			continue
+		}
+		if idx != nil {
+			if idx.DependentColumns != nil {
+				if !slices.Contains(idx.DependentColumns, column) {
+					continue
+				}
+			} else if !indexHasExpressions(idx) && strings.TrimSpace(idx.Where) == "" && !slices.Contains(normalizeFieldNames(old, idx.Fields), column) {
+				continue
+			}
+		}
+		cs.Err = fmt.Errorf("cannot drop column %s.%s with protected index %q; release protection first", qualifiedModel(target), column, name)
+		return
+	}
+}
+
+func findColumnInModel(m *ir.Model, col string) bool {
+	for _, f := range m.Fields {
+		if f.Type != ir.FieldKindRelation && columnName(f) == col {
+			return true
+		}
+	}
+	return false
+}

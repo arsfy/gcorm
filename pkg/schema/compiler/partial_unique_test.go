@@ -45,3 +45,12 @@ func TestCompilePartialUnique(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileIndexOwnership(t *testing.T) {
+	for _, attr := range []string{`@@unmanagedIndex("Item_pkey")`, `@@unmanagedIndex("idx_Item_id") @@index([id])`, `@@unmanagedIndex("x") @@unmanagedIndex("x")`, `@@unmanagedIndex("x") @@unique([id],name:"x")`, `@@unmanagedIndex("")`, `@@unmanagedIndex(name:"x")`} {
+		r := CompileFile("bad.gcorm", []byte("model Item { id Int @id\n"+attr+"\n}"))
+		if !strings.Contains(fmt.Sprint(r.Errors), "@@unmanagedIndex") {
+			t.Errorf("%s: %v", attr, r.Errors)
+		}
+	}
+}

@@ -62,7 +62,7 @@ const (
 // UpSteps returns the SQL for database drivers applying an up migration.
 // Callers applying a SQLite rebuild must manage its transaction and PRAGMAs.
 func (g DDLGenerator) UpSteps(cs *Changeset) []DDLStep {
-	if cs == nil {
+	if cs == nil || cs.Err != nil {
 		return nil
 	}
 	var steps []DDLStep
@@ -222,6 +222,9 @@ func (g DDLGenerator) sqliteRebuildTableSQL(table string, cs *Changeset) string 
 
 // GenerateDown produces the best-effort down migration SQL.
 func (g DDLGenerator) GenerateDown(cs *Changeset) string {
+	if cs == nil || cs.Err != nil {
+		return ""
+	}
 	if g.Dialect == "sqlite" && cs != nil && cs.Old != nil && cs.New != nil {
 		reverse := Diff(cs.New, cs.Old)
 		if cs.RebuildsSQLiteTables() || reverse.RebuildsSQLiteTables() {
@@ -1259,6 +1262,9 @@ func (g DDLGenerator) changeToDown(c Change, cs *Changeset) string {
 		}
 		return strings.Join(statements, "\n\n")
 	case CreateTable:
+		if m := findTableModel(cs.New, c.Schema, c.Model); m != nil && len(m.UnmanagedIndexes) > 0 {
+			return "-- REVIEW REQUIRED: release external indexes before dropping this table."
+		}
 		return fmt.Sprintf("DROP TABLE %s;", g.tableRef(c.Schema, c.Model))
 	case DropTable:
 		return fmt.Sprintf("-- WARNING: destructive — cannot recreate %s without original schema", c.Model)
@@ -1268,6 +1274,9 @@ func (g DDLGenerator) changeToDown(c Change, cs *Changeset) string {
 		}
 		return g.scriptSQL(g.setTableSchemaStep(c.Model, c.NewValue, c.OldValue, cs.New, cs.Old))
 	case AddColumn:
+		if m := findTableModel(cs.New, c.Schema, c.Model); m != nil && len(m.UnmanagedIndexes) > 0 {
+			return "-- REVIEW REQUIRED: verify external index dependencies before dropping this column."
+		}
 		return fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s;", g.tableRef(c.Schema, c.Model), g.quoteID(c.Field))
 	case DropColumn:
 		return fmt.Sprintf("-- WARNING: destructive — cannot restore column %s.%s without original definition", c.Model, c.Field)

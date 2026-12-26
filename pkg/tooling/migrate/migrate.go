@@ -146,7 +146,13 @@ func runDiff(args []string) error {
 
 	// Diff.
 	cs := Diff(prevSchema, newSchema)
-	if len(cs.Changes) == 0 {
+	if cs.Err != nil {
+		return cs.Err
+	}
+	for _, w := range cs.Warnings {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	if len(cs.Changes) == 0 && !cs.OwnershipChanged {
 		fmt.Println("No schema changes detected.")
 		return nil
 	}
@@ -274,6 +280,9 @@ func runInitSQL(args []string) error {
 	newSchema := loaded.Schema
 
 	cs := Diff(nil, newSchema)
+	if cs.Err != nil {
+		return cs.Err
+	}
 	dialect := detectDialectFromSchema(newSchema)
 	gen := DDLGenerator{Dialect: dialect, Schema: newSchema}
 	sqlText := strings.TrimRight(gen.GenerateUp(cs), "\n")

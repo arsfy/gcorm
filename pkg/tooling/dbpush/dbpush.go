@@ -40,7 +40,19 @@ type transactionalRunner interface {
 // IntrospectDatabase exposes the live-database reflection used by db push so
 // the introspect CLI and schema push always observe the same database shape.
 func IntrospectDatabase(ctx context.Context, db *sql.DB, provider string, target *ir.Schema, dsn string) (*ir.Schema, error) {
-	return introspectDatabase(ctx, db, provider, target, dsn)
+	live, err := introspectDatabase(ctx, db, provider, target, dsn)
+	if err == nil && provider == "postgresql" && target != nil {
+		for _, m := range live.Models {
+			schema := m.Schema
+			if schema == "" {
+				schema = live.Datasource.Schema
+			}
+			if decl := findPostgresTargetModel(target, live.Datasource.Schema, schema, m.TableName()); decl != nil {
+				m.UnmanagedIndexes = append([]string(nil), decl.UnmanagedIndexes...)
+			}
+		}
+	}
+	return live, err
 }
 
 // NormalizeConnectionURL converts user-facing URLs to database/sql driver DSNs.
@@ -84,6 +96,7 @@ type Result struct {
 	Statements        []string
 	AppliedStatements []string
 	Noop              bool
+	Warnings          []string
 }
 
 // Push compiles embedded .gcorm schema files, compares them to the live
@@ -125,6 +138,7 @@ func Run(args []string) error {
 	configPath := ""
 	explicitURL := ""
 	force := false
+	dryRun := false
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -143,6 +157,8 @@ func Run(args []string) error {
 				explicitURL = args[i+1]
 				i++
 			}
+		case "--dry-run":
+			dryRun = true
 		case "--force":
 			force = true
 		}
@@ -176,11 +192,21 @@ func Run(args []string) error {
 	}
 
 	result, err := pushCompiled(ctx, db, targetSchema, loaded.Hash, dsn, pushOptions{
-		Options: Options{DatabaseURL: explicitURL, AllowDestructive: force},
+		Options: Options{DatabaseURL: explicitURL, AllowDestructive: force, DryRun: dryRun},
 		cli:     true,
 	})
 	if err != nil {
 		return err
+	}
+	for _, w := range result.Warnings {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	if dryRun {
+		fmt.Printf("db push: planned %d change(s).\n", result.ChangeCount)
+		for _, s := range result.Statements {
+			fmt.Println(s)
+		}
+		return nil
 	}
 	if result.Noop {
 		fmt.Printf("db push: schema compiled with %d model(s). No database changes detected.\n", result.ModelCount)
@@ -269,6 +295,9 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 	}
 
 	cs := migrate.Diff(currentSchema, targetSchema)
+	if cs.Err != nil {
+		return nil, cs.Err
+	}
 	if provider == "postgresql" {
 		cs, err = dropEquivalentPostgresIndexRebuilds(ctx, db, tx, cs, targetSchema)
 		if err != nil {
@@ -280,6 +309,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		SchemaHash:  schemaHash,
 		ModelCount:  len(targetSchema.Models),
 		ChangeCount: len(cs.Changes),
+		Warnings:    cs.Warnings,
 	}
 	if committed != nil {
 		result.ChangeCount = committed.ChangeCount
@@ -293,6 +323,11 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		}
 		if err := ensureSchemaPushesTable(ctx, tx, provider); err != nil {
 			return nil, err
+		}
+		if provider == "postgresql" && cs.OwnershipChanged {
+			if err := saveIndexRegistry(ctx, tx, currentSchema, targetSchema, resolveSchemaName(targetSchema, dsn)); err != nil {
+				return nil, err
+			}
 		}
 		if err := insertSchemaPushRecord(ctx, tx, provider, schemaHash, len(targetSchema.Models), result.ChangeCount); err != nil {
 			return nil, err
@@ -372,6 +407,11 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 			return nil, err
 		}
 	}
+	if provider == "postgresql" && cs.OwnershipChanged {
+		if err := saveIndexRegistry(ctx, tx, currentSchema, targetSchema, resolveSchemaName(targetSchema, dsn)); err != nil {
+			return nil, err
+		}
+	}
 	if err := insertSchemaPushRecord(ctx, tx, provider, schemaHash, len(targetSchema.Models), result.ChangeCount); err != nil {
 		return nil, err
 	}
@@ -418,6 +458,7 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 		SchemaHash:  schemaHash,
 		ModelCount:  len(targetSchema.Models),
 		ChangeCount: len(cs.Changes),
+		Warnings:    cs.Warnings,
 	}
 	if len(cs.Changes) == 0 {
 		result.Noop = true
@@ -473,12 +514,16 @@ func planWithoutIntrospection(targetSchema *ir.Schema, schemaHash string) (*Resu
 	}
 
 	cs := migrate.Diff(nil, targetSchema)
+	if cs.Err != nil {
+		return nil, cs.Err
+	}
 	result := &Result{
 		Provider:    provider,
 		SchemaHash:  schemaHash,
 		ModelCount:  len(targetSchema.Models),
 		ChangeCount: len(cs.Changes),
 		Noop:        len(cs.Changes) == 0,
+		Warnings:    cs.Warnings,
 	}
 	if len(cs.Changes) == 0 {
 		return result, nil
@@ -1264,7 +1309,7 @@ func insertSchemaPushRecord(ctx context.Context, runner sqlRunner, provider, sch
 
 func isInternalTable(tableName string) bool {
 	switch tableName {
-	case schemaPushesTable, migrationsTable:
+	case schemaPushesTable, migrationsTable, indexRegistry:
 		return true
 	default:
 		return false

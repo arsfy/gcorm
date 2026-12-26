@@ -64,7 +64,7 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 		switch arg.Name {
 		case "name":
 			literal, ok := arg.Value.(ast.StringLiteral)
-			if !ok || !validTriggerName(literal.Value, provider) {
+			if !ok || !validDatabaseName(literal.Value, provider) {
 				v.addError(pos, "@@trigger name must be a valid, non-empty database identifier string")
 			} else {
 				name = literal.Value
@@ -145,7 +145,7 @@ func (v *validator) validateTriggerColumns(arg ast.AttributeArg, model ast.Model
 	}
 }
 
-func validTriggerName(name, provider string) bool {
+func validDatabaseName(name, provider string) bool {
 	if name == "" || strings.TrimSpace(name) != name || strings.ContainsFunc(name, unicode.IsControl) {
 		return false
 	}

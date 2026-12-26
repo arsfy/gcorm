@@ -466,6 +466,7 @@ func (v *validator) validateModel(m ast.ModelDecl) {
 		}
 	}
 
+	v.validateIndexOwnership(m)
 	hasModelID := false
 	for _, a := range m.Attributes {
 		if a.Name == "id" {
@@ -836,6 +837,8 @@ func (v *validator) validateRelation(a ast.Attribute, f ast.FieldDecl, m ast.Mod
 
 func (v *validator) validateModelAttribute(a ast.Attribute, m ast.ModelDecl, fieldNames map[string]bool) {
 	switch a.Name {
+	case "unmanagedIndex":
+		// Validated alongside managed names.
 	case "trigger":
 		// Validated across the document set because name scope depends on the provider.
 	case "id":
@@ -979,7 +982,7 @@ func hasArgument(a ast.Attribute, name string) bool {
 func (v *validator) validateExpressionIndexName(a ast.Attribute, label string) {
 	if label == "@@unique" && hasArgument(a, "where") {
 		for _, arg := range a.Args {
-			if name, ok := arg.Value.(ast.StringLiteral); arg.Name == "name" && ok && validTriggerName(name.Value, v.provider) {
+			if name, ok := arg.Value.(ast.StringLiteral); arg.Name == "name" && ok && validDatabaseName(name.Value, v.provider) {
 				return
 			}
 		}

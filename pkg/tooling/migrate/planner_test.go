@@ -1801,3 +1801,23 @@ func TestPartialUniqueTransition(t *testing.T) {
 		t.Fatalf("%s\n%s", up, down)
 	}
 }
+
+func TestUnmanagedIndexSnapshot(t *testing.T) {
+	before := &ir.Schema{Models: []*ir.Model{{Name: "Item", Indexes: []*ir.Index{{Name: "owned", Fields: []string{"uid"}}}}}}
+	after, err := credentialFreeSchemaSnapshot(&ir.Schema{Models: []*ir.Model{{Name: "Item", UnmanagedIndexes: []string{"owned"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := DDLGenerator{Schema: after, Dialect: "postgresql"}
+	for _, cs := range []*Changeset{Diff(before, after), Diff(after, before)} {
+		if !cs.OwnershipChanged || cs.Err != nil || len(cs.Changes) != 0 || g.GenerateUp(cs) != "" || g.GenerateDown(cs) != "" {
+			t.Fatalf("%+v", cs)
+		}
+	}
+	if cs := Diff(after, nil); cs.Err == nil || g.GenerateUp(cs) != "" {
+		t.Fatalf("unsafe drop %+v", cs)
+	}
+	if down := g.GenerateDown(Diff(nil, after)); strings.Contains(down, "DROP TABLE") {
+		t.Fatal(down)
+	}
+}

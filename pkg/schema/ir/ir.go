@@ -6,6 +6,7 @@ import "github.com/arsfy/gcorm/pkg/schema/ast"
 
 // Schema is the fully resolved schema graph, the output of the compiler pipeline.
 type Schema struct {
+	Live              bool `json:"-"` // Catalog observations can distinguish missing objects from omitted definitions.
 	Datasource        *Datasource
 	Generators        []*Generator
 	Models            []*Model
@@ -37,12 +38,15 @@ type Generator struct {
 
 // Model holds the resolved definition of a data model.
 type Model struct {
-	Name              string
-	DBName            string // from @@map, defaults to model name
-	Schema            string // from @@schema
-	Fields            []*Field
-	Relations         []*Relation
-	Indexes           []*Index
+	Name             string
+	DBName           string // from @@map, defaults to model name
+	Schema           string // from @@schema
+	Fields           []*Field
+	Relations        []*Relation
+	Indexes          []*Index
+	UnmanagedIndexes []string `json:",omitempty"`
+	PrimaryKeyName   string   `json:"-"` // Catalog name, including custom names.
+
 	Triggers          []*Trigger `json:",omitempty"`
 	PrimaryKey        *PrimaryKey
 	UniqueConstraints []*UniqueConstraint
@@ -67,6 +71,18 @@ type DatabaseTrigger struct {
 	Table string
 	Name  string
 	SQL   string
+}
+
+// ProtectsIndex reports whether this table explicitly delegates the index.
+func (m *Model) ProtectsIndex(name string) bool {
+	if m != nil {
+		for _, n := range m.UnmanagedIndexes {
+			if n == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // TableName returns the database table name (DBName if set, otherwise Name).
@@ -166,12 +182,14 @@ const (
 
 // Index holds a resolved model-level index (@@index or @@unique).
 type Index struct {
-	Name     string
-	Fields   []string
-	Columns  []IndexColumn
-	Where    string
-	IsUnique bool
-	Span     ast.Span
+	Name             string
+	Fields           []string
+	Columns          []IndexColumn
+	Where            string
+	DependentColumns []string `json:"-"` // Live dependencies, including predicates and INCLUDE columns.
+	Unsupported      string   `json:"-"` // Catalog features that a rebuild would lose.
+	IsUnique         bool
+	Span             ast.Span
 }
 
 // IndexColumn holds per-column options for a model-level index.

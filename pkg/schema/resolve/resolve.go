@@ -168,6 +168,8 @@ func (r *resolver) resolveModel(m *ast.ModelDecl) *ir.Model {
 			}
 		case "id":
 			model.PrimaryKey = r.resolveCompositePK(attr)
+		case "unmanagedIndex":
+			model.UnmanagedIndexes = append(model.UnmanagedIndexes, exprToString(attr.Args[0].Value))
 		case "index":
 			model.Indexes = append(model.Indexes, r.resolveIndex(attr, false))
 		case "trigger":

@@ -72,9 +72,13 @@ type Change struct {
 
 // Changeset is an ordered list of changes from old to new schema.
 type Changeset struct {
-	Changes []Change
-	Old     *ir.Schema // Source schema (may be nil for initial migration).
-	New     *ir.Schema // Target schema (may be nil for teardown).
+	// Err prevents SQL generation for plans that cannot preserve an object.
+	Err              error
+	Warnings         []string
+	OwnershipChanged bool
+	Changes          []Change
+	Old              *ir.Schema // Source schema (may be nil for initial migration).
+	New              *ir.Schema // Target schema (may be nil for teardown).
 }
 
 // classifyRollback returns the safety classification for a change type.
@@ -122,12 +126,14 @@ func Diff(old, new *ir.Schema) *Changeset {
 				compareModels(cs, old, new, oldM, newM)
 				break
 			}
+			cs.checkIndexOwnership(nil, newM)
 			cs.add(Change{Type: CreateTable, Model: newM.TableName(), Schema: newM.Schema})
 			createdTables = append(createdTables, name)
 		case inOld && !inNew:
 			if movedFrom[name] {
 				continue
 			}
+			cs.checkIndexOwnership(oldM, nil)
 			cs.add(Change{Type: DropTable, Model: oldM.TableName(), Schema: oldM.Schema})
 		default:
 			compareModels(cs, old, new, oldM, newM)
@@ -339,6 +345,7 @@ func compareModels(cs *Changeset, oldSchema, newSchema *ir.Schema, oldM, newM *i
 	start := len(cs.Changes)
 	tableName := newM.TableName()
 	compareFields(cs, tableName, oldM.ScalarFields(), newM.ScalarFields())
+	cs.checkIndexOwnership(oldM, newM)
 	compareIndexes(cs, tableName, oldSchema, newSchema, oldM, newM)
 	compareUniques(cs, tableName, oldM, newM)
 	comparePrimaryKey(cs, tableName, oldM, newM)
@@ -486,6 +493,14 @@ func compareIndexes(cs *Changeset, model string, oldSchema, newSchema *ir.Schema
 	for _, k := range allKeys {
 		oi, inOld := oldMap[k]
 		ni, inNew := newMap[k]
+		if newM.ProtectsIndex(k) || oi != nil && oi.Unsupported != "" {
+			continue
+		}
+		if !inOld && !oldSchema.Live && oldM.ProtectsIndex(k) {
+			// Offline snapshots cannot prove equivalence to an external definition.
+			cs.Warnings = append(cs.Warnings, "verify external index "+model+"."+k+" with db push before adoption")
+			continue
+		}
 
 		switch {
 		case inNew && !inOld:

@@ -71,13 +71,14 @@ func dropEquivalentPostgresIndexRebuilds(ctx context.Context, db transactionalRu
 		return cs, nil
 	}
 
-	out := &migrate.Changeset{Old: cs.Old, New: cs.New, Changes: make([]migrate.Change, 0, len(cs.Changes))}
+	out := *cs
+	out.Changes = make([]migrate.Change, 0, len(cs.Changes))
 	for i, c := range cs.Changes {
 		if !equivalent[i] {
 			out.Changes = append(out.Changes, c)
 		}
 	}
-	return out, nil
+	return &out, nil
 }
 
 func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLGenerator, cs *migrate.Changeset, schemaName, table string, group []postgresIndexRebuild, equivalent map[int]bool) (err error) {
