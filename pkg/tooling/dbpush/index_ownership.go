@@ -4,8 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 
-	"github.com/arsfy/gcorm/pkg/schema/ir"
+	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
 
 const indexRegistry = "__gco_unmanaged_indexes"
@@ -30,28 +31,28 @@ func loadIndexRegistry(ctx context.Context, db sqlRunner, c *postgresCatalog) er
 	return rows.Err()
 }
 
-func saveIndexRegistry(ctx context.Context, tx *sql.Tx, old, target *ir.Schema, schema string) error {
+func resolvedIndexOwnership(cs *migrate.Changeset, namespace string) []migrate.IndexOwnershipChange {
+	actions := slices.Clone(cs.IndexOwnership)
+	for i := range actions {
+		if actions[i].Schema == "" {
+			actions[i].Schema = namespace
+		}
+	}
+	return actions
+}
+
+func saveIndexRegistry(ctx context.Context, tx *sql.Tx, changes []migrate.IndexOwnershipChange, schema string) error {
 	table := quotePostgresIdent(schema) + "." + indexRegistry
 	if _, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+table+" (ns TEXT NOT NULL,tbl TEXT NOT NULL,idx TEXT NOT NULL,PRIMARY KEY(ns,tbl,idx))"); err != nil {
 		return err
 	}
-	for _, s := range []*ir.Schema{old, target} {
-		for _, m := range s.Models {
-			if len(m.UnmanagedIndexes) == 0 {
-				continue
-			}
-			ns := m.Schema
-			if ns == "" {
-				ns = schema
-			}
-			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE ns=$1 AND tbl=$2", ns, m.TableName()); err != nil {
-				return err
-			}
-			if s == target {
-				if _, err := tx.ExecContext(ctx, "INSERT INTO "+table+" SELECT $1,$2,unnest($3::text[])", ns, m.TableName(), postgresTextArray(m.UnmanagedIndexes)); err != nil {
-					return err
-				}
-			}
+	for _, change := range changes {
+		stmt := "DELETE FROM " + table + " WHERE ns=$1 AND tbl=$2 AND idx=$3"
+		if change.Protected {
+			stmt = "INSERT INTO " + table + " (ns,tbl,idx) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING"
+		}
+		if _, err := tx.ExecContext(ctx, stmt, change.Schema, change.Table, change.Index); err != nil {
+			return fmt.Errorf("index ownership %s: %w", change, err)
 		}
 	}
 	return nil

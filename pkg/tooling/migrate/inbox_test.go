@@ -84,6 +84,12 @@ func TestPostgresMigrationInboxLifecycle(t *testing.T) {
 			t.Fatalf("expected %d migrations, got %d (%v)", expected, len(migrations), err)
 		}
 		id := migrations[len(migrations)-1].ID
+		if expected == 1 {
+			m := migrations[0].Manifest
+			if !m.ReviewRequired || len(m.IndexOwnership) != 1 || m.IndexOwnership[0].String() != "protect "+ns+".notification.by_total" {
+				t.Fatal(m.IndexOwnership)
+			}
+		}
 		source := read(id, "manifest.json")
 		for _, bad := range []string{path, "DATABASE_URL", "VALUES (true, 0)", "revision=17"} {
 			if strings.Contains(source, bad) {

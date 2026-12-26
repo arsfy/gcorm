@@ -15,16 +15,45 @@ func qualifiedModel(m *ir.Model) string {
 	return m.TableName()
 }
 
-func sameIndexNames(old []string, target *ir.Model) bool {
-	if len(old) != len(target.UnmanagedIndexes) {
-		return false
+// IndexOwnershipChange records an explicit handoff separately from structural DDL.
+// An empty Schema refers to the project's default namespace.
+type IndexOwnershipChange struct {
+	Schema    string `json:"schema,omitempty"`
+	Table     string `json:"table"`
+	Index     string `json:"index"`
+	Protected bool   `json:"protected"`
+}
+
+func (change IndexOwnershipChange) String() string {
+	table := change.Table
+	if change.Schema != "" {
+		table = change.Schema + "." + table
 	}
-	for _, name := range old {
-		if !target.ProtectsIndex(name) {
-			return false
+	action := "release"
+	if change.Protected {
+		action = "protect"
+	}
+	return action + " " + table + "." + change.Index
+}
+
+func (cs *Changeset) recordIndexOwnership(old, target *ir.Model) {
+	moved := old != nil && old.Schema != target.Schema
+	if old != nil && !moved && slices.Equal(old.UnmanagedIndexes, target.UnmanagedIndexes) {
+		return
+	}
+	if old != nil {
+		for _, name := range old.UnmanagedIndexes {
+			if moved || !target.ProtectsIndex(name) {
+				cs.IndexOwnership = append(cs.IndexOwnership, IndexOwnershipChange{Schema: old.Schema, Table: old.TableName(), Index: name})
+			}
 		}
 	}
-	return true
+	for _, name := range target.UnmanagedIndexes {
+		if moved || !old.ProtectsIndex(name) {
+			cs.IndexOwnership = append(cs.IndexOwnership, IndexOwnershipChange{Schema: target.Schema, Table: target.TableName(), Index: name, Protected: true})
+		}
+	}
+	cs.OwnershipChanged = len(cs.IndexOwnership) > 0
 }
 
 // checkIndexOwnership runs before index comparison, while both live indexes
@@ -42,16 +71,7 @@ func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
 		}
 		return
 	}
-	var previous []string
-	if old != nil {
-		previous = old.UnmanagedIndexes
-		if len(previous) > 0 && old.Schema != target.Schema {
-			cs.OwnershipChanged = true
-		}
-	}
-	if !slices.Equal(previous, target.UnmanagedIndexes) && !sameIndexNames(previous, target) {
-		cs.OwnershipChanged = true
-	}
+	cs.recordIndexOwnership(old, target)
 	table := qualifiedModel(target)
 	if old != nil {
 		for _, idx := range old.Indexes {

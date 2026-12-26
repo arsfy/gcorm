@@ -89,6 +89,7 @@ type Changeset struct {
 	Seeds            []*ir.Seed // Offline migration DML, separate from structural changes.
 	SeedsChanged     bool
 	OwnershipChanged bool
+	IndexOwnership   []IndexOwnershipChange
 	Changes          []Change
 	Old              *ir.Schema // Source schema (may be nil for initial migration).
 	New              *ir.Schema // Target schema (may be nil for teardown).

@@ -93,18 +93,20 @@ func (opts pushOptions) checkDestructive(risky []string) error {
 
 // Result summarizes a db push operation.
 type Result struct {
-	Provider          string
-	SchemaHash        string
-	ModelCount        int
-	ChangeCount       int
-	Statements        []string
-	AppliedStatements []string
-	Noop              bool
-	Warnings          []string
-	PlannedSeeds      []SeedAction
-	AppliedSeeds      []SeedAction
-	PlannedAdoptions  []string
-	AppliedAdoptions  []string
+	Provider              string
+	SchemaHash            string
+	ModelCount            int
+	ChangeCount           int
+	Statements            []string
+	AppliedStatements     []string
+	Noop                  bool
+	Warnings              []string
+	PlannedSeeds          []SeedAction
+	AppliedSeeds          []SeedAction
+	PlannedAdoptions      []string
+	AppliedAdoptions      []string
+	PlannedIndexOwnership []migrate.IndexOwnershipChange
+	AppliedIndexOwnership []migrate.IndexOwnershipChange
 }
 
 // Push compiles embedded .gcorm schema files, compares them to the live
@@ -225,6 +227,13 @@ func Run(args []string) error {
 		}
 		fmt.Printf("%s seed %s (%s, checksum %s)\n", action, seed.ID, seed.Mode, seed.Checksum)
 	}
+	for _, change := range result.PlannedIndexOwnership {
+		if dryRun {
+			fmt.Println("Planned index ownership change", change)
+		} else {
+			fmt.Println("Applied index ownership change", change)
+		}
+	}
 	for _, name := range result.PlannedAdoptions {
 		if dryRun {
 			fmt.Println("Would adopt", name)
@@ -243,7 +252,7 @@ func Run(args []string) error {
 		return nil
 	}
 	if result.Noop {
-		if len(result.AppliedSeeds) > 0 || len(result.AppliedAdoptions) > 0 {
+		if len(result.AppliedSeeds) > 0 || len(result.AppliedAdoptions) > 0 || len(result.AppliedIndexOwnership) > 0 {
 			fmt.Println("db push: no structural changes.")
 			return nil
 		}
@@ -368,6 +377,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 	}
 	result.Noop = len(cs.Changes) == 0 && committed == nil
 	ns := resolveSchemaName(targetSchema, dsn)
+	result.PlannedIndexOwnership = resolvedIndexOwnership(cs, ns)
 	pending, err := planSeeds(ctx, runner, targetSchema, ns, result)
 	if err != nil {
 		return nil, err
@@ -446,7 +456,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		result.AppliedAdoptions = result.PlannedAdoptions
 	}
 	if provider == "postgresql" && cs.OwnershipChanged {
-		if err := saveIndexRegistry(ctx, tx, currentSchema, targetSchema, resolveSchemaName(targetSchema, dsn)); err != nil {
+		if err := saveIndexRegistry(ctx, tx, result.PlannedIndexOwnership, ns); err != nil {
 			return nil, err
 		}
 	}
@@ -460,6 +470,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		return nil, fmt.Errorf("commit transaction: %w", err)
 	}
 	result.AppliedSeeds = result.PlannedSeeds
+	result.AppliedIndexOwnership = result.PlannedIndexOwnership
 	result.AppliedStatements = append(result.AppliedStatements, stmts...)
 
 	return result, nil
@@ -561,12 +572,13 @@ func planWithoutIntrospection(targetSchema *ir.Schema, schemaHash string) (*Resu
 		return nil, cs.Err
 	}
 	result := &Result{
-		Provider:    provider,
-		SchemaHash:  schemaHash,
-		ModelCount:  len(targetSchema.Models),
-		ChangeCount: len(cs.Changes),
-		Noop:        len(cs.Changes) == 0,
-		Warnings:    cs.Warnings,
+		Provider:              provider,
+		SchemaHash:            schemaHash,
+		ModelCount:            len(targetSchema.Models),
+		ChangeCount:           len(cs.Changes),
+		Noop:                  len(cs.Changes) == 0,
+		Warnings:              cs.Warnings,
+		PlannedIndexOwnership: resolvedIndexOwnership(cs, schemautil.PostgresNamespace(targetSchema)),
 	}
 	if len(cs.Changes) == 0 {
 		return result, nil

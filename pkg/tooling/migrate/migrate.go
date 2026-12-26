@@ -22,16 +22,17 @@ import (
 
 // MigrationManifest describes a single migration.
 type MigrationManifest struct {
-	ID             string         `json:"id"`
-	Description    string         `json:"description"`
-	Checksum       string         `json:"checksum"`
-	CreatedAt      time.Time      `json:"createdAt"`
-	ToolVersion    string         `json:"toolVersion"`
-	DestructiveOps []string       `json:"destructiveOps,omitempty"`
-	ReviewRequired bool           `json:"reviewRequired"`
-	Changes        []ChangeRecord `json:"changes,omitempty"`
-	Models         []string       `json:"models,omitempty"`
-	SchemaSnapshot *ir.Schema     `json:"schemaSnapshot,omitempty"`
+	ID             string                 `json:"id"`
+	Description    string                 `json:"description"`
+	Checksum       string                 `json:"checksum"`
+	CreatedAt      time.Time              `json:"createdAt"`
+	ToolVersion    string                 `json:"toolVersion"`
+	DestructiveOps []string               `json:"destructiveOps,omitempty"`
+	ReviewRequired bool                   `json:"reviewRequired"`
+	Changes        []ChangeRecord         `json:"changes,omitempty"`
+	Models         []string               `json:"models,omitempty"`
+	IndexOwnership []IndexOwnershipChange `json:"indexOwnership,omitempty"`
+	SchemaSnapshot *ir.Schema             `json:"schemaSnapshot,omitempty"`
 }
 
 // ChangeRecord stores a single schema change in the migration manifest.
@@ -167,7 +168,7 @@ func runDiff(args []string) error {
 	// Build manifest with change records.
 	var changeRecords []ChangeRecord
 	var destructiveOps []string
-	reviewRequired := len(cs.Seeds) > 0
+	reviewRequired := len(cs.Seeds) > 0 || cs.OwnershipChanged
 
 	for _, c := range orderedChanges {
 		changeRecords = append(changeRecords, ChangeRecord{
@@ -204,6 +205,7 @@ func runDiff(args []string) error {
 		ReviewRequired: reviewRequired,
 		Changes:        changeRecords,
 		Models:         collectModelNames(newSchema),
+		IndexOwnership: cs.IndexOwnership,
 		SchemaSnapshot: snapshot,
 	}
 
@@ -217,6 +219,9 @@ func runDiff(args []string) error {
 
 	// Print summary.
 	fmt.Printf("Created migration %s with %d change(s):\n", dirName, len(cs.Changes))
+	for _, change := range cs.IndexOwnership {
+		fmt.Printf("  Index ownership %s [REVIEW REQUIRED]\n", change)
+	}
 	for _, s := range cs.Seeds {
 		fmt.Printf("  Seed %s (%s, checksum %s) [REVIEW REQUIRED]\n", s.Name, s.Mode, s.Checksum)
 	}

@@ -54,6 +54,9 @@ func TestPostgresPushUnmanagedIndex(t *testing.T) {
 			t.Fatalf("expected protection: %v", err)
 		}
 	}
+	if r := p.push(managed, false); !r.Noop || len(r.AppliedIndexOwnership) != 1 || r.AppliedIndexOwnership[0].String() != "release "+p.base+".entry.shared" {
+		t.Fatal(r)
+	}
 	p.requireNoop(managed)
 	p.requireNoop(protected)
 	p.check(oid, "SELECT 'shared'::regclass::oid")

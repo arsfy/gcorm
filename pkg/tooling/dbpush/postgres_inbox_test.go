@@ -51,8 +51,11 @@ func TestPostgresPushInboxRoundTrip(t *testing.T) {
 				}
 			}
 			preview := push()
-			if len(preview.AppliedSeeds)+len(preview.AppliedAdoptions) != 0 {
+			if len(preview.AppliedSeeds)+len(preview.AppliedAdoptions)+len(preview.AppliedIndexOwnership) != 0 {
 				t.Fatal(preview)
+			}
+			if len(preview.PlannedIndexOwnership) != 1 || preview.PlannedIndexOwnership[0].String() != "protect "+ns+".notification.by_total" {
+				t.Fatal(preview.PlannedIndexOwnership)
 			}
 			if err := Run(append(args, "--dry-run")); err != nil {
 				t.Fatal(err)
@@ -70,7 +73,7 @@ func TestPostgresPushInboxRoundTrip(t *testing.T) {
 			}
 			opts.DryRun = false
 			result := push()
-			if len(result.AppliedSeeds) != 1 || !slices.Equal(preview.Statements, result.AppliedStatements) || !slices.Equal(preview.PlannedAdoptions, result.AppliedAdoptions) {
+			if len(result.AppliedSeeds) != 1 || !slices.Equal(preview.Statements, result.AppliedStatements) || !slices.Equal(preview.PlannedAdoptions, result.AppliedAdoptions) || !slices.Equal(preview.PlannedIndexOwnership, result.AppliedIndexOwnership) {
 				t.Fatal(preview, result)
 			}
 			if existing {
@@ -93,7 +96,7 @@ func TestPostgresPushInboxRoundTrip(t *testing.T) {
 			opts.AdoptFunctions, opts.AdoptTriggers = nil, nil
 			for range 2 {
 				r := push()
-				if !r.Noop || r.ChangeCount != 0 || len(r.Statements)+len(r.AppliedAdoptions) != 0 || len(r.AppliedSeeds) != 1 {
+				if !r.Noop || r.ChangeCount != 0 || len(r.Statements)+len(r.AppliedAdoptions)+len(r.AppliedIndexOwnership) != 0 || len(r.AppliedSeeds) != 1 {
 					t.Fatal(r)
 				}
 			}
