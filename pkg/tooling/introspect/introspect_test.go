@@ -615,8 +615,22 @@ func TestGenerateSchemaOmitsUnrepresentableIndex(t *testing.T) {
 
 	schema := GenerateSchema("postgresql", tables)
 	want := `// WARNING: index "idx_bad" omitted because its columns could not be represented`
-	if !strings.Contains(schema, want) {
+	if !strings.Contains(schema, want) || !strings.Contains(schema, `@@unmanagedIndex("idx_bad")`) {
 		t.Fatalf("missing warning comment:\n%s", schema)
+	}
+}
+
+func TestGenerateSchemaPreservesCustomUniqueIndexes(t *testing.T) {
+	source := GenerateSchema("postgresql", []TableInfo{{
+		Name: "items", Columns: []ColumnInfo{{Name: "id", DataType: "INT", IsPrimaryKey: true}},
+		Indexes: []IndexInfo{
+			{Name: "custom", Columns: []string{"id"}, IsUnique: true, Sorts: []string{"DESC"}, Where: "id > 0"},
+			{Name: "plain", Columns: []string{"id"}, IsUnique: true, Sorts: []string{"ASC"}, Nulls: []string{"LAST"}, Where: "id < 0"},
+		},
+	}})
+	if !strings.Contains(source, `@@unmanagedIndex("custom")`) || strings.Contains(source, `name: "custom"`) ||
+		!strings.Contains(source, `name: "plain"`) || strings.Count(source, "WARNING:") != 1 {
+		t.Fatal(source)
 	}
 }
 

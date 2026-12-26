@@ -496,14 +496,16 @@ func pascalKeyword(value string) string {
 }
 
 func indexHasColumnOptions(idx IndexInfo) bool {
-	for _, values := range [][]string{idx.Sorts, idx.Nulls, idx.OpClasses, idx.Collations} {
+	nonDefault := func(values []string, defaultValue string) bool {
 		for _, value := range values {
-			if strings.TrimSpace(value) != "" {
+			if value = strings.TrimSpace(value); value != "" && !strings.EqualFold(value, defaultValue) {
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	return nonDefault(idx.Sorts, "ASC") || nonDefault(idx.Nulls, "LAST") ||
+		nonDefault(idx.OpClasses, "") || nonDefault(idx.Collations, "")
 }
 
 // enumsFromIR lists the schema's enums by database names.

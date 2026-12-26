@@ -172,7 +172,11 @@ The command compiles the export and copies the SQL sources it still uses.
 It refuses to overwrite different SQL content. Review `schema.gcorm` and
 all warnings before adopting the export. With no prior project, a bare
 catalog cannot reveal initialization intent. Standalone indexes without
-ownership metadata are treated as managed where representable. Unrecognized
+ownership metadata are treated as managed where representable. PostgreSQL
+indexes with unsupported properties are exported with a warning and an
+external index declaration. Examples include covering indexes with INCLUDE
+columns and unique indexes with non-default ordering, collation or operator
+classes. Push preserves these properties by leaving the index alone. Unrecognized
 functions and native triggers are outside the managed set.
 
 ## Destructive Changes

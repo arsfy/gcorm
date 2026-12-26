@@ -74,6 +74,7 @@ type IndexInfo struct {
 	Nulls       []string
 	OpClasses   []string
 	Collations  []string
+	Unsupported string // Catalog features the schema cannot reproduce.
 }
 
 // ForeignKeyInfo describes a foreign key relationship.
@@ -166,19 +167,6 @@ func introspectDriver(provider string) string {
 	return provider
 }
 
-// The unique syntax cannot express non-default per-column options.
-func providerIndexOptionsUnsupported(idx *ir.Index) bool {
-	if !idx.IsUnique {
-		return false
-	}
-	for _, col := range idx.Columns {
-		if col.Sort == "DESC" || col.Nulls == "FIRST" || col.OpClass != "" || col.Collation != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func tablesFromIR(schema *ir.Schema) []TableInfo {
 	if schema == nil {
 		return nil
@@ -217,8 +205,8 @@ func tablesFromIR(schema *ir.Schema) []TableInfo {
 			if model.ProtectsIndex(idx.Name) {
 				continue
 			}
-			if idx.Unsupported != "" || schema.Live && providerIndexOptionsUnsupported(idx) {
-				t.UnmanagedIndexes = append(t.UnmanagedIndexes, idx.Name)
+			if idx.Unsupported != "" {
+				t.Indexes = append(t.Indexes, IndexInfo{Name: idx.Name, Unsupported: idx.Unsupported})
 				continue
 			}
 			info := IndexInfo{Name: idx.Name, Columns: append([]string(nil), idx.Fields...), IsUnique: idx.IsUnique, Where: idx.Where}
@@ -279,6 +267,15 @@ func GenerateSchema(provider string, tables []TableInfo) string {
 // tables and database enum types.
 func GenerateSchemaWithEnums(provider string, tables []TableInfo, enums []EnumInfo) string {
 	return GenerateSchemaForDatasource(provider, "", tables, enums)
+}
+
+// PostgreSQL can retain a catalog index by name without claiming to know its
+// definition. Other providers have no equivalent schema declaration.
+func writeExternalIndex(b *strings.Builder, provider, name, warning string) {
+	fmt.Fprintf(b, "\n  // WARNING: %s\n", warning)
+	if provider == "postgresql" && name != "" {
+		fmt.Fprintf(b, "  @@unmanagedIndex(%q)\n", name)
+	}
 }
 
 // GenerateSchemaForDatasource is GenerateSchemaWithEnums with the database
@@ -394,7 +391,15 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			}
 		}
 		for _, idx := range t.Indexes {
-			if idx.IsUnique && len(idx.Columns) == 1 && !hasIndexExpressions(idx.Expressions) && !indexHasColumnOptions(idx) && idx.Where == "" && uniqueCols[idx.Columns[0]] {
+			if idx.Unsupported != "" {
+				writeExternalIndex(&b, provider, idx.Name, fmt.Sprintf("index %q cannot be represented (%q)", idx.Name, idx.Unsupported))
+				continue
+			}
+			if idx.IsUnique && indexHasColumnOptions(idx) {
+				writeExternalIndex(&b, provider, idx.Name, fmt.Sprintf("sort/nulls/opclass/collation options of unique index %q are not representable", idx.Name))
+				continue
+			}
+			if idx.IsUnique && len(idx.Columns) == 1 && !hasIndexExpressions(idx.Expressions) && idx.Where == "" && uniqueCols[idx.Columns[0]] {
 				table := t.DBName
 				if table == "" {
 					table = t.Name
@@ -405,7 +410,7 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			}
 			cols := indexSchemaFields(t, idx, names.fields[t.Name])
 			if len(cols) != len(idx.Columns) {
-				fmt.Fprintf(&b, "\n  // WARNING: index %q omitted because its columns could not be represented\n", idx.Name)
+				writeExternalIndex(&b, provider, idx.Name, fmt.Sprintf("index %q omitted because its columns could not be represented", idx.Name))
 				continue
 			}
 			kind := "index"
@@ -421,9 +426,6 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			}
 			if !idx.IsUnique {
 				args = append(args, formatIndexColumnOptions(idx, len(cols))...)
-			} else if indexHasColumnOptions(idx) {
-				// @@unique cannot encode per-column options.
-				fmt.Fprintf(&b, "\n  // WARNING: sort/nulls/opclass/collation options of unique index %q are not representable\n", idx.Name)
 			}
 			if idx.Where != "" {
 				args = append(args, "where: "+formatter.FormatExpression(ast.StringLiteral{Value: idx.Where}))

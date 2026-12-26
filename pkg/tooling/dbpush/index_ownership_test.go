@@ -89,9 +89,17 @@ func TestPostgresPushPreservesUnsupportedIndexes(t *testing.T) {
 	p.push(body, false)
 	p.exec("CREATE INDEX extra ON items(id) INCLUDE(value)")
 	p.exec("CREATE INDEX custom ON items USING hash(value)")
+	p.exec("CREATE UNIQUE INDEX descending ON items(value DESC) WHERE id > 0")
+	p.exec("CREATE UNIQUE INDEX prefixed ON items(value text_pattern_ops)")
+	p.exec(`CREATE UNIQUE INDEX collated ON items(value COLLATE "C") WHERE id > 0`)
 	result := p.push(body, true)
-	if !result.Noop || len(result.Warnings) != 2 {
+	if !result.Noop || len(result.Warnings) != 5 {
 		t.Fatal(result)
 	}
-	p.check("2", "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('extra','custom')")
+	simple := strings.Replace(body, `@@map("items")`, `@@map("items") @@unique([value], name:"descending", where:"id > 0")`, 1)
+	_, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(p.content(simple)), DatabaseURL: p.dsn, AllowDestructive: true})
+	if err == nil || !strings.Contains(err.Error(), "items.descending") {
+		t.Fatal(err)
+	}
+	p.check("5", "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('extra','custom','descending','prefixed','collated')")
 }

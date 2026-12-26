@@ -36,6 +36,9 @@ func TestIntrospectPostgresInboxRoundTrip(t *testing.T) {
 	if _, err := db.Exec("CREATE INDEX by_total ON " + base + "_inbox.notification(total DESC)"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec("CREATE UNIQUE INDEX by_likes ON comment(likes DESC) WHERE likes > 0"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`CREATE FUNCTION external_watch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
 CREATE TRIGGER native_watch BEFORE UPDATE OF likes ON comment FOR EACH ROW EXECUTE FUNCTION external_watch()`); err != nil {
 		t.Fatal(err)
@@ -52,12 +55,12 @@ CREATE TRIGGER native_watch BEFORE UPDATE OF likes ON comment FOR EACH ROW EXECU
 		t.Fatal(err)
 	}
 	src := string(data)
-	for _, want := range []string{`WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_open_book"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function InboxChapter", "sqlFile(\"functions/chapter.sql\")", "function: InboxSourceChange", `args: ["rid"]`, "seed InboxClock", `sqlFile("seeds/inbox_clock.sql")`} {
+	for _, want := range []string{`WARNING: index "by_likes" cannot be represented`, `@@unmanagedIndex("by_likes")`, `WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_open_book"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function InboxChapter", "sqlFile(\"functions/chapter.sql\")", "function: InboxSourceChange", `args: ["rid"]`, "seed InboxClock", `sqlFile("seeds/inbox_clock.sql")`} {
 		if !strings.Contains(src, want) {
 			t.Errorf("missing %s in export\n%s", want, src)
 		}
 	}
-	if strings.Contains(src, "__gco_") || strings.Contains(src, "VALUES (true, 0)") {
+	if strings.Contains(src, `WARNING: index "one_open_book"`) || strings.Contains(src, `name: "by_likes"`) || strings.Contains(src, "__gco_") || strings.Contains(src, "VALUES (true, 0)") {
 		t.Fatal(src)
 	}
 	for name, file := range files {

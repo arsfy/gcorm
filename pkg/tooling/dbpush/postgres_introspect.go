@@ -703,13 +703,23 @@ ORDER BY ns.nspname, t.relname, i.relname`, postgresTextArray(schemas))
 			continue
 		}
 		fields := parsePostgresTextArray(string(columns))
+		cols := parsePostgresIndexColumns(fields, parsePostgresTextArray(string(columnDefs)), parsePostgresTextArray(string(columnOptions)), parsePostgresTextArray(string(opclasses)), parsePostgresTextArray(string(collations)))
+		if isUnique && unsupported == "" {
+			for _, col := range cols {
+				if postgresIndexColumnHasOptions(col) {
+					unsupported = "unique index has non-default ordering, operator class or collation"
+					break
+				}
+			}
+		}
 		model.Indexes = append(model.Indexes, &ir.Index{
 			Name:             indexName,
-			DependentColumns: parsePostgresTextArray(string(deps)), Unsupported: unsupported,
-			Fields:   fields,
-			Columns:  parsePostgresIndexColumns(fields, parsePostgresTextArray(string(columnDefs)), parsePostgresTextArray(string(columnOptions)), parsePostgresTextArray(string(opclasses)), parsePostgresTextArray(string(collations))),
-			Where:    strings.TrimSpace(predicate.String),
-			IsUnique: isUnique,
+			DependentColumns: parsePostgresTextArray(string(deps)),
+			Unsupported:      unsupported,
+			Fields:           fields,
+			Columns:          cols,
+			Where:            strings.TrimSpace(predicate.String),
+			IsUnique:         isUnique,
 		})
 	}
 	return rows.Err()
@@ -981,6 +991,11 @@ func adoptDeclaredUniqueIndexes(catalog *postgresCatalog) {
 	}
 }
 
+func postgresIndexColumnHasOptions(col ir.IndexColumn) bool {
+	return col.OpClass != "" || col.Collation != "" ||
+		(col.Sort != "" && col.Sort != "ASC") || (col.Nulls != "" && col.Nulls != "LAST")
+}
+
 // isPlainPostgresIndex reports whether an index has only plain ascending
 // columns with default options and no predicate, like a unique constraint's.
 func isPlainPostgresIndex(idx *ir.Index) bool {
@@ -988,8 +1003,7 @@ func isPlainPostgresIndex(idx *ir.Index) bool {
 		return false
 	}
 	for _, col := range idx.Columns {
-		if col.Expression != "" || col.OpClass != "" || col.Collation != "" ||
-			(col.Sort != "" && col.Sort != "ASC") || (col.Nulls != "" && col.Nulls != "LAST") {
+		if col.Expression != "" || postgresIndexColumnHasOptions(col) {
 			return false
 		}
 	}
