@@ -2356,7 +2356,7 @@ func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$mo
 	} else {
 		conflictCols, err := {{lower $model.Name}}ConflictColumns(a.client, where)
 		if err != nil { return nil, err }
-		q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
+{{upsertIndexGuard $model}}		q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
 		if len(update) > 0 {
 			q += " UPDATE SET " + updateSQL
 		} else {

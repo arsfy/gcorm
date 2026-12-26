@@ -4268,6 +4268,7 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\t\tif err != nil {")
 	w.line("\t\t\treturn nil, err")
 	w.line("\t\t}")
+	w.str(upsertIndexGuard(mm.model))
 	w.line("\t\twritePair(&qb, \" ON CONFLICT (\", strings.Join(conflictCols, \", \"))")
 	w.line("\t\tif len(update) > 0 {")
 	w.line("\t\t\twritePair(&qb, \") DO UPDATE SET \", updateSQL)")

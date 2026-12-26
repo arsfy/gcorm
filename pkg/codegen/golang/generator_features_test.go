@@ -265,6 +265,36 @@ func TestPartialUniqueSelectors(t *testing.T) {
 	}
 }
 
+func TestPartialUniqueUpsertGuards(t *testing.T) {
+	s := featureSchema("postgresql")
+	m := s.Models[0]
+	for _, field := range m.Fields {
+		if field.Name == "tenant" {
+			field.DBName = `tenant"key`
+		}
+	}
+	m.Indexes = []*ir.Index{
+		{Fields: []string{"tenant", "nickname"}, IsUnique: true, Where: "id > 0"},
+		{Fields: []string{"nickname", "tenant"}, IsUnique: true, Where: "id < 0"},
+		{Fields: []string{"email", "tenant"}, IsUnique: true, Where: "id > 0"},
+		{Fields: []string{"id"}, IsUnique: true, Where: "id > 0"},
+		{Fields: []string{"code"}, IsUnique: true, Where: "id > 0"},
+	}
+	original := clientTmpl
+	defer func() { clientTmpl = original }()
+	for _, tmpl := range []string{original, original + "\n"} {
+		clientTmpl = tmpl
+		files, err := NewGenerator(s, WithModulePath("example.com/gentest/gen")).Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := fileContent(t, files, "client/client.go")
+		if strings.Count(src, "not a global unique key") != 1 || !strings.Contains(src, `slices.Contains(conflictCols, "\"tenant\"\"key\"")`) {
+			t.Fatal("missing or repeated partial key guard")
+		}
+	}
+}
+
 func TestIdentityModeWrites(t *testing.T) {
 	for _, mode := range []string{"Always", "ByDefault"} {
 		schema := featureSchema("postgresql")

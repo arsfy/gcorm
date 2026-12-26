@@ -130,7 +130,9 @@ An explicit high value can leave sequence state behind the imported rows.
 selectors. A partial or expression index alone cannot. For example,
 `@@unique([uid, bid], name: "open", where: "read_at IS NULL")` allows
 multiple rows with the same keys outside the predicate. Use a filtered
-query for those rows. `UpsertOne` cannot infer a partial conflict target.
+query for those rows. `UpsertOne` rejects the columns of a partial or
+expression index as an ordinary conflict target unless the same columns
+also form an independent global key.
 See [the predicate-aware SQL example](Schema-Guide.md#conditional-uniqueness)
 and bind application values as parameters.
 

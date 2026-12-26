@@ -11,7 +11,14 @@ import (
 // for @@schema, defaults/cuid, bulk batching, single-row writes, upserts,
 // where validation, list encoding, aggregates, savepoints and error hooks.
 func TestGeneratedClientFeatureSQLShapes(t *testing.T) {
-	testGeneratedClientFiles(t, featureSchema("postgresql"), map[string]string{
+	schema := featureSchema("postgresql")
+	schema.Models[0].Indexes = []*ir.Index{
+		{IsUnique: true, Fields: []string{"nickname"}, Where: "nickname IS NOT NULL"},
+		{IsUnique: true, Fields: []string{"email"}, Columns: []ir.IndexColumn{{Expression: "lower(email)"}}},
+		// A global key independently covers these same fields in reverse order.
+		{IsUnique: true, Fields: []string{"email", "tenant"}, Where: "nickname IS NOT NULL"},
+	}
+	testGeneratedClientFiles(t, schema, map[string]string{
 		"capture_driver_test.go":      featureCaptureDriverSource,
 		"feature_shapes_test.go":      featureShapesTestSource,
 		"list_codec_internal_test.go": listCodecInternalTestSource,
@@ -381,6 +388,19 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 
 func TestUpsertConflictTargets(t *testing.T) {
 	ctx := context.Background()
+
+	for _, dialect := range []string{"postgresql", "sqlite"} {
+		t.Run(dialect+" partial and expression keys", func(t *testing.T) {
+			c := openFeatureClient(t, dialect)
+			nick := "nick"
+			for _, field := range []query.AccountWhereClause{query.Account.Nickname.Equals(&nick), query.Account.Email.Equals("a@x")} {
+				_, err := c.Account.UpsertOne(ctx, field, []query.AccountSetClause{query.Account.Email.Set("a@x")}, nil)
+				if err == nil || !strings.Contains(err.Error(), "global unique key") || len(captured()) != 0 {
+					t.Fatalf("unexpected conflict target: %v, statements: %v", err, captured())
+				}
+			}
+		})
+	}
 
 	t.Run("compound unique target", func(t *testing.T) {
 		c := openFeatureClient(t, "postgresql")

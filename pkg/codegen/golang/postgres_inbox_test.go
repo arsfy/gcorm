@@ -107,6 +107,19 @@ func TestInboxWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	bid := int64(42)
+	create := []query.NotificationSetClause{query.Notification.Uid.Set(7), query.Notification.Kind.Set("post_reply")}
+	for _, target := range []query.NotificationWhereClause{
+		query.Notification.AND(query.Notification.Uid.Equals(7), query.Notification.Bid.Equals(&bid)),
+		query.Notification.AND(query.Notification.Bid.Equals(&bid), query.Notification.Uid.Equals(7)),
+	} {
+		if _, err := c.Notification.UpsertOne(ctx, target, create, nil); err == nil || !strings.Contains(err.Error(), "global unique key") {
+			t.Fatal(err)
+		}
+	}
+	id := query.Notification.Id.Equals(900)
+	if item, err := c.Notification.UpsertOne(ctx, id, append(create, query.Notification.Id.Set(900)), nil); err != nil || item.Id != 900 {
+		t.Fatal(item, err)
+	}
 	update := query.NotificationCreateInput{Uid: 7, Bid: &bid, Kind: "comic_update"}
 	other := query.NotificationCreateInput{Uid: 7, Bid: &bid, Kind: "post_reply"}
 	if n, err := c.Notification.BulkCreate([]query.NotificationCreateInput{update, other, other}).Do(ctx); err != nil || n != 3 {

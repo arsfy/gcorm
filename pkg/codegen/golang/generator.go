@@ -444,6 +444,7 @@ var (
 		"columnName":        columnName,
 		"isNumeric":         isNumericField,
 		"uniqueFields":      uniqueFields,
+		"upsertIndexGuard":  upsertIndexGuard,
 		"hasRelations":      hasRelationFields,
 		"createInputValues": createInputValues,
 		"scalarColNamesCSV": scalarColNamesCSV,
@@ -957,11 +958,69 @@ func singleColumnKeys(m *ir.Model) map[string]bool {
 		}
 	}
 	for _, idx := range m.Indexes {
-		if idx.IsUnique && idx.Where == "" && len(idx.Fields) == 1 && (len(idx.Columns) == 0 || idx.Columns[0].Expression == "") {
+		if len(idx.Fields) == 1 && globalUniqueIndex(idx) {
 			keys[idx.Fields[0]] = true
 		}
 	}
 	return keys
+}
+
+func globalUniqueIndex(idx *ir.Index) bool {
+	return idx.IsUnique && idx.Where == "" && !slices.ContainsFunc(idx.Columns, func(col ir.IndexColumn) bool {
+		return col.Expression != ""
+	})
+}
+
+// upsertIndexGuard rejects a partial or expression key used as an ordinary
+// ON CONFLICT target. A separate global key on the same columns still works,
+// regardless of column order. Leave unrelated legacy conflict targets alone.
+func upsertIndexGuard(m *ir.Model) string {
+	if !slices.ContainsFunc(m.Indexes, func(idx *ir.Index) bool {
+		return idx.IsUnique && !globalUniqueIndex(idx)
+	}) {
+		return ""
+	}
+	key := func(fields []string) string {
+		names := slices.Clone(fields)
+		slices.Sort(names)
+		return strings.Join(names, "\x00")
+	}
+	covered := make(map[string]bool)
+	columns := make(map[string]string)
+	for _, f := range m.ScalarFields() {
+		columns[f.Name] = quotePGIdent(columnName(f))
+		if f.IsID || f.IsUnique {
+			covered[f.Name] = true
+		}
+	}
+	if m.PrimaryKey != nil {
+		covered[key(m.PrimaryKey.Fields)] = true
+	}
+	for _, uc := range m.UniqueConstraints {
+		covered[key(uc.Fields)] = true
+	}
+	for _, idx := range m.Indexes {
+		if globalUniqueIndex(idx) {
+			covered[key(idx.Fields)] = true
+		}
+	}
+	var b strings.Builder
+	for _, idx := range m.Indexes {
+		if !idx.IsUnique || len(idx.Fields) == 0 {
+			continue
+		}
+		k := key(idx.Fields)
+		if covered[k] {
+			continue
+		}
+		covered[k] = true
+		fmt.Fprintf(&b, "\t\tif len(conflictCols) == %d", len(idx.Fields))
+		for _, field := range idx.Fields {
+			fmt.Fprintf(&b, " && slices.Contains(conflictCols, %q)", columns[field])
+		}
+		fmt.Fprintf(&b, " {\n\t\t\treturn nil, fmt.Errorf(\"%s.UpsertOne: a partial or expression index is not a global unique key\")\n\t\t}\n", m.Name)
+	}
+	return b.String()
 }
 
 // uniqueFields returns fields that are ID or unique.
