@@ -54,7 +54,7 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 		if pg && fieldHasAttr(f, "id") {
 			register(f.Span.Start, sqlname.PrimaryKey(table), false)
 		}
-		if v.provider != "sqlite" && fieldHasAttr(f, "unique") {
+		if v.provider != "sqlite" && fieldHasAttr(f, "unique") && !hasModelUnique(m, f.Name) {
 			col := mappedName(f.Attributes, "map", sqlname.SnakeCase(f.Name))
 			register(f.Span.Start, sqlname.Index(v.provider, table, []string{col}, true), false)
 		}
@@ -113,6 +113,25 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 			register(a.Span.Start, name, false)
 		}
 	}
+}
+
+// Older introspection output uses both @unique and a named @@unique for
+// the same global key. The planner gives the model declaration precedence.
+func hasModelUnique(m ast.ModelDecl, field string) bool {
+	for _, a := range m.Attributes {
+		if a.Name != "unique" || hasArgument(a, "where") || attributeHasIndexExpression(a) {
+			continue
+		}
+		arg, ok := indexFieldsArg(a)
+		arr, valid := arg.Value.(ast.ArrayLiteral)
+		if !ok || !valid || len(arr.Elements) != 1 {
+			continue
+		}
+		if id, ok := arr.Elements[0].(ast.Identifier); ok && id.Name == field {
+			return true
+		}
+	}
+	return false
 }
 
 func mappedName(attrs []ast.Attribute, attr, fallback string) string {

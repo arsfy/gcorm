@@ -61,6 +61,10 @@ func TestCompileIndexOwnership(t *testing.T) {
 func TestCompilePhysicalIndexNames(t *testing.T) {
 	const partial = `@@unique([userId], name:"open", where:"user_id > 0")`
 	for _, tc := range []struct{ provider, attributes, problem string }{
+		{"postgresql", `token String @unique
+ @@unique([token], name:"uq_orders_token")`, ""},
+		{"postgresql", `token String @unique
+ @@unique([token], name:"uq_orders_token", where:"id > 0")`, "duplicate index name"},
 		{"postgresql", partial + ` @@index([id], name:"open")`, "duplicate index name"},
 		{"postgresql", partial + ` @@unique([id], name:"open")`, "duplicate index name"},
 		{"postgresql", partial + ` @@unique([userId], name:"open", where:"user_id < 0")`, "duplicate index name"},

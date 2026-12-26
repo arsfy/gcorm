@@ -20,6 +20,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/tooling/dbpush"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/dbflags"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
+	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
 
 // TableInfo represents a database table discovered during introspection.
@@ -393,8 +394,14 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			}
 		}
 		for _, idx := range t.Indexes {
-			if idx.IsUnique && len(idx.Columns) == 1 && !hasIndexExpressions(idx.Expressions) && !indexHasColumnOptions(idx) && idx.Where == "" && strings.HasPrefix(idx.Name, "sqlite_autoindex_") && uniqueCols[idx.Columns[0]] {
-				continue
+			if idx.IsUnique && len(idx.Columns) == 1 && !hasIndexExpressions(idx.Expressions) && !indexHasColumnOptions(idx) && idx.Where == "" && uniqueCols[idx.Columns[0]] {
+				table := t.DBName
+				if table == "" {
+					table = t.Name
+				}
+				if provider == "sqlite" && strings.HasPrefix(idx.Name, "sqlite_autoindex_") || idx.Name == migrate.DefaultUniqueNameFor(provider, table, idx.Columns) {
+					continue
+				}
 			}
 			cols := indexSchemaFields(t, idx, names.fields[t.Name])
 			if len(cols) != len(idx.Columns) {
