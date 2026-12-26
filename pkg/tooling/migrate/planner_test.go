@@ -1881,3 +1881,18 @@ func TestColumnSnakeCase(t *testing.T) {
 		}
 	}
 }
+
+func TestUnmanagedIndexScopeAndUnsupportedDrop(t *testing.T) {
+	before := &ir.Schema{Live: true, Models: []*ir.Model{{Name: "Item", Schema: "origin", UnmanagedIndexes: []string{"external"}}}}
+	after := &ir.Schema{Models: []*ir.Model{{Name: "Item", Schema: "target", UnmanagedIndexes: []string{"external"}}}}
+	if cs := Diff(before, after); cs.Err != nil || !cs.OwnershipChanged || len(cs.Changes) != 1 || cs.Changes[0].Type != SetTableSchema {
+		t.Fatalf("did not move protected indexes with table: %+v", cs)
+	}
+	before.Models[0].UnmanagedIndexes = nil
+	before.Models[0].Indexes = []*ir.Index{{Name: "custom", Unsupported: "INCLUDE columns"}}
+	cs := Diff(before, nil)
+	g := DDLGenerator{Dialect: "postgresql"}
+	if cs.Err == nil || !strings.Contains(cs.Err.Error(), "custom") || g.GenerateUp(cs) != "" {
+		t.Fatalf("allowed implicit deletion: %+v", cs)
+	}
+}

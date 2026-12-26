@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
@@ -1569,24 +1570,7 @@ func columnName(f *ir.Field) string {
 }
 
 func toSnakeCase(s string) string {
-	// Already-lowercase ASCII column names need no transformation.
-	i := 0
-	for i < len(s) && s[i] < utf8.RuneSelf && (s[i] < 'A' || s[i] > 'Z') {
-		i++
-	}
-	if i == len(s) {
-		return s
-	}
-	var result strings.Builder
-	result.Grow(len(s) + 1)
-	result.WriteString(s[:i])
-	for offset, r := range s[i:] {
-		if unicode.IsUpper(r) && i+offset > 0 {
-			result.WriteByte('_')
-		}
-		result.WriteRune(unicode.ToLower(r))
-	}
-	return result.String()
+	return sqlname.SnakeCase(s)
 }
 
 func coalesceField(values ...*ir.Field) *ir.Field {

@@ -31,6 +31,12 @@ func sameIndexNames(old []string, target *ir.Model) bool {
 // and the target's declaration of ownership are still available.
 func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
 	if target == nil {
+		for _, idx := range old.Indexes {
+			if idx.Unsupported != "" {
+				cs.Err = fmt.Errorf("cannot drop %s with unrepresentable index %q: %s", qualifiedModel(old), idx.Name, idx.Unsupported)
+				return
+			}
+		}
 		if len(old.UnmanagedIndexes) > 0 {
 			cs.Err = fmt.Errorf("cannot drop %s with protected index %q; release protection first", qualifiedModel(old), old.UnmanagedIndexes[0])
 		}
@@ -39,6 +45,9 @@ func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
 	var previous []string
 	if old != nil {
 		previous = old.UnmanagedIndexes
+		if len(previous) > 0 && old.Schema != target.Schema {
+			cs.OwnershipChanged = true
+		}
 	}
 	if !slices.Equal(previous, target.UnmanagedIndexes) && !sameIndexNames(previous, target) {
 		cs.OwnershipChanged = true

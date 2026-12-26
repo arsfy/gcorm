@@ -4,95 +4,124 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 )
 
+type indexKey struct {
+	scope, name string
+}
+
+type indexOwner struct {
+	model    string
+	external bool
+}
+
+// validateIndexOwnership uses physical identifiers because migrations compare
+// indexes by name. Distinct predicates on the same columns must stay distinct.
 func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
-	protected := map[string]bool{}
-	table := m.Name
-	for _, a := range m.Attributes {
-		if a.Name == "map" && len(a.Args) == 1 {
-			if lit, ok := a.Args[0].Value.(ast.StringLiteral); ok {
-				table = lit.Value
+	table := mappedName(m.Attributes, "map", m.Name)
+	scope := mappedName(m.Attributes, "schema", v.datasourceSchema)
+	if scope == "" && len(v.datasourceSchemas) == 1 {
+		scope = v.datasourceSchemas[0]
+	}
+	switch v.provider {
+	case "mysql":
+		scope = table
+	case "sqlite":
+		scope = ""
+	}
+	pg := v.provider == "" || v.provider == "postgresql"
+	register := func(pos ast.Position, name string, external bool) {
+		key := indexKey{scope, name}
+		if !pg {
+			key.name = strings.ToLower(name)
+		}
+		if previous, ok := v.indexNames[key]; ok {
+			switch {
+			case previous.external && external:
+				v.addError(pos, fmt.Sprintf("duplicate @@unmanagedIndex %q (already declared on %s)", name, previous.model))
+			case previous.external || external:
+				v.addError(pos, fmt.Sprintf("@@unmanagedIndex %q conflicts with a managed index or key (%s, %s)", name, previous.model, m.Name))
+			default:
+				v.addError(pos, fmt.Sprintf("duplicate index name %q on %s and %s", name, previous.model, m.Name))
 			}
+			return
 		}
-		if a.Name != "unmanagedIndex" {
-			continue
-		}
-		if v.provider != "" && v.provider != "postgresql" {
-			v.addError(a.Span.Start, "@@unmanagedIndex is only supported by postgresql")
-		}
-		var name string
-		if len(a.Args) == 1 && a.Args[0].Name == "" {
-			if lit, ok := a.Args[0].Value.(ast.StringLiteral); ok {
-				name = lit.Value
-			}
-		}
-		if !validDatabaseName(name, "postgresql") {
-			v.addError(a.Span.Start, "@@unmanagedIndex requires one non-empty index name of at most 63 bytes")
-			continue
-		}
-		if protected[name] {
-			v.addError(a.Span.Start, fmt.Sprintf("duplicate @@unmanagedIndex %q", name))
-		}
-		protected[name] = true
+		v.indexNames[key] = indexOwner{m.Name, external}
 	}
-	if len(protected) == 0 {
-		return
-	}
-	check := func(pos ast.Position, name string) {
-		if protected[name] {
-			v.addError(pos, fmt.Sprintf("@@unmanagedIndex %q conflicts with a managed index or key", name))
-		}
-	}
-	fields := map[string]string{}
 	for _, f := range m.Fields {
-		col := f.Name
-		for _, a := range f.Attributes {
-			if a.Name == "map" && len(a.Args) == 1 {
-				if lit, ok := a.Args[0].Value.(ast.StringLiteral); ok {
-					col = lit.Value
-				}
-			}
+		if pg && fieldHasAttr(f, "id") {
+			register(f.Span.Start, sqlname.PrimaryKey(table), false)
 		}
-		fields[f.Name] = col
-		if fieldHasAttr(f, "id") {
-			check(f.Span.Start, table+"_pkey")
-		}
-		if fieldHasAttr(f, "unique") {
-			check(f.Span.Start, "uq_"+table+"_"+col)
+		if v.provider != "sqlite" && fieldHasAttr(f, "unique") {
+			col := mappedName(f.Attributes, "map", sqlname.SnakeCase(f.Name))
+			register(f.Span.Start, sqlname.Index(v.provider, table, []string{col}, true), false)
 		}
 	}
 	for _, a := range m.Attributes {
-		if a.Name != "index" && a.Name != "unique" && a.Name != "id" {
-			continue
-		}
-		if a.Name == "id" {
-			check(a.Span.Start, table+"_pkey")
-		}
-		var name string
-		for _, arg := range a.Args {
-			if arg.Name == "name" {
-				if lit, ok := arg.Value.(ast.StringLiteral); ok {
+		switch a.Name {
+		case "unmanagedIndex":
+			if !pg {
+				v.addError(a.Span.Start, "@@unmanagedIndex is only supported by postgresql")
+				continue
+			}
+			var name string
+			if len(a.Args) == 1 && a.Args[0].Name == "" {
+				if lit, ok := a.Args[0].Value.(ast.StringLiteral); ok {
 					name = lit.Value
 				}
 			}
-		}
-		if name == "" {
-			prefix := "idx_"
-			if a.Name == "unique" {
-				prefix = "uq_"
+			if !validDatabaseName(name, "postgresql") {
+				v.addError(a.Span.Start, "@@unmanagedIndex requires one non-empty index name of at most 63 bytes")
+				continue
 			}
-			arg, _ := indexFieldsArg(a)
-			arr, _ := arg.Value.(ast.ArrayLiteral)
-			var cols []string
-			for _, elem := range arr.Elements {
-				if id, ok := elem.(ast.Identifier); ok {
-					cols = append(cols, fields[id.Name])
+			register(a.Span.Start, name, true)
+		case "id":
+			if pg {
+				register(a.Span.Start, sqlname.PrimaryKey(table), false)
+			}
+		case "unique", "index":
+			// SQLite assigns its own sqlite_autoindex_* names to table constraints.
+			if v.provider == "sqlite" && a.Name == "unique" && !hasArgument(a, "where") {
+				continue
+			}
+			var name string
+			for _, arg := range a.Args {
+				if arg.Name == "name" {
+					if lit, ok := arg.Value.(ast.StringLiteral); ok {
+						name = lit.Value
+					}
 				}
 			}
-			name = prefix + table + "_" + strings.Join(cols, "_")
+			if name == "" {
+				arg, _ := indexFieldsArg(a)
+				arr, _ := arg.Value.(ast.ArrayLiteral)
+				cols := make([]string, 0, len(arr.Elements))
+				for _, elem := range arr.Elements {
+					if id, ok := elem.(ast.Identifier); ok {
+						for _, f := range m.Fields {
+							if id.Name == f.Name {
+								cols = append(cols, mappedName(f.Attributes, "map", sqlname.SnakeCase(f.Name)))
+								break
+							}
+						}
+					}
+				}
+				name = sqlname.Index(v.provider, table, cols, a.Name == "unique")
+			}
+			register(a.Span.Start, name, false)
 		}
-		check(a.Span.Start, name)
 	}
+}
+
+func mappedName(attrs []ast.Attribute, attr, fallback string) string {
+	for _, a := range attrs {
+		if a.Name == attr && len(a.Args) == 1 {
+			if lit, ok := a.Args[0].Value.(ast.StringLiteral); ok && lit.Value != "" {
+				return lit.Value
+			}
+		}
+	}
+	return fallback
 }

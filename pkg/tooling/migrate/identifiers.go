@@ -1,56 +1,37 @@
 package migrate
 
 import (
-	"crypto/sha1"
-	"encoding/hex"
 	"strings"
-	"unicode/utf8"
 
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
 // MaxIdentifierBytes is PostgreSQL's identifier limit (NAMEDATALEN - 1).
 // MySQL allows 64 characters, so names within this limit fit every dialect.
-const MaxIdentifierBytes = 63
+const MaxIdentifierBytes = sqlname.MaxIdentifierBytes
 
 // LimitIdentifier shortens a generated object name that exceeds
 // MaxIdentifierBytes. Longer names keep a prefix, cut at a UTF-8 boundary,
 // followed by "_" and the first 8 hex digits of the SHA-1 of the full name, so
 // distinct long names stay distinct. Names within the limit are unchanged.
 func LimitIdentifier(name string) string {
-	if len(name) <= MaxIdentifierBytes {
-		return name
-	}
-	sum := sha1.Sum([]byte(name))
-	suffix := "_" + hex.EncodeToString(sum[:])[:8]
-	return clipUTF8(name, MaxIdentifierBytes-len(suffix)) + suffix
+	return sqlname.LimitIdentifier(name)
 }
 
-// clipUTF8 returns the longest prefix of s within limit bytes that does not
-// split a multi-byte UTF-8 sequence.
 func clipUTF8(s string, limit int) string {
-	if len(s) <= limit {
-		return s
-	}
-	for limit > 0 && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit]
+	return sqlname.ClipUTF8(s, limit)
 }
 
 // DefaultIndexName is the generated name of an unnamed @@index (or of an
 // unnamed @@unique index when unique is true).
 func DefaultIndexName(table string, columns []string, unique bool) string {
-	prefix := "idx_"
-	if unique {
-		prefix = "uq_"
-	}
-	return LimitIdentifier(prefix + table + "_" + strings.Join(columns, "_"))
+	return sqlname.Index("postgresql", table, columns, unique)
 }
 
 // DefaultUniqueName is the generated name of an unnamed unique constraint.
 func DefaultUniqueName(table string, columns []string) string {
-	return LimitIdentifier("uq_" + table + "_" + strings.Join(columns, "_"))
+	return sqlname.Index("postgresql", table, columns, true)
 }
 
 // DefaultForeignKeyName is the generated name of an unnamed foreign key.
@@ -58,34 +39,15 @@ func DefaultForeignKeyName(table string, columns []string) string {
 	return LimitIdentifier("fk_" + table + "_" + strings.Join(columns, "_"))
 }
 
-// shortensGeneratedNames reports whether generated names are shortened with
-// LimitIdentifier for provider. Only PostgreSQL truncates long identifiers
-// (silently); MySQL and SQLite keep the full names older versions created,
-// so existing databases keep matching (MySQL rejects over-long names
-// outright, as before). An unknown provider follows PostgreSQL.
-func shortensGeneratedNames(provider string) bool {
-	return provider != "mysql" && provider != "sqlite"
-}
-
 // DefaultIndexNameFor is DefaultIndexName for a provider: MySQL and SQLite
 // keep the full, unshortened name.
 func DefaultIndexNameFor(provider, table string, columns []string, unique bool) string {
-	if shortensGeneratedNames(provider) {
-		return DefaultIndexName(table, columns, unique)
-	}
-	prefix := "idx_"
-	if unique {
-		prefix = "uq_"
-	}
-	return prefix + table + "_" + strings.Join(columns, "_")
+	return sqlname.Index(provider, table, columns, unique)
 }
 
 // DefaultUniqueNameFor is DefaultUniqueName for a provider.
 func DefaultUniqueNameFor(provider, table string, columns []string) string {
-	if shortensGeneratedNames(provider) {
-		return DefaultUniqueName(table, columns)
-	}
-	return "uq_" + table + "_" + strings.Join(columns, "_")
+	return sqlname.Index(provider, table, columns, true)
 }
 
 // DefaultForeignKeyNameFor is DefaultForeignKeyName for a provider. MySQL
@@ -110,7 +72,7 @@ func legacyForeignKeyName(table string, columns []string) string {
 // PostgresPrimaryKeyName is the name PostgreSQL assigns to an unnamed
 // primary key constraint.
 func PostgresPrimaryKeyName(table string) string {
-	return postgresMakeObjectName(table, "", "pkey")
+	return sqlname.PrimaryKey(table)
 }
 
 // PostgresUniqueKeyName is the name PostgreSQL assigns to an unnamed unique

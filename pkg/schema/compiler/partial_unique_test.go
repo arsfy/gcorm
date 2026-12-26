@@ -57,3 +57,43 @@ func TestCompileIndexOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestCompilePhysicalIndexNames(t *testing.T) {
+	const partial = `@@unique([userId], name:"open", where:"user_id > 0")`
+	for _, tc := range []struct{ provider, attributes, problem string }{
+		{"postgresql", partial + ` @@index([id], name:"open")`, "duplicate index name"},
+		{"postgresql", partial + ` @@unique([id], name:"open")`, "duplicate index name"},
+		{"postgresql", partial + ` @@unique([userId], name:"open", where:"user_id < 0")`, "duplicate index name"},
+		{"postgresql", partial + ` @@unique([userId], name:"closed", where:"user_id < 0")`, ""},
+		{"postgresql", `@@unique([userId],name:"open",where:"id>0",expression:"id+1",expressions:["id+2"])`, "duplicate @@unique"},
+		{"postgresql", `@@index([id],name:"a",name:"b")`, "duplicate @@index"},
+		{"postgresql", `@@index([userId, mapped]) @@unmanagedIndex("idx_orders_user_id_amount")`, "conflicts"},
+		{"postgresql", `@@unique([userId]) @@unmanagedIndex("uq_orders_user_id")`, "conflicts"},
+		{"postgresql", `@@unmanagedIndex("open") } model Second {
+ id Int @id
+ @@index([id], name:"open")`, "conflicts"},
+		{"postgresql", partial + ` @@schema("a") } model Second {
+ id Int @id
+ @@schema("b")
+ @@index([id], name:"open")`, ""},
+		{"sqlite", partial + ` } model Second {
+ id Int @id
+ @@index([id], name:"OPEN")`, "duplicate index name"},
+		{"mysql", `@@index([userId], name:"open") } model Second {
+ id Int @id
+ @@index([id], name:"open")`, ""},
+	} {
+		source := fmt.Sprintf(`datasource db { provider=%q url="unused" }
+model Order {
+ id Int @id
+ userId Int
+ mapped Int @map("amount")
+ @@map("orders")
+ %s
+}`, tc.provider, tc.attributes)
+		got := CompileFile("index.gcorm", []byte(source))
+		if got.HasErrors() != (tc.problem != "") || !strings.Contains(fmt.Sprint(got.Errors), tc.problem) {
+			t.Errorf("%s: %s: %v", tc.provider, tc.attributes, got.Errors)
+		}
+	}
+}

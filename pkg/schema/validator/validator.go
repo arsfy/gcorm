@@ -216,7 +216,9 @@ type validator struct {
 	// datasource (provider-specific checks are then skipped).
 	provider string
 	// datasourceSchemas lists the datasource `schemas` values, if set.
+	datasourceSchema  string
 	datasourceSchemas []string
+	indexNames        map[indexKey]indexOwner
 }
 
 func newValidator() *validator {
@@ -226,6 +228,7 @@ func newValidator() *validator {
 		enumNames:  make(map[string]ast.Position),
 		enumValues: make(map[string]map[string]bool),
 		typeKinds:  make(map[string]string),
+		indexNames: make(map[indexKey]indexOwner),
 	}
 }
 
@@ -251,6 +254,10 @@ func (v *validator) collectDatasourceSettings(ds *ast.DocumentSet) {
 				case "provider":
 					if value, ok := entry.Value.(ast.StringLiteral); ok {
 						v.provider = value.Value
+					}
+				case "schema":
+					if value, ok := entry.Value.(ast.StringLiteral); ok {
+						v.datasourceSchema = value.Value
 					}
 				case "schemas":
 					if arr, ok := entry.Value.(ast.ArrayLiteral); ok {
@@ -952,11 +959,14 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 		if key == "" {
 			key = "fields"
 		}
+		if key == "expressions" {
+			key = "expression"
+		}
 		if seenArgs[key] {
 			v.addError(arg.Span.Start, fmt.Sprintf("duplicate %s argument %q", label, key))
 		}
 		seenArgs[key] = true
-		isUniqueExpression := label == "@@unique" && (key == "expression" || key == "expressions")
+		isUniqueExpression := label == "@@unique" && key == "expression"
 		if label == "@@unique" && key == "where" {
 			where, ok := arg.Value.(ast.StringLiteral)
 			if !ok || strings.TrimSpace(where.Value) == "" || strings.ContainsRune(where.Value, 0) {
@@ -1095,7 +1105,19 @@ func indexFieldsArg(a ast.Attribute) (ast.AttributeArg, bool) {
 }
 
 func (v *validator) validateIndexOptions(a ast.Attribute, fieldCount int) {
+	seen := make(map[string]bool)
 	for _, arg := range a.Args {
+		key := arg.Name
+		switch key {
+		case "":
+			key = "fields"
+		case "expressions":
+			key = "expression"
+		}
+		if seen[key] && (key == "fields" || key == "expression" || key == "name" || key == "where") {
+			v.addError(arg.Span.Start, fmt.Sprintf("duplicate @@index argument %q", key))
+		}
+		seen[key] = true
 		switch arg.Name {
 		case "", "fields":
 			continue
