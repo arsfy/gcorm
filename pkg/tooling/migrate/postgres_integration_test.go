@@ -547,3 +547,24 @@ model Item {
 		t.Fatalf("reverted location = %q, want %q", got, want)
 	}
 }
+
+func TestPostgresMigrationURLSchema(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	u, err := url.Parse(p.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Del("search_path")
+	q.Set("schema", p.base)
+	u.RawQuery = q.Encode()
+	conn, provider, err := openMigrateDB("", u.String())
+	if err != nil || provider != "postgresql" {
+		t.Fatal(provider, err)
+	}
+	defer conn.Close()
+	var name string
+	if err := conn.QueryRowContext(t.Context(), "SELECT current_schema()").Scan(&name); err != nil || name != p.base {
+		t.Fatalf("schema option resolved to %q: %v", name, err)
+	}
+}

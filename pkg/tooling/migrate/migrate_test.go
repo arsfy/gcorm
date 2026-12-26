@@ -813,3 +813,22 @@ func TestRejectUnsafeMigrationFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestDeploymentRejectsIncompleteSourcesAndWrongProvider(t *testing.T) {
+	root := writeTestSchema(t, testSchemaGCO+`
+seed Initial {
+ mode=Once
+ source=sqlFile("missing.sql")
+}
+`)
+	if err := Run([]string{"deploy", "--dir", t.TempDir(), "--schema", root}); err == nil || !strings.Contains(err.Error(), "missing.sql") {
+		t.Fatalf("missing source downgraded to offline mode: %v", err)
+	}
+	if _, _, ok, err := resolveMigrateConnection("file:sample.db", "sqlite", root, ""); err != nil || !ok {
+		t.Fatal("explicit deployment URL should not require original SQL files")
+	}
+	local := localMigration{ID: "example", Manifest: MigrationManifest{SchemaSnapshot: &ir.Schema{Datasource: &ir.Datasource{Provider: "postgresql"}}}}
+	if _, err := openMigrationSession(t.Context(), nil, "sqlite", []localMigration{local}); err == nil || !strings.Contains(err.Error(), "targets postgresql") {
+		t.Fatalf("provider mismatch: %v", err)
+	}
+}

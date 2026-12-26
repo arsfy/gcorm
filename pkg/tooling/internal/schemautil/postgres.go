@@ -4,10 +4,33 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
+
+// PostgresURL maps the schema convenience option to pgx's search_path.
+// A connection's explicit search_path takes precedence over the alias.
+func PostgresURL(raw string) (*url.URL, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse postgresql connection URL: invalid syntax")
+	}
+	if parsed.Scheme == "" {
+		return parsed, nil
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("parse postgresql connection URL: invalid query options")
+	}
+	if schema := strings.TrimSpace(query.Get("schema")); schema != "" && strings.TrimSpace(query.Get("search_path")) == "" {
+		query.Set("search_path", schema)
+	}
+	query.Del("schema")
+	parsed.RawQuery = query.Encode()
+	return parsed, nil
+}
 
 // PostgresNamespace is the default schema set by the project, if any.
 func PostgresNamespace(schema *ir.Schema) string {

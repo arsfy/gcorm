@@ -751,21 +751,14 @@ func normalizeConnectionURL(rawURL, provider string) (string, error) {
 }
 
 func normalizePostgresURL(rawURL string) (string, error) {
-	parsedURL, err := url.Parse(rawURL)
+	parsedURL, err := schemautil.PostgresURL(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("parse postgresql connection URL: invalid syntax")
+		return "", err
 	}
 	if parsedURL.Scheme == "" {
 		return rawURL, nil
 	}
-
 	query := parsedURL.Query()
-	if schemaName := strings.TrimSpace(query.Get("schema")); schemaName != "" {
-		query.Del("schema")
-		if strings.TrimSpace(query.Get("search_path")) == "" {
-			query.Set("search_path", schemaName)
-		}
-	}
 	if strings.TrimSpace(query.Get("sslmode")) == "" && isLocalPostgresHost(parsedURL.Hostname()) {
 		query.Set("sslmode", "disable")
 	}

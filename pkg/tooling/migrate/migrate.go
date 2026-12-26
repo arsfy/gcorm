@@ -321,7 +321,10 @@ func runDev(args []string) error {
 		return err
 	}
 
-	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	resolvedURL, resolvedProvider, ok, err := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		fmt.Println("No database URL configured; generated migration without applying.")
 		return nil
@@ -363,7 +366,10 @@ func runDeploy(args []string) error {
 		return err
 	}
 
-	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	resolvedURL, resolvedProvider, ok, err := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if err != nil {
+		return err
+	}
 	if ok {
 		db, dialect, err := openMigrateDB(resolvedProvider, resolvedURL)
 		if err != nil {
@@ -421,7 +427,10 @@ func runStatus(args []string) error {
 		return fmt.Errorf("migrate status: %w", err)
 	}
 
-	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	resolvedURL, resolvedProvider, ok, err := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return fmt.Errorf("migrate status requires a database connection (--url or schema datasource)")
 	}
@@ -478,7 +487,10 @@ func runResolve(args []string) error {
 		return fmt.Errorf("migration %q not found in %s", migrationId, migrationDir)
 	}
 
-	resolvedURL, resolvedProvider, ok := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	resolvedURL, resolvedProvider, ok, err := resolveMigrateConnection(connURL, provider, schemaPath, configPath)
+	if err != nil {
+		return err
+	}
 	if ok {
 		db, dialect, err := openMigrateDB(resolvedProvider, resolvedURL)
 		if err != nil {

@@ -58,7 +58,12 @@ func openTestMySQLMigrationDB(t *testing.T) (*sql.DB, string, string) {
 }
 
 func TestMySQLMigrateDeployStatusAndURINormalization(t *testing.T) {
-	db, _, mysqlURI := openTestMySQLMigrationDB(t)
+	db, dsn, mysqlURI := openTestMySQLMigrationDB(t)
+	native, provider, err := openMigrateDB("", dsn)
+	if err != nil || provider != "mysql" {
+		t.Fatalf("detect MySQL DSN: %s %v", provider, err)
+	}
+	defer native.Close()
 
 	// Verify openMigrateDB normalizes mysql:// URI properly.
 	uriDB, dialect, err := openMigrateDB("mysql", mysqlURI)

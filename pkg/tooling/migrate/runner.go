@@ -561,7 +561,7 @@ func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 		switch {
 		case strings.HasPrefix(connURL, "postgres://"), strings.HasPrefix(connURL, "postgresql://"):
 			p = "postgresql"
-		case strings.HasPrefix(connURL, "mysql://"):
+		case strings.HasPrefix(connURL, "mysql://"), strings.Contains(connURL, "@tcp("), strings.Contains(connURL, "@unix("):
 			p = "mysql"
 		case strings.HasPrefix(connURL, "file:"), strings.HasPrefix(connURL, "sqlite:"):
 			p = "sqlite"
@@ -575,6 +575,13 @@ func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 	case "postgresql", "postgres":
 		p = "postgresql"
 		driverName = "pgx"
+		if strings.HasPrefix(connURL, "postgres://") || strings.HasPrefix(connURL, "postgresql://") {
+			parsed, err := schemautil.PostgresURL(connURL)
+			if err != nil {
+				return nil, "", err
+			}
+			dsn = parsed.String()
+		}
 	case "mysql":
 		driverName = "mysql"
 		normalized, err := normalizeMySQLMigrateURL(dsn)
@@ -599,15 +606,18 @@ func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 	return db, p, nil
 }
 
-// resolveMigrateConnection resolves (url, provider, ok) from explicit flags,
+// resolveMigrateConnection resolves a URL and provider from explicit flags,
 // schema datasource, or config. Returns ok=false when no database URL is configured.
-func resolveMigrateConnection(explicitURL, explicitProvider, schemaPath, configPath string) (string, string, bool) {
+func resolveMigrateConnection(explicitURL, explicitProvider, schemaPath, configPath string) (string, string, bool, error) {
 	if explicitURL != "" {
-		return explicitURL, explicitProvider, true
+		return explicitURL, explicitProvider, true, nil
 	}
 	loaded, err := schemautil.LoadFromConfig(schemaPath, configPath)
+	if err != nil && (schemaPath != "" || configPath != "") {
+		return "", "", false, err
+	}
 	if err != nil || loaded == nil || loaded.Schema == nil || loaded.Schema.Datasource == nil {
-		return "", "", false
+		return "", "", false, nil
 	}
 	ds := loaded.Schema.Datasource
 	provider := explicitProvider
@@ -616,12 +626,12 @@ func resolveMigrateConnection(explicitURL, explicitProvider, schemaPath, configP
 	}
 	if ds.EnvVar != "" {
 		if v := os.Getenv(ds.EnvVar); v != "" {
-			return v, provider, true
+			return v, provider, true, nil
 		}
-		return "", provider, false
+		return "", provider, false, nil
 	}
 	if ds.URL != "" {
-		return ds.URL, provider, true
+		return ds.URL, provider, true, nil
 	}
-	return "", provider, false
+	return "", provider, false, nil
 }

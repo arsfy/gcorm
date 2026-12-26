@@ -26,6 +26,11 @@ type migrationSession struct {
 // Keep history operations on the same connection and in the same default
 // namespace as the migration DDL, even if the source tree is no longer present.
 func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, locals []localMigration) (*migrationSession, error) {
+	for _, m := range locals {
+		if provider := schemaProvider(m.Manifest.SchemaSnapshot); provider != "" && provider != dialect {
+			return nil, fmt.Errorf("migration %s targets %s, connection uses %s", m.ID, provider, dialect)
+		}
+	}
 	s := &migrationSession{migrationRunner: db, close: func() {}}
 	if dialect == "postgresql" {
 		var ns string
