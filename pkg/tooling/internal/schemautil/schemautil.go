@@ -12,9 +12,8 @@ import (
 	"strings"
 
 	"github.com/arsfy/gcorm/internal/config"
-	"github.com/arsfy/gcorm/pkg/schema/compiler"
+	"github.com/arsfy/gcorm/internal/schemasource"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
-	"github.com/arsfy/gcorm/pkg/schema/parser"
 )
 
 // LoadedSchema is a compiled schema plus a deterministic hash of its source files.
@@ -53,15 +52,7 @@ func LoadFromConfig(schemaPath, configPath string) (*LoadedSchema, error) {
 		return nil, fmt.Errorf("no .gcorm schema files found in %v", roots)
 	}
 
-	fileContents := make(map[string][]byte, len(files))
-	for _, f := range files {
-		data, readErr := os.ReadFile(f)
-		if readErr != nil {
-			return nil, fmt.Errorf("read %s: %w", f, readErr)
-		}
-		fileContents[f] = data
-	}
-	return compileFiles(fileContents, "parse error")
+	return loaded(schemasource.Disk(roots, files))
 }
 
 // LoadFS discovers, reads, parses, and compiles schema files from an fs.FS.
@@ -78,15 +69,7 @@ func LoadFS(schemaFS fs.FS, schemaRoot string) (*LoadedSchema, error) {
 		return nil, fmt.Errorf("no .gcorm schema files found in %s", root)
 	}
 
-	fileContents := make(map[string][]byte, len(files))
-	for _, f := range files {
-		data, readErr := fs.ReadFile(schemaFS, f)
-		if readErr != nil {
-			return nil, fmt.Errorf("read %s: %w", f, readErr)
-		}
-		fileContents[f] = data
-	}
-	return compileFiles(fileContents, "parse error")
+	return loaded(schemasource.FS(schemaFS, schemaRoot, files))
 }
 
 // DiscoverFilesFS finds .gcorm files under schemaRoot in an fs.FS.
@@ -128,20 +111,11 @@ func DiscoverFilesFS(schemaFS fs.FS, schemaRoot string) ([]string, error) {
 	return files, nil
 }
 
-func compileFiles(fileContents map[string][]byte, parsePrefix string) (*LoadedSchema, error) {
-	ds, parseErr := parser.ParseMulti(fileContents)
-	if parseErr != nil {
-		return nil, fmt.Errorf("%s: %w", parsePrefix, parseErr)
+func loaded(project *schemasource.Project, err error) (*LoadedSchema, error) {
+	if err != nil {
+		return nil, err
 	}
-
-	result := compiler.Compile(ds)
-	if len(result.Errors) > 0 {
-		return nil, fmt.Errorf("schema compilation failed with %d error(s)", len(result.Errors))
-	}
-	if result.Schema == nil {
-		return nil, fmt.Errorf("no schema produced")
-	}
-	return &LoadedSchema{Schema: result.Schema, Hash: HashFiles(fileContents)}, nil
+	return &LoadedSchema{Schema: project.Schema, Hash: HashFiles(project.Inputs)}, nil
 }
 
 // HashFiles returns a deterministic SHA-256 hash of schema filenames and contents.

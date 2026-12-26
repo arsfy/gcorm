@@ -190,8 +190,9 @@ type Expression interface {
 
 // StringLiteral represents a quoted string value, e.g. "hello".
 type StringLiteral struct {
-	Value string // The string content without surrounding quotes.
-	Span  Span
+	Source string // Logical source path of resolved sqlFile input, empty for literals.
+	Value  string // The string content without surrounding quotes.
+	Span   Span
 }
 
 func (StringLiteral) expressionNode()  {}

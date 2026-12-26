@@ -197,6 +197,9 @@ func (r *resolver) resolveModel(m *ast.ModelDecl) *ir.Model {
 					trigger.Columns = exprToStringSlice(arg.Value)
 				case "body":
 					trigger.Body = strings.TrimSpace(exprToString(arg.Value))
+					if literal, ok := arg.Value.(ast.StringLiteral); ok {
+						trigger.Source = literal.Source
+					}
 				}
 			}
 			model.Triggers = append(model.Triggers, trigger)

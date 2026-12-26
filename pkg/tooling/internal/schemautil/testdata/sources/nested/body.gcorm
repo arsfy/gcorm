@@ -1,0 +1,11 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Item {
+  id Int @id
+
+  @@trigger(name: "before_item", timing: Before, event: Insert, body: sqlFile("sql/body.sql"))
+  @@trigger(name: "update_item", timing: Before, event: Update, body: sqlFile("sql/body.sql"))
+}

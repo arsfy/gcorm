@@ -9,9 +9,8 @@ import (
 	"strings"
 
 	"github.com/arsfy/gcorm/internal/config"
+	"github.com/arsfy/gcorm/internal/schemasource"
 	"github.com/arsfy/gcorm/internal/upgrade"
-	"github.com/arsfy/gcorm/pkg/schema/compiler"
-	"github.com/arsfy/gcorm/pkg/schema/parser"
 	"github.com/arsfy/gcorm/pkg/tooling/dbpush"
 	gcofmt "github.com/arsfy/gcorm/pkg/tooling/fmt"
 	"github.com/arsfy/gcorm/pkg/tooling/generate"
@@ -197,35 +196,9 @@ func runValidate(args []string) error {
 		return fmt.Errorf("no .gcorm schema files found in %v", roots)
 	}
 
-	// Parse all schema files.
-	fileContents := make(map[string][]byte)
-	for _, f := range files {
-		data, readErr := os.ReadFile(f)
-		if readErr != nil {
-			return fmt.Errorf("read %s: %w", f, readErr)
-		}
-		fileContents[f] = data
-	}
-
-	ds, parseErr := parser.ParseMulti(fileContents)
-	if parseErr != nil {
-		return fmt.Errorf("parse error: %w", parseErr)
-	}
-
-	// Compile and validate.
-	result := compiler.Compile(ds)
-	if len(result.Errors) > 0 {
-		for _, e := range result.Errors {
-			fmt.Fprintf(os.Stderr, "  %v\n", e)
-		}
-		return fmt.Errorf("schema compilation failed with %d error(s)", len(result.Errors))
-	}
-
-	if result.Validation != nil && result.Validation.HasErrors() {
-		for _, e := range result.Validation.Errors {
-			fmt.Fprintf(os.Stderr, "  %v\n", e)
-		}
-		return fmt.Errorf("schema validation failed with %d error(s)", len(result.Validation.Errors))
+	_, err = schemasource.Disk(roots, files)
+	if err != nil {
+		return err
 	}
 
 	fmt.Printf("Validated %d schema file(s) successfully.\n", len(files))

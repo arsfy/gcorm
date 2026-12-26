@@ -86,6 +86,9 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 			v.validateTriggerColumns(arg, model, modelNames)
 		case "body":
 			literal, ok := arg.Value.(ast.StringLiteral)
+			if literal.Source != "" && provider != "postgresql" {
+				v.addError(pos, "sqlFile is only supported by postgresql")
+			}
 			if !ok || strings.TrimSpace(literal.Value) == "" || strings.ContainsRune(literal.Value, 0) {
 				v.addError(pos, "@@trigger body must be a non-empty SQL string without NUL bytes")
 			}

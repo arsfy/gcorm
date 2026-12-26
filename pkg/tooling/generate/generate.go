@@ -9,10 +9,9 @@ import (
 	"strings"
 
 	"github.com/arsfy/gcorm/internal/config"
+	"github.com/arsfy/gcorm/internal/schemasource"
 	"github.com/arsfy/gcorm/pkg/codegen/golang"
-	"github.com/arsfy/gcorm/pkg/schema/compiler"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
-	"github.com/arsfy/gcorm/pkg/schema/parser"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -122,35 +121,9 @@ func Run(args []string) error {
 
 	fmt.Printf("Found %d schema file(s)\n", len(files))
 
-	// Parse all files.
-	fileContents := make(map[string][]byte)
-	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", f, err)
-		}
-		fileContents[f] = data
-	}
-
-	ds, err := parser.ParseMulti(fileContents)
+	result, err := schemasource.Disk(roots, files)
 	if err != nil {
-		return fmt.Errorf("parse schema: %w", err)
-	}
-
-	// Compile.
-	result := compiler.Compile(ds)
-	if len(result.Errors) > 0 {
-		for _, e := range result.Errors {
-			fmt.Fprintf(os.Stderr, "  %v\n", e)
-		}
-		return fmt.Errorf("schema compilation failed with %d error(s)", len(result.Errors))
-	}
-
-	if result.Validation != nil && result.Validation.HasErrors() {
-		for _, e := range result.Validation.Errors {
-			fmt.Fprintf(os.Stderr, "  %v\n", e)
-		}
-		return fmt.Errorf("schema validation failed with %d error(s)", len(result.Validation.Errors))
+		return err
 	}
 
 	if outputOverride != "" {

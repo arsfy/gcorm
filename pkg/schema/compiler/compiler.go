@@ -23,7 +23,9 @@ func (r *CompileResult) HasErrors() bool {
 }
 
 // Compile runs the full compilation pipeline: validate → resolve → annotate.
-func Compile(ds *ast.DocumentSet) *CompileResult {
+func Compile(ds *ast.DocumentSet) *CompileResult { return CompileWithSQL(ds, nil) }
+
+func compile(ds *ast.DocumentSet) *CompileResult {
 	result := &CompileResult{}
 
 	// Step 1: structural validation.

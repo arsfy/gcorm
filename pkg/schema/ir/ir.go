@@ -71,6 +71,7 @@ type Trigger struct {
 	// (UPDATE OF ...). Schemas hold field names; introspection holds column
 	// names. Empty means any column.
 	Columns          []string `json:",omitempty"`
+	Source           string   `json:",omitempty"`
 	Body             string   // Provider-specific SQL.
 	NeedsReplacement bool     `json:"-"` // Live catalog behavior differs from the declaration.
 }
