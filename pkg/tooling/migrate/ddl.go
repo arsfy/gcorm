@@ -94,10 +94,14 @@ func (g DDLGenerator) UpSteps(cs *Changeset) []DDLStep {
 			steps = append(steps, g.functionSteps(c, false)...)
 			continue
 		case AddTrigger:
+			if c.Trigger != nil && c.Trigger.Function != "" && !registryReady {
+				steps = append(steps, g.registryDDL())
+				registryReady = true
+			}
 			steps = append(steps, g.createTriggerSteps(c.Schema, c.Model, c.Trigger)...)
 			continue
 		case DropTrigger:
-			steps = append(steps, DDLStep{SQL: g.dropTriggerSQL(c.Schema, c.Model, c.Field)})
+			steps = append(steps, g.dropTriggerSteps(c)...)
 			continue
 		case SetTableSchema:
 			if g.Dialect == "postgresql" {
@@ -1297,7 +1301,11 @@ func (g DDLGenerator) changeToDown(c Change, cs *Changeset) string {
 		}
 		return strings.Join(statements, "\n\n")
 	case AddTrigger:
-		return g.dropTriggerSQL(c.Schema, c.Model, c.Field)
+		var statements []string
+		for _, step := range g.dropTriggerSteps(c) {
+			statements = append(statements, step.SQL)
+		}
+		return strings.Join(statements, "\n\n")
 	case DropTrigger:
 		if cs != nil && findTableModel(cs.Old, c.Schema, c.Model) != nil && findTableModel(cs.New, c.Schema, c.Model) == nil {
 			return fmt.Sprintf("-- WARNING: restore table %s before recreating its trigger %s", g.quoteID(c.Model), g.quoteID(c.Field))

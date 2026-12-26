@@ -262,7 +262,7 @@ func introspectPostgresWithTarget(ctx context.Context, db sqlRunner, defaultSche
 	if err := loadPostgresFunctions(ctx, db, catalog, schema, target); err != nil {
 		return nil, err
 	}
-	if err := loadPostgresTriggers(ctx, db, schemas, catalog); err != nil {
+	if err := loadPostgresTriggers(ctx, db, schemas, catalog, schema); err != nil {
 		return nil, err
 	}
 	if catalog.hasIndexRegistry {
@@ -808,13 +808,17 @@ ORDER BY ns.nspname, src.relname, con.conname, keys.ord`, postgresTextArray(sche
 	return nil
 }
 
-// loadPostgresTriggers reads GCORM-managed row triggers, whose function lives
-// in the table's schema. Triggers PostgreSQL clones onto partitions are
-// skipped with their tables.
-func loadPostgresTriggers(ctx context.Context, db sqlRunner, schemas []string, catalog *postgresCatalog) error {
+// loadPostgresTriggers recognizes legacy private functions and explicitly
+// registered shared bindings. Unrelated external triggers remain untouched.
+func loadPostgresTriggers(ctx context.Context, db sqlRunner, schemas []string, catalog *postgresCatalog, live *ir.Schema) error {
+	functions := map[int64]*ir.Function{}
+	for _, f := range live.Functions {
+		functions[f.OID] = f
+	}
 	rows, err := db.QueryContext(ctx, `
 SELECT n.nspname, c.relname, t.tgname, t.tgtype, p.proname, p.prosrc,
-       t.tgenabled <> 'O' OR t.tgqual IS NOT NULL OR t.tgnargs <> 0,
+       t.tgenabled <> 'O' OR t.tgqual IS NOT NULL OR t.tgconstraint<>0 OR t.tgoldtable IS NOT NULL OR t.tgnewtable IS NOT NULL,
+       t.oid::bigint,t.tgfoid::bigint,pn.nspname,t.tgnargs,t.tgargs,p.prosecdef,
        ARRAY(
          SELECT a.attname::text
          FROM unnest(t.tgattr::int2[]) WITH ORDINALITY AS u(attnum, ord)
@@ -824,8 +828,9 @@ SELECT n.nspname, c.relname, t.tgname, t.tgtype, p.proname, p.prosrc,
 FROM pg_catalog.pg_trigger t
 JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid AND p.pronamespace = n.oid
-WHERE n.nspname = ANY($1::text[]) AND NOT t.tgisinternal AND NOT c.relispartition
+JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
+WHERE n.nspname = ANY($1::text[]) AND NOT t.tgisinternal AND NOT c.relispartition AND t.tgparentid=0
 ORDER BY n.nspname, c.relname, t.tgname`, postgresTextArray(schemas))
 	if err != nil {
 		return err
@@ -833,28 +838,70 @@ ORDER BY n.nspname, c.relname, t.tgname`, postgresTextArray(schemas))
 	defer rows.Close()
 	for rows.Next() {
 		var schemaName, table, function, columns string
-		var flags int
+		var flags, nargs int
+		var oid int64
+		var fnSchema string
+		var raw []byte
+		var definer bool
 		trigger := &ir.Trigger{}
-		if err := rows.Scan(&schemaName, &table, &trigger.Name, &flags, &function, &trigger.Body, &trigger.NeedsReplacement, &columns); err != nil {
+		if err := rows.Scan(&schemaName, &table, &trigger.Name, &flags, &function, &trigger.Body, &trigger.NeedsReplacement, &trigger.OID, &oid, &fnSchema, &nargs, &raw, &definer, &columns); err != nil {
 			return err
 		}
 		// tgattr lists the columns of an UPDATE OF trigger in declared order.
 		trigger.Columns = parsePostgresTextArray(columns)
 		model := catalog.model(schemaName, table)
-		if model == nil || function != triggerddl.PostgresFunctionName(table, trigger.Name) || flags&1 == 0 {
+		if model == nil {
 			continue
 		}
-		// pg_trigger.tgtype stores row, before, insert, delete, and update
-		// as successive bits. Only one operation is supported per definition.
-		switch flags &^ 3 {
-		case 4:
-			trigger.Event = "INSERT"
-		case 8:
-			trigger.Event = "DELETE"
-		case 16:
-			trigger.Event = "UPDATE"
-		default:
-			continue
+		private := fnSchema == schemaName && function == triggerddl.PostgresFunctionName(table, trigger.Name)
+		if !private {
+			rec, ok := catalog.objects[objectKey{"trigger", schemaName, trigger.Name, table}]
+			trigger.External = !ok || rec.oid != trigger.OID
+			if trigger.External {
+				declared := false
+				if target := catalog.target(schemaName, table); target != nil {
+					for _, tr := range target.Triggers {
+						if tr.Name == trigger.Name {
+							declared = true
+							break
+						}
+					}
+				}
+				if !declared {
+					continue
+				}
+			}
+			fn := functions[oid]
+			if fn == nil || fn.Returns != "trigger" || fn.Unsupported != "" {
+				return fmt.Errorf("cannot manage trigger %s.%s.%s: external or unsupported function", schemaName, table, trigger.Name)
+			}
+			trigger.Function = fn.Name
+			trigger.FunctionName = function
+			trigger.FunctionSchema = fnSchema
+			trigger.Body = ""
+			if nargs > 0 {
+				if len(raw) == 0 || raw[len(raw)-1] != 0 {
+					return fmt.Errorf("invalid tgargs for %s", trigger.Name)
+				}
+				trigger.Args = strings.Split(string(raw[:len(raw)-1]), "\x00")
+				if len(trigger.Args) != nargs {
+					return fmt.Errorf("unexpected argument count for %s", trigger.Name)
+				}
+			}
+		} else if definer || nargs != 0 {
+			return fmt.Errorf("unsupported private trigger function %s", function)
+		}
+		if flags&1 == 0 || flags&^31 != 0 {
+			return fmt.Errorf("unsupported trigger events for %s", trigger.Name)
+		}
+		for i, event := range []string{"INSERT", "DELETE", "UPDATE"} {
+			if flags&(4<<i) != 0 {
+				trigger.Events = append(trigger.Events, event)
+			}
+		}
+		if len(trigger.Events) == 1 {
+			trigger.Event = trigger.Events[0]
+			trigger.Events = nil
 		}
 		trigger.Timing = "AFTER"
 		if flags&2 != 0 {

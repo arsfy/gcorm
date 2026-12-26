@@ -69,6 +69,7 @@ type Options struct {
 	DisableLock       bool
 	DryRun            bool
 	SkipIntrospection bool
+	AdoptTriggers     []string // Model.trigger names of equivalent external bindings to adopt.
 	AdoptFunctions    []string // Logical names of equivalent external functions to adopt.
 }
 
@@ -120,8 +121,8 @@ func Push(ctx context.Context, db *sql.DB, opts Options) (*Result, error) {
 		return nil, err
 	}
 	if opts.SkipIntrospection {
-		if len(opts.AdoptFunctions) > 0 {
-			return nil, fmt.Errorf("function adoption requires live introspection")
+		if len(opts.AdoptFunctions)+len(opts.AdoptTriggers) > 0 {
+			return nil, fmt.Errorf("object adoption requires live introspection")
 		}
 		if !opts.DryRun {
 			return nil, fmt.Errorf("db push: SkipIntrospection requires DryRun")
@@ -145,7 +146,7 @@ func Run(args []string) error {
 	explicitURL := ""
 	force := false
 	dryRun := false
-	var adopt []string
+	var adopt, adoptTriggers []string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -164,6 +165,12 @@ func Run(args []string) error {
 				explicitURL = args[i+1]
 				i++
 			}
+		case "--adopt-trigger":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--adopt-trigger requires Model.trigger")
+			}
+			i++
+			adoptTriggers = append(adoptTriggers, args[i])
 		case "--adopt-function":
 			if i+1 >= len(args) {
 				return fmt.Errorf("--adopt-function requires a logical name")
@@ -205,7 +212,7 @@ func Run(args []string) error {
 	}
 
 	result, err := pushCompiled(ctx, db, targetSchema, loaded.Hash, dsn, pushOptions{
-		Options: Options{DatabaseURL: explicitURL, AllowDestructive: force, DryRun: dryRun, AdoptFunctions: adopt},
+		Options: Options{DatabaseURL: explicitURL, AllowDestructive: force, DryRun: dryRun, AdoptFunctions: adopt, AdoptTriggers: adoptTriggers},
 		cli:     true,
 	})
 	if err != nil {
@@ -213,9 +220,9 @@ func Run(args []string) error {
 	}
 	for _, name := range result.PlannedAdoptions {
 		if dryRun {
-			fmt.Println("Would adopt function", name)
+			fmt.Println("Would adopt", name)
 		} else {
-			fmt.Println("Adopted function", name)
+			fmt.Println("Adopted", name)
 		}
 	}
 	for _, w := range result.Warnings {
@@ -248,8 +255,8 @@ func pushCompiled(ctx context.Context, db *sql.DB, targetSchema *ir.Schema, sche
 	if err := validateNoInternalTableConflict(targetSchema); err != nil {
 		return nil, err
 	}
-	if provider != "postgresql" && len(opts.AdoptFunctions) > 0 {
-		return nil, fmt.Errorf("function adoption requires postgresql")
+	if provider != "postgresql" && len(opts.AdoptFunctions)+len(opts.AdoptTriggers) > 0 {
+		return nil, fmt.Errorf("object adoption requires postgresql")
 	}
 	if provider == "mysql" {
 		return pushCompiledMySQL(ctx, db, targetSchema, schemaHash, dsn, opts)
@@ -317,7 +324,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		return nil, fmt.Errorf("introspect database: %w", err)
 	}
 
-	adoptions, err := planAdoptions(currentSchema, targetSchema, opts.AdoptFunctions)
+	adoptions, err := planAdoptions(currentSchema, targetSchema, opts.AdoptFunctions, opts.AdoptTriggers)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +346,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		Warnings:    cs.Warnings,
 	}
 	for _, a := range adoptions {
-		result.PlannedAdoptions = append(result.PlannedAdoptions, a.fn.Name)
+		result.PlannedAdoptions = append(result.PlannedAdoptions, a.name)
 	}
 	if committed != nil {
 		result.ChangeCount = committed.ChangeCount
@@ -355,7 +362,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 			return nil, err
 		}
 		if len(adoptions) > 0 {
-			if err := applyAdoptions(ctx, tx, resolveSchemaName(targetSchema, dsn), adoptions); err != nil {
+			if err := applyAdoptions(ctx, tx, adoptions); err != nil {
 				return nil, err
 			}
 			result.AppliedAdoptions = result.PlannedAdoptions
@@ -444,7 +451,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		}
 	}
 	if len(adoptions) > 0 {
-		if err := applyAdoptions(ctx, tx, resolveSchemaName(targetSchema, dsn), adoptions); err != nil {
+		if err := applyAdoptions(ctx, tx, adoptions); err != nil {
 			return nil, err
 		}
 		result.AppliedAdoptions = result.PlannedAdoptions

@@ -184,3 +184,27 @@ func TestTriggerUpdateOfColumnsDDLAndDiff(t *testing.T) {
 		t.Fatalf("removing the column list = %+v, want drop and add", cs.Changes)
 	}
 }
+
+func TestTriggerReferenceDiff(t *testing.T) {
+	schema := func(events, args []string, ns string) *ir.Schema {
+		return &ir.Schema{Models: []*ir.Model{{Name: "Log", Triggers: []*ir.Trigger{{Name: "watch", Timing: "AFTER", Events: events, Function: "Watch", FunctionName: "watch", FunctionSchema: ns, Args: args}}}}}
+	}
+	a := schema([]string{"INSERT", "DELETE"}, []string{"a", "b"}, "one")
+	b := schema([]string{"DELETE", "INSERT"}, []string{"a", "b"}, "one")
+	if cs := Diff(a, b); len(cs.Changes) > 0 {
+		t.Fatal(cs.Changes)
+	}
+	for _, next := range []*ir.Schema{schema([]string{"DELETE", "INSERT"}, []string{"b", "a"}, "one"), schema([]string{"INSERT", "DELETE"}, []string{"a", "b"}, "two")} {
+		g := DDLGenerator{Dialect: "postgresql", Schema: next}
+		cs := Diff(a, next)
+		if len(cs.Changes) != 2 || strings.Contains(g.GenerateUp(cs), "DROP FUNCTION") || strings.Contains(g.GenerateDown(cs), "DROP FUNCTION") {
+			t.Fatal(g.GenerateUp(cs))
+		}
+	}
+	a.Models[0].Triggers[0].Event = "INSERT"
+	a.Models[0].Triggers[0].Events = nil
+	b.Models[0].Triggers[0].Events = []string{"INSERT"}
+	if cs := Diff(a, b); len(cs.Changes) != 0 {
+		t.Fatal(cs.Changes)
+	}
+}

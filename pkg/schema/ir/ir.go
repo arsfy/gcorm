@@ -65,9 +65,16 @@ type Check struct {
 
 // Trigger is a GCORM-managed, row-level database trigger.
 type Trigger struct {
-	Name   string
-	Timing string // BEFORE or AFTER.
-	Event  string // INSERT, UPDATE, or DELETE.
+	Name           string
+	Timing         string   // BEFORE or AFTER.
+	Events         []string `json:",omitempty"`
+	Function       string   `json:",omitempty"` // Logical name for export.
+	FunctionSchema string   `json:",omitempty"`
+	FunctionName   string   `json:",omitempty"`
+	Args           []string `json:",omitempty"`
+	External       bool     `json:"-"`
+	OID            int64    `json:"-"`
+	Event          string   // INSERT, UPDATE, or DELETE.
 	// Columns restricts an UPDATE trigger to updates of these columns
 	// (UPDATE OF ...). Schemas hold field names; introspection holds column
 	// names. Empty means any column.

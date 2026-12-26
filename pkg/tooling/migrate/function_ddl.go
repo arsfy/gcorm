@@ -47,13 +47,20 @@ type registeredObject struct {
 	digest                                      string
 }
 
+func (o registeredObject) namespace() string {
+	if o.ns == "" {
+		return "current_schema()"
+	}
+	return quoteSQLString(o.ns)
+}
+
 func (o registeredObject) filter() string {
-	return "kind=" + quoteSQLString(o.kind) + " AND ns=" + quoteSQLString(o.ns) + " AND name=" + quoteSQLString(o.name) + " AND signature=" + quoteSQLString(o.signature)
+	return "kind=" + quoteSQLString(o.kind) + " AND ns=" + o.namespace() + " AND name=" + quoteSQLString(o.name) + " AND signature=" + quoteSQLString(o.signature)
 }
 
 func (g DDLGenerator) recordObject(o registeredObject) DDLStep {
 	deps, _ := json.Marshal(o.deps)
-	vals := []string{quoteSQLString(o.kind), quoteSQLString(o.ns), quoteSQLString(o.name), quoteSQLString(o.signature), o.oid, quoteSQLString(o.logicalName), quoteSQLString(string(deps)), quoteSQLString(o.digest)}
+	vals := []string{quoteSQLString(o.kind), o.namespace(), quoteSQLString(o.name), quoteSQLString(o.signature), o.oid, quoteSQLString(o.logicalName), quoteSQLString(string(deps)), quoteSQLString(o.digest)}
 	sql := "INSERT INTO " + g.registryName() + " (kind, ns, name, signature, object_oid, logical_name, dependencies, digest) VALUES (" + strings.Join(vals, ", ") + ") ON CONFLICT (kind, ns, name, signature) DO UPDATE SET object_oid=EXCLUDED.object_oid, logical_name=EXCLUDED.logical_name, dependencies=EXCLUDED.dependencies, digest=EXCLUDED.digest;"
 	return DDLStep{SQL: sql, SingleStatement: true}
 }

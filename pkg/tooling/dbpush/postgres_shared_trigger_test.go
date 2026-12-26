@@ -1,0 +1,88 @@
+package dbpush
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+const sharedAudit = `model Audit {
+ id Int @id @default(autoincrement())
+ src String
+ key BigInt
+ op String
+ arg String
+ @@map("audit")
+ @@schema("{{b}}_log")
+ }
+ function Watch {
+ schema="{{b}}_log"
+ name="watch"
+ parameters=[]
+ language="plpgsql"
+ returns="trigger"
+ body="DECLARE r jsonb; BEGIN IF TG_OP='DELETE' THEN r:=to_jsonb(OLD); ELSE r:=to_jsonb(NEW); END IF; INSERT INTO {{b}}_log.audit(src,key,op,arg) VALUES (TG_TABLE_NAME,(r->>TG_ARGV[0])::bigint,TG_OP,TG_ARGV[1]||TG_ARGV[2]); RETURN NULL; END;"
+ dependsOn=[Audit]
+ }
+ `
+
+func TestPostgresPushSharedTrigger(t *testing.T) {
+	p := openPostgresPushDB(t)
+	tables := []string{"comment", "reply", "message"}
+	keys := []string{"cid", "rid", "mid"}
+	models := []string{"Comment", "Reply", "SystemMessage"}
+	schema := func(first int) string {
+		var b strings.Builder
+		b.WriteString(sharedAudit)
+		for i, table := range tables {
+			fmt.Fprintf(&b, `model %s {
+ %s BigInt @id
+ content String @map("body")
+ likes Int @default(0)
+ @@map(%q)
+`, models[i], keys[i], table)
+			if i >= first {
+				fmt.Fprintf(&b, ` @@trigger(name:"watch",timing:After,events:[Insert,Delete,Update],columns:[content],function:Watch,args:[%q,"a'b",""])
+`, keys[i])
+			}
+			b.WriteString("}\n")
+		}
+		return b.String()
+	}
+	p.push(schema(0), false)
+	p.requireNoop(strings.ReplaceAll(schema(0), "Insert,Delete,Update", "Update,Insert,Delete"))
+	audit := p.base + "_log.audit"
+	for i, table := range tables {
+		p.exec("INSERT INTO " + table + " (" + keys[i] + ",body) VALUES(7,'one')")
+		p.exec("UPDATE " + table + " SET likes=1")
+		p.exec("UPDATE " + table + " SET body='two'")
+		p.exec("DELETE FROM " + table)
+		p.check("INSERT,UPDATE,DELETE", "SELECT string_agg(op,',' ORDER BY id) FROM "+audit+" WHERE src=$1 AND key=7 AND arg=$2", table, "a'b")
+	}
+	edit := strings.Replace(schema(0), "RETURN NULL;", "PERFORM 1; RETURN NULL;", 1)
+	if result := p.push(edit, false); result.ChangeCount != 1 {
+		t.Fatal(result)
+	}
+	p.push(schema(0), false)
+	if result := p.push(schema(1), true); result.ChangeCount != 1 || strings.Contains(strings.Join(result.Statements, " "), "DROP FUNCTION") {
+		t.Fatal(result)
+	}
+	p.requireNoop(schema(1))
+	for i, table := range tables {
+		p.exec("INSERT INTO " + table + " (" + keys[i] + ",body) VALUES(8,'three')")
+	}
+	p.check("2", "SELECT count(*) FROM "+audit+" WHERE key=8")
+	p.push(schema(3), true)
+	p.requireNoop(schema(3))
+	p.check("true", "SELECT to_regprocedure('"+p.base+"_log.watch()') IS NOT NULL")
+	p.exec("CREATE TRIGGER watch AFTER INSERT OR DELETE OR UPDATE OF body ON message FOR EACH ROW EXECUTE FUNCTION " + p.base + "_log.watch('mid','a''b','')")
+	opts := Options{SchemaFS: triggerFS(p.content(schema(2))), DatabaseURL: p.dsn, AllowDestructive: true}
+	if _, err := Push(t.Context(), p.db, opts); err == nil || !strings.Contains(err.Error(), "external trigger") {
+		t.Fatal(err)
+	}
+	opts.AdoptTriggers = []string{"SystemMessage.watch"}
+	if result, err := Push(t.Context(), p.db, opts); err != nil || !result.Noop || len(result.AppliedAdoptions) != 1 {
+		t.Fatal(result, err)
+	}
+	p.requireNoop(schema(2))
+}

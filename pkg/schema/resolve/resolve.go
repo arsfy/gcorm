@@ -90,6 +90,21 @@ func (r *resolver) resolve(ds *ast.DocumentSet) (*ir.Schema, []error) {
 		}
 	}
 
+	if len(schema.Functions) > 0 {
+		byName := map[string]*ir.Function{}
+		for _, fn := range schema.Functions {
+			byName[fn.Name] = fn
+		}
+		for _, m := range schema.Models {
+			for _, tr := range m.Triggers {
+				if fn := byName[tr.Function]; fn != nil {
+					tr.FunctionName = fn.DBName
+					tr.FunctionSchema = fn.Schema
+				}
+			}
+		}
+	}
+
 	return schema, r.errors
 }
 
@@ -228,6 +243,14 @@ func (r *resolver) resolveModel(m *ast.ModelDecl) *ir.Model {
 					trigger.Timing = strings.ToUpper(exprToString(arg.Value))
 				case "event":
 					trigger.Event = strings.ToUpper(exprToString(arg.Value))
+				case "events":
+					for _, event := range exprToStringSlice(arg.Value) {
+						trigger.Events = append(trigger.Events, strings.ToUpper(event))
+					}
+				case "function":
+					trigger.Function = exprToString(arg.Value)
+				case "args":
+					trigger.Args = exprToStringSlice(arg.Value)
 				case "columns":
 					trigger.Columns = exprToStringSlice(arg.Value)
 				case "body":

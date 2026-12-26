@@ -447,9 +447,26 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 				// UPDATE OF columns are written as the schema's field names.
 				columns = ", columns: [" + strings.Join(mappedNames(names.fields[t.Name], trigger.Columns), ", ") + "]"
 			}
-			fmt.Fprintf(&b, "\n  @@trigger(name: %s, timing: %s, event: %s%s, body: %s)\n",
-				formatter.FormatExpression(ast.StringLiteral{Value: trigger.Name}), trigger.Timing, trigger.Event, columns,
-				formatter.FormatExpression(ast.StringLiteral{Value: trigger.Body}))
+			if trigger.External {
+				fmt.Fprintf(&b, "\n  // WARNING: external trigger %q not exported\n", trigger.Name)
+				continue
+			}
+			event := "event: " + trigger.Event
+			if len(trigger.Events) > 0 {
+				event = "events: [" + strings.Join(trigger.Events, ", ") + "]"
+			}
+			action := "body: " + formatter.FormatExpression(ast.StringLiteral{Value: trigger.Body})
+			if trigger.Function != "" {
+				action = "function: " + trigger.Function
+				if len(trigger.Args) > 0 {
+					args := make([]string, len(trigger.Args))
+					for i, s := range trigger.Args {
+						args[i] = formatter.FormatExpression(ast.StringLiteral{Value: s})
+					}
+					action += ", args: [" + strings.Join(args, ", ") + "]"
+				}
+			}
+			fmt.Fprintf(&b, "\n  @@trigger(name: %s, timing: %s, %s%s, %s)\n", formatter.FormatExpression(ast.StringLiteral{Value: trigger.Name}), trigger.Timing, event, columns, action)
 		}
 
 		dbName := t.DBName

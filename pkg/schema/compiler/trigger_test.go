@@ -157,3 +157,34 @@ func TestCompileRejectsInvalidTriggerColumns(t *testing.T) {
 		})
 	}
 }
+
+func TestCompileTriggerReference(t *testing.T) {
+	const decl = `function Watch {
+ schema="inbox"
+ name="watch"
+ parameters=[]
+ language="plpgsql"
+ returns="trigger"
+ body="BEGIN RETURN NEW; END;"
+ }
+ model Source {
+ id Int @id
+ @@trigger(name:"change",timing:After, %s)
+ }`
+	const args = `events:[Update, Insert], columns:[id], function:Watch, args:["", "a'b"]`
+	r := CompileFile("tr.gcorm", []byte(strings.Replace(decl, "%s", args, 1)))
+	if r.HasErrors() {
+		t.Fatal(r.Errors)
+	}
+	tr := r.Schema.Models[0].Triggers[0]
+	if tr.FunctionName != "watch" || tr.FunctionSchema != "inbox" || len(tr.Events) != 2 || len(tr.Args) != 2 || tr.Args[0] != "" {
+		t.Fatal(tr)
+	}
+	for _, bad := range []string{
+		args + ", event:Delete", args + `, body:"x"`, `events:[],function:Watch`, `events:[Update,UPDATE],function:Watch`, `events:[Insert],columns:[id],function:Watch`, `event:Update,function:Unknown`, `event:Update,body:"x",args:[]`, `event:Update,function:Watch,args:[id]`,
+	} {
+		if r := CompileFile("tr.gcorm", []byte(strings.Replace(decl, "%s", bad, 1))); !r.HasErrors() {
+			t.Error(bad)
+		}
+	}
+}

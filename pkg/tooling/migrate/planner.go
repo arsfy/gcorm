@@ -191,7 +191,13 @@ func compareTriggers(cs *Changeset, oldModel, newModel *ir.Model) {
 	newTriggers := indexTriggers(newModel)
 	for _, name := range mergedSortedKeys(oldTriggers, newTriggers) {
 		old, new := oldTriggers[name], newTriggers[name]
-		if old != nil && new != nil && triggersEqual(old, new) {
+		if old != nil && old.External {
+			if new != nil {
+				cs.Err = fmt.Errorf("external trigger %s.%s requires explicit adoption", qualifiedModel(oldModel), name)
+			}
+			continue
+		}
+		if old != nil && new != nil && triggersEqual(old, new) && (old.Function == "" || oldModel.Schema == newModel.Schema) {
 			continue
 		}
 		if old != nil {

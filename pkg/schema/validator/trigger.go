@@ -11,8 +11,18 @@ import (
 
 func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 	provider := datasourceProvider(ds)
+	triggerFunctions := map[string]bool{}
 	modelNames := make(map[string]bool)
 	for _, doc := range ds.Documents {
+		for _, d := range doc.Functions {
+			for _, e := range d.Entries {
+				if e.Key == "returns" {
+					if s, ok := e.Value.(ast.StringLiteral); ok && strings.EqualFold(strings.TrimSpace(s.Value), "trigger") {
+						triggerFunctions[d.Name] = true
+					}
+				}
+			}
+		}
 		for _, model := range doc.Models {
 			modelNames[model.Name] = true
 		}
@@ -28,7 +38,7 @@ func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 				if attr.Name != "trigger" {
 					continue
 				}
-				name := v.validateTrigger(attr, provider, model, modelNames)
+				name := v.validateTrigger(attr, provider, model, modelNames, triggerFunctions)
 				if name == "" {
 					continue
 				}
@@ -50,9 +60,10 @@ func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 	}
 }
 
-func (v *validator) validateTrigger(attr ast.Attribute, provider string, model ast.ModelDecl, modelNames map[string]bool) string {
+func (v *validator) validateTrigger(attr ast.Attribute, provider string, model ast.ModelDecl, modelNames, triggerFunctions map[string]bool) string {
 	seen := make(map[string]bool)
-	var name, event string
+	var name string
+	events := map[string]bool{}
 	var columnsPos ast.Position
 	for _, arg := range attr.Args {
 		pos := arg.Span.Start
@@ -79,7 +90,48 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 			if !ok || !keywordMatches(id.Name, "INSERT", "UPDATE", "DELETE") {
 				v.addError(pos, "@@trigger event must be Insert, Update, or Delete")
 			} else {
-				event = strings.ToUpper(id.Name)
+				events[strings.ToUpper(id.Name)] = true
+			}
+		case "events":
+			if provider != "postgresql" {
+				v.addError(pos, "@@trigger events is only supported by postgresql")
+			}
+			list, ok := arg.Value.(ast.ArrayLiteral)
+			if !ok || len(list.Elements) == 0 {
+				v.addError(pos, "@@trigger events must be a non-empty list")
+				continue
+			}
+			for _, el := range list.Elements {
+				id, ok := el.(ast.Identifier)
+				key := strings.ToUpper(id.Name)
+				if !ok || !keywordMatches(key, "INSERT", "DELETE", "UPDATE") {
+					v.addError(el.ExprSpan().Start, "invalid trigger event")
+					continue
+				}
+				if events[key] {
+					v.addError(el.ExprSpan().Start, "duplicate trigger event "+key)
+				}
+				events[key] = true
+			}
+		case "function":
+			if provider != "postgresql" {
+				v.addError(pos, "@@trigger function is only supported by postgresql")
+			}
+			id, ok := arg.Value.(ast.Identifier)
+			if !ok || !triggerFunctions[id.Name] {
+				v.addError(pos, "@@trigger function must reference a declared function returning trigger with no parameters")
+			}
+		case "args":
+			list, ok := arg.Value.(ast.ArrayLiteral)
+			if !ok {
+				v.addError(pos, "@@trigger args must be a list of strings")
+				continue
+			}
+			for _, el := range list.Elements {
+				s, ok := el.(ast.StringLiteral)
+				if !ok || strings.IndexByte(s.Value, 0) >= 0 {
+					v.addError(el.ExprSpan().Start, "trigger args must be strings without NUL")
+				}
 			}
 		case "columns":
 			columnsPos = pos
@@ -100,13 +152,25 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 			}
 		}
 	}
+	if seen["event"] && seen["events"] {
+		v.addError(attr.Span.Start, "@@trigger event and events are mutually exclusive")
+	}
+	if seen["body"] && seen["function"] {
+		v.addError(attr.Span.Start, "@@trigger body and function are mutually exclusive")
+	}
+	if seen["args"] && !seen["function"] {
+		v.addError(attr.Span.Start, "@@trigger args requires function")
+	}
 	for _, required := range []string{"name", "timing", "event", "body"} {
+		if required == "event" && seen["events"] || required == "body" && seen["function"] {
+			continue
+		}
 		if !seen[required] {
 			v.addError(attr.Span.Start, fmt.Sprintf("@@trigger requires the %q argument", required))
 		}
 	}
 	if seen["columns"] {
-		if event != "" && event != "UPDATE" {
+		if !events["UPDATE"] {
 			v.addError(columnsPos, "@@trigger columns requires event: Update")
 		}
 		if provider == "mysql" {

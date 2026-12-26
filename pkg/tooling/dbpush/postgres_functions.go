@@ -145,16 +145,17 @@ ORDER BY n.nspname,p.proname,p.oid`, postgresTextArray(schemas), postgresTextArr
 	return rows.Err()
 }
 
-type functionAdoption struct {
-	fn  *ir.Function
-	oid int64
+type adoption struct {
+	name  string
+	steps []migrate.DDLStep
 }
 
-func planAdoptions(before, target *ir.Schema, names []string) ([]functionAdoption, error) {
-	if len(names) == 0 {
+func planAdoptions(before, target *ir.Schema, names, triggers []string) ([]adoption, error) {
+	if len(names)+len(triggers) == 0 {
 		return nil, nil
 	}
-	var out []functionAdoption
+	gen := migrate.DDLGenerator{Dialect: "postgresql", RegistrySchema: before.Datasource.Schema}
+	var out []adoption
 	for _, name := range names {
 		var decl *ir.Function
 		for _, f := range target.Functions {
@@ -179,17 +180,59 @@ func planAdoptions(before, target *ir.Schema, names []string) ([]functionAdoptio
 		}
 		f.External = false
 		f.DependsOn = decl.DependsOn
-		out = append(out, functionAdoption{decl, f.OID})
+		out = append(out, adoption{name: decl.Name, steps: gen.AdoptionSteps(decl, f.OID)})
+	}
+	for _, name := range triggers {
+		m, tr, actual := findTriggerPair(before, target, name)
+		if actual == nil {
+			return nil, fmt.Errorf("missing shared trigger for adoption %q (expected Model.trigger)", name)
+		}
+		if !actual.External {
+			continue
+		}
+		if !migrate.TriggerDefinitionsEqual(m, actual, tr) {
+			return nil, fmt.Errorf("cannot adopt trigger %s: definitions must match", name)
+		}
+		actual.External = false
+		out = append(out, adoption{name: name, steps: gen.TriggerAdoptionSteps(m, tr, actual.OID)})
 	}
 	return out, nil
 }
 
-func applyAdoptions(ctx context.Context, tx *sql.Tx, schema string, adoptions []functionAdoption) error {
-	gen := migrate.DDLGenerator{Dialect: "postgresql", RegistrySchema: schema}
+func findTriggerPair(before, target *ir.Schema, name string) (*ir.Model, *ir.Trigger, *ir.Trigger) {
+	model, trigger, _ := strings.Cut(name, ".")
+	for _, m := range target.Models {
+		if m.Name != model {
+			continue
+		}
+		ns := m.Schema
+		if ns == "" {
+			ns = before.Datasource.Schema
+		}
+		live := findPostgresTargetModel(before, before.Datasource.Schema, ns, m.TableName())
+		if live == nil {
+			break
+		}
+		find := func(m *ir.Model) *ir.Trigger {
+			for _, tr := range m.Triggers {
+				if tr.Name == trigger && tr.Function != "" {
+					return tr
+				}
+			}
+			return nil
+		}
+		if tr := find(m); tr != nil {
+			return m, tr, find(live)
+		}
+	}
+	return nil, nil, nil
+}
+
+func applyAdoptions(ctx context.Context, tx *sql.Tx, adoptions []adoption) error {
 	for _, a := range adoptions {
-		for _, step := range gen.AdoptionSteps(a.fn, a.oid) {
+		for _, step := range a.steps {
 			if _, err := tx.ExecContext(ctx, strings.TrimSuffix(step.SQL, ";")); err != nil {
-				return fmt.Errorf("adopt function %s: %w", a.fn.Name, err)
+				return fmt.Errorf("adopt %s: %w", a.name, err)
 			}
 		}
 	}
