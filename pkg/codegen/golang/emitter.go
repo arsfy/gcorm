@@ -190,8 +190,8 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 				fm.isComparable = true
 			}
 		}
-		fm.isGenerated = f.IsGenerated
-		fm.isWritable = !f.IsGenerated
+		fm.isGenerated = f.ReadOnly()
+		fm.isWritable = !f.ReadOnly()
 		fm.isCUID = isCUIDField(f)
 		fm.isUpdatedAt = isUpdatedAtField(f)
 		fm.hasDBDefault = hasDBDefault(f)

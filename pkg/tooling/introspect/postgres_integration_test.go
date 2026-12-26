@@ -93,6 +93,7 @@ func TestIntrospectPostgresSchemaCompiles(t *testing.T) {
 		`in_progress @map("in progress")`,
 		`@@map("order_status")`,
 		`@default(autoincrement())`,
+		`@identity(ByDefault)`,
 		`@unique @db.VarChar(20)`,
 		`Bytes?`,
 		`String[]`,

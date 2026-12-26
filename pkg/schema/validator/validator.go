@@ -515,6 +515,34 @@ func (v *validator) validateFieldAttribute(a ast.Attribute, f ast.FieldDecl, m a
 		if v.typeKinds[f.Type.Name] == "model" {
 			v.addError(a.Span.Start, "@unique cannot be used on relation fields")
 		}
+	case "identity":
+		if v.provider != "" && v.provider != "postgresql" {
+			v.addError(a.Span.Start, "@identity is only supported by postgresql")
+		}
+		if f.Type.IsList || f.Type.IsOptional || !containsString(integerScalars, f.Type.Name) {
+			v.addError(a.Span.Start, "@identity requires a non-null scalar Int, SmallInt or BigInt")
+		}
+		if fieldHasAttr(f, "default") || fieldHasAttr(f, "generated") {
+			v.addError(a.Span.Start, "@identity conflicts with @default or generated columns")
+		}
+		count := 0
+		for _, attr := range f.Attributes {
+			if attr.Name == "identity" {
+				count++
+			}
+		}
+		if count > 1 {
+			v.addError(a.Span.Start, "duplicate @identity")
+		}
+		var mode string
+		if len(a.Args) == 1 && a.Args[0].Name == "" {
+			if id, ok := a.Args[0].Value.(ast.Identifier); ok {
+				mode = id.Name
+			}
+		}
+		if mode != "Always" && mode != "ByDefault" {
+			v.addError(a.Span.Start, "expected @identity(Always) or @identity(ByDefault)")
+		}
 	case "default":
 		if len(a.Args) != 1 {
 			v.addError(a.Span.Start, "@default requires exactly one argument")

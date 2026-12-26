@@ -283,7 +283,7 @@ func ({{lower $.Model.Name}}{{upper $field.Name}}Field) IsNull() {{$.Model.Name}
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IS NULL", Value: nil}
 }
 {{- end}}
-{{- if not $field.IsGenerated}}
+{{- if not $field.ReadOnly}}
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Set(v {{if $field.IsOptional}}{{setGoType $field}}{{else}}{{queryGoType $field}}{{end}}) {{$.Model.Name}}SetClause {
 	return {{$.Model.Name}}SetClause{Field: {{quote (columnName $field)}}, Value: v}
 }

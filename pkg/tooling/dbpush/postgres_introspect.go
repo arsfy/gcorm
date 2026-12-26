@@ -431,7 +431,14 @@ ORDER BY n.nspname, c.relname, a.attnum`, postgresTextArray(schemas))
 			field.IsGenerated = true
 			field.Default = &ir.DefaultValue{IsFunction: true, FuncName: "dbgenerated", FuncArgs: []string{strings.TrimSpace(columnDefault.String)}}
 		} else {
-			field.Default = postgresDefaultValue(columnDefault.String, identity == "a" || identity == "d")
+			switch identity {
+			case "a":
+				field.Identity = "Always"
+			case "d":
+				field.Identity = "ByDefault"
+			default:
+				field.Default = postgresDefaultValue(columnDefault.String, false)
+			}
 		}
 		var targetField *ir.Field
 		if targetModel := catalog.target(schemaName, tableName); targetModel != nil {

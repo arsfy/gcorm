@@ -1007,11 +1007,11 @@ func scalarColNamesCSV(m *ir.Model) string {
 }
 
 // writableFields returns the scalar fields the generated client may write:
-// every scalar field except database-generated (computed) columns.
+// computed columns and GENERATED ALWAYS identities are read-only.
 func writableFields(m *ir.Model) []*ir.Field {
 	var out []*ir.Field
 	for _, f := range m.ScalarFields() {
-		if !f.IsGenerated {
+		if !f.ReadOnly() {
 			out = append(out, f)
 		}
 	}
@@ -1022,7 +1022,7 @@ func writableFields(m *ir.Model) []*ir.Field {
 func generatedFields(m *ir.Model) []*ir.Field {
 	var out []*ir.Field
 	for _, f := range m.ScalarFields() {
-		if f.IsGenerated {
+		if f.ReadOnly() {
 			out = append(out, f)
 		}
 	}
@@ -1060,7 +1060,7 @@ func isCUIDField(f *ir.Field) bool {
 
 // isUpdatedAtField reports whether the field is annotated with @updatedAt.
 func isUpdatedAtField(f *ir.Field) bool {
-	return f != nil && f.IsUpdatedAt && !f.IsGenerated
+	return f != nil && f.IsUpdatedAt && !f.ReadOnly()
 }
 
 // updatedAtFields returns writable @updatedAt fields of a model.
@@ -1101,7 +1101,7 @@ func isIntScalar(f *ir.Field) bool {
 // hasDBDefault reports whether the database fills the column when it is
 // omitted: any @default except cuid() (which is generated client-side).
 func hasDBDefault(f *ir.Field) bool {
-	return f != nil && f.Default != nil && !isCUIDField(f) && !f.IsGenerated
+	return f != nil && (f.Default != nil || f.Identity == "ByDefault") && !isCUIDField(f) && !f.ReadOnly()
 }
 
 // createInputGoType returns the CreateInput field type. Fields with a database

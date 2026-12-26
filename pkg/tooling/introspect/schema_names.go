@@ -286,7 +286,9 @@ func writeIRColumn(b *strings.Builder, provider string, col ColumnInfo, fieldNam
 		line += " @unique"
 	}
 	expr, note := schemaDefaultExpression(provider, f, enum)
-	if expr != "" {
+	if f.Identity != "" {
+		line += " @identity(" + f.Identity + ")"
+	} else if expr != "" {
 		line += " @default(" + expr + ")"
 	}
 	if f.NativeType != nil && f.Type == ir.FieldKindScalar {

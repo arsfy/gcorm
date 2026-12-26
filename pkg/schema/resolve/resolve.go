@@ -286,6 +286,10 @@ func (r *resolver) applyFieldAttribute(field *ir.Field, attr ast.Attribute) {
 		field.IsID = true
 	case "unique":
 		field.IsUnique = true
+	case "identity":
+		if len(attr.Args) == 1 {
+			field.Identity = exprToString(attr.Args[0].Value)
+		}
 	case "updatedAt":
 		field.IsUpdatedAt = true
 	case "map":

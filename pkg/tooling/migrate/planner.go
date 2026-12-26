@@ -4,6 +4,7 @@ package migrate
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ const (
 	RenameColumn   ChangeType = "RenameColumn"
 	AlterType      ChangeType = "AlterType"
 	AlterNull      ChangeType = "AlterNullability"
+	AlterIdentity  ChangeType = "AlterIdentity"
 	AlterDefault   ChangeType = "AlterDefault"
 	AddCheck       ChangeType = "AddCheck"
 	DropCheck      ChangeType = "DropCheck"
@@ -385,6 +387,10 @@ func compareFields(cs *Changeset, model string, oldFields, newFields []*ir.Field
 // compareField diffs a column. A generated column is read-only: its type
 // and expression are never altered, only its nullability.
 func compareField(cs *Changeset, model string, of, nf *ir.Field) {
+	if nf.Identity != "" && (of.IsGenerated || cs.Old != nil && cs.Old.Live && of.Identity == "" && isAutoIncrementDefault(fieldDefaultSignature(of))) {
+		cs.Err = fmt.Errorf("cannot automatically convert generated or nextval column %s.%s to identity; migrate its sequence explicitly", model, columnName(nf))
+		return
+	}
 	generated := of.IsGenerated || nf.IsGenerated
 	oldType := fieldTypeSignature(of)
 	newType := fieldTypeSignature(nf)
@@ -395,6 +401,11 @@ func compareField(cs *Changeset, model string, of, nf *ir.Field) {
 		})
 	}
 
+	// PostgreSQL will not DROP NOT NULL while the column is an identity.
+	removeIdentity := of.Identity != "" && nf.IsOptional && !isAutoIncrementDefault(fieldDefaultSignature(nf))
+	if removeIdentity {
+		cs.add(Change{Type: AlterDefault, Model: model, Field: columnName(nf), OldValue: fieldDefaultSignature(of), NewValue: fieldDefaultSignature(nf), OldField: of, NewField: nf})
+	}
 	if of.IsOptional != nf.IsOptional {
 		cs.add(Change{
 			Type: AlterNull, Model: model, Field: columnName(nf),
@@ -402,11 +413,21 @@ func compareField(cs *Changeset, model string, of, nf *ir.Field) {
 		})
 	}
 
-	if generated {
+	if generated || removeIdentity {
 		return
 	}
 	od := fieldDefaultSignature(of)
 	nd := fieldDefaultSignature(nf)
+	// The legacy target intentionally accepts either PostgreSQL mode.
+	if nf.Identity != "" && isAutoIncrementDefault(od) && of.Identity != nf.Identity {
+		oldMode := of.Identity
+		if oldMode == "" {
+			oldMode = "ByDefault"
+		}
+		if oldMode != nf.Identity {
+			cs.add(Change{Type: AlterIdentity, Model: model, Field: columnName(nf), OldValue: oldMode, NewValue: nf.Identity, OldField: of, NewField: nf})
+		}
+	}
 	if od != nd && !equivalentJSONDefaults(of, nf) {
 		cs.add(Change{
 			Type: AlterDefault, Model: model, Field: columnName(nf),
@@ -452,6 +473,9 @@ func databaseDefaultSignature(d *ir.DefaultValue) string {
 func fieldDefaultSignature(f *ir.Field) string {
 	if f == nil {
 		return ""
+	}
+	if f.Identity != "" {
+		return "autoincrement()"
 	}
 	if f.Default == nil && f.IsUpdatedAt && !f.IsGenerated {
 		return "now()"

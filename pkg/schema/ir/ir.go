@@ -123,9 +123,10 @@ type Field struct {
 	ModelType   string // model name for relation fields
 	IsOptional  bool
 	IsList      bool
-	IsID        bool // has @id
-	IsUnique    bool // has @unique
-	IsUpdatedAt bool // has @updatedAt
+	IsID        bool   // has @id
+	IsUnique    bool   // has @unique
+	IsUpdatedAt bool   // has @updatedAt
+	Identity    string `json:",omitempty"` // Explicit PostgreSQL mode: Always or ByDefault.
 	// IsGenerated marks a database-generated (computed) column discovered by
 	// introspection, e.g. PostgreSQL GENERATED ALWAYS AS (...) STORED. Its
 	// expression is carried in Default as dbgenerated("<expr>"). Generated
@@ -136,6 +137,9 @@ type Field struct {
 	NativeType  *NativeType // from @db.*
 	Span        ast.Span
 }
+
+// ReadOnly reports whether ordinary client writes must omit this column.
+func (f *Field) ReadOnly() bool { return f.IsGenerated || f.Identity == "Always" }
 
 // FieldKind classifies a field's type category.
 type FieldKind int

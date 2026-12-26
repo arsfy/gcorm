@@ -264,3 +264,22 @@ func TestPartialUniqueSelectors(t *testing.T) {
 		t.Fatal(unique)
 	}
 }
+
+func TestIdentityModeWrites(t *testing.T) {
+	for _, mode := range []string{"Always", "ByDefault"} {
+		schema := featureSchema("postgresql")
+		id := schema.Models[0].Fields[0]
+		id.Default = nil
+		id.Identity = mode
+		files, err := NewGenerator(schema, WithModulePath("example.com/test/gen")).Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := fileContent(t, files, "query/account.go")
+		input := regexp.MustCompile("type AccountCreateInput struct [^}]*").FindString(query)
+		write := mode == "ByDefault"
+		if regexp.MustCompile(`\bId\s+\*int\b`).MatchString(input) != write || strings.Contains(query, "func (accountIdField) Set(") != write || !strings.Contains(query, "func (accountIdField) Equals(") {
+			t.Fatalf("%s:\n%s", mode, input)
+		}
+	}
+}
