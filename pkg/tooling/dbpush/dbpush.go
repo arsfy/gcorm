@@ -838,6 +838,12 @@ func riskyChanges(cs *migrate.Changeset) []string {
 		if c.Field != "" {
 			label += "." + c.Field
 		}
+		switch c.Type {
+		case migrate.AddIndex, migrate.AddUnique:
+			label += "." + c.NewValue
+		case migrate.DropIndex, migrate.DropUnique:
+			label += "." + c.OldValue
+		}
 		label += fmt.Sprintf(" [%s]", c.Rollback)
 		out = append(out, label)
 	}

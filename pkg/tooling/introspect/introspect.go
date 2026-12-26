@@ -355,10 +355,6 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			if idx.IsUnique && len(idx.Columns) == 1 && !hasIndexExpressions(idx.Expressions) && !indexHasColumnOptions(idx) && idx.Where == "" && strings.HasPrefix(idx.Name, "sqlite_autoindex_") && uniqueCols[idx.Columns[0]] {
 				continue
 			}
-			if idx.IsUnique && idx.Where != "" {
-				fmt.Fprintf(&b, "\n  // WARNING: partial unique index %q requires custom SQL\n", idx.Name)
-				continue
-			}
 			cols := indexSchemaFields(t, idx, names.fields[t.Name])
 			if len(cols) != len(idx.Columns) {
 				fmt.Fprintf(&b, "\n  // WARNING: index %q omitted because its columns could not be represented\n", idx.Name)
@@ -378,7 +374,7 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			if !idx.IsUnique {
 				args = append(args, formatIndexColumnOptions(idx, len(cols))...)
 			} else if indexHasColumnOptions(idx) {
-				// @@unique accepts only fields, name and expressions.
+				// @@unique cannot encode per-column options.
 				fmt.Fprintf(&b, "\n  // WARNING: sort/nulls/opclass/collation options of unique index %q are not representable\n", idx.Name)
 			}
 			if idx.Where != "" {

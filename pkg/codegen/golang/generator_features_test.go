@@ -244,3 +244,23 @@ func TestEmptySchemaClientSupportsNestedTx(t *testing.T) {
 		t.Errorf("empty-schema client should support savepoints without model helpers:\n%s", c)
 	}
 }
+
+func TestPartialUniqueSelectors(t *testing.T) {
+	s := featureSchema("postgresql")
+	m := s.Models[0]
+	m.Indexes = append(m.Indexes, &ir.Index{Fields: []string{"tenant", "nickname"}, IsUnique: true, Where: "nickname IS NOT NULL"})
+	for _, f := range uniqueFields(m) {
+		if f.Name == "tenant" || f.Name == "nickname" {
+			t.Fatal(f.Name)
+		}
+	}
+	files, err := NewGenerator(s, WithModulePath("example.com/gentest/gen")).Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := fileContent(t, files, "query/account.go")
+	unique := regexp.MustCompile("type AccountWhereUniqueInput struct [^}]*").FindString(q)
+	if !strings.Contains(unique, "Id") || strings.Contains(unique, "Tenant") || strings.Contains(unique, "Nickname") {
+		t.Fatal(unique)
+	}
+}

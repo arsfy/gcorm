@@ -324,3 +324,26 @@ func TestParseMySQLEnumValues(t *testing.T) {
 		}
 	}
 }
+
+func TestPushSQLitePartialUniqueRebuild(t *testing.T) {
+	db, dsn := openTestSQLite(t)
+	const body = `datasource db { provider="sqlite" url="unused" }
+ model Item {
+ id Int @id
+ label String
+ done Boolean
+ @@unique([label], name:"one_open", where:"done=0")
+ %s
+ }`
+	for i, extra := range []string{"note String?", ""} {
+		schema := fmt.Sprintf(body, extra)
+		pushTriggerSchema(t, db, dsn, schema, i > 0)
+		requireTriggerNoop(t, db, dsn, schema)
+		if i == 0 {
+			execTriggerSQL(t, db, "INSERT INTO Item(id,label,done) VALUES (1,'a',1),(2,'a',1),(3,'a',0)")
+		}
+		if _, err := db.Exec("INSERT INTO Item(id,label,done) VALUES (4,'a',0)"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+			t.Fatalf("expected unique violation: %v", err)
+		}
+	}
+}

@@ -915,6 +915,16 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 		}
 		seenArgs[key] = true
 		isUniqueExpression := label == "@@unique" && (key == "expression" || key == "expressions")
+		if label == "@@unique" && key == "where" {
+			where, ok := arg.Value.(ast.StringLiteral)
+			if !ok || strings.TrimSpace(where.Value) == "" || strings.ContainsRune(where.Value, 0) {
+				v.addError(arg.Span.Start, "@@unique where must be a non-empty SQL string without NUL bytes")
+			}
+			if v.provider == "mysql" {
+				v.addError(arg.Span.Start, "@@unique where (partial index) is not supported by mysql")
+			}
+			continue
+		}
 		if key != "fields" && key != "name" && !isUniqueExpression {
 			v.addError(arg.Span.Start, fmt.Sprintf("unknown %s argument %q", label, key))
 		}
@@ -957,7 +967,25 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 	}
 }
 
+func hasArgument(a ast.Attribute, name string) bool {
+	for _, arg := range a.Args {
+		if arg.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *validator) validateExpressionIndexName(a ast.Attribute, label string) {
+	if label == "@@unique" && hasArgument(a, "where") {
+		for _, arg := range a.Args {
+			if name, ok := arg.Value.(ast.StringLiteral); arg.Name == "name" && ok && validTriggerName(name.Value, v.provider) {
+				return
+			}
+		}
+		v.addError(a.Span.Start, "@@unique with where requires an explicit non-empty name")
+		return
+	}
 	if !attributeHasIndexExpression(a) {
 		return
 	}
@@ -1019,6 +1047,8 @@ func (v *validator) validateIndexOptions(a ast.Attribute, fieldCount int) {
 		switch arg.Name {
 		case "", "fields":
 			continue
+		case "unique":
+			v.addError(arg.Span.Start, "@@index does not accept unique; use @@unique(..., name: ..., where: ...) for a partial unique index")
 		case "name", "where":
 			if _, ok := arg.Value.(ast.StringLiteral); !ok {
 				v.addError(arg.Span.Start, "@@index "+arg.Name+" must be a string")
@@ -1200,7 +1230,7 @@ func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
 				if a.Name != "id" && a.Name != "unique" {
 					continue
 				}
-				if a.Name == "unique" && attributeHasIndexExpression(a) {
+				if a.Name == "unique" && (attributeHasIndexExpression(a) || hasArgument(a, "where")) {
 					continue
 				}
 				if arg, ok := indexFieldsArg(a); ok {

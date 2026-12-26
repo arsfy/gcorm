@@ -324,6 +324,9 @@ func enumSignature(e *ir.Enum) string {
 func (cs *Changeset) add(c Change) {
 	if c.Rollback == "" {
 		c.Rollback = classifyRollback(c.Type)
+		if c.Type == AddIndex && c.Details["unique"] == "true" && c.Details["where"] != "" {
+			c.Rollback = ReviewRequired
+		}
 	}
 	cs.Changes = append(cs.Changes, c)
 }

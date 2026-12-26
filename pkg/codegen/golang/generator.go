@@ -944,24 +944,32 @@ func isNumericField(f *ir.Field) bool {
 	return false
 }
 
-// uniqueFields returns fields that are ID or unique.
-func uniqueFields(m *ir.Model) []*ir.Field {
-	inComposite := make(map[string]bool)
-	if m.PrimaryKey != nil {
-		for _, f := range m.PrimaryKey.Fields {
-			inComposite[f] = true
+// singleColumnKeys excludes expression and partial indexes. Their fields
+// cannot identify a row across the entire table.
+func singleColumnKeys(m *ir.Model) map[string]bool {
+	keys := make(map[string]bool)
+	if m.PrimaryKey != nil && len(m.PrimaryKey.Fields) == 1 {
+		keys[m.PrimaryKey.Fields[0]] = true
+	}
+	for _, uc := range m.UniqueConstraints {
+		if len(uc.Fields) == 1 {
+			keys[uc.Fields[0]] = true
 		}
 	}
 	for _, idx := range m.Indexes {
-		if idx.IsUnique {
-			for _, f := range idx.Fields {
-				inComposite[f] = true
-			}
+		if idx.IsUnique && idx.Where == "" && len(idx.Fields) == 1 && (len(idx.Columns) == 0 || idx.Columns[0].Expression == "") {
+			keys[idx.Fields[0]] = true
 		}
 	}
+	return keys
+}
+
+// uniqueFields returns fields that are ID or unique.
+func uniqueFields(m *ir.Model) []*ir.Field {
+	keys := singleColumnKeys(m)
 	var result []*ir.Field
 	for _, f := range m.ScalarFields() {
-		if f.IsID || f.IsUnique || inComposite[f.Name] {
+		if f.IsID || f.IsUnique || keys[f.Name] {
 			result = append(result, f)
 		}
 	}

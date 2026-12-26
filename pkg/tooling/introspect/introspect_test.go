@@ -897,3 +897,21 @@ func TestMapSQLTypeAdditional(t *testing.T) {
 		})
 	}
 }
+
+func TestPartialUniqueExport(t *testing.T) {
+	for _, provider := range []string{"sqlite", "postgresql"} {
+		table := TableInfo{Name: "items", Columns: []ColumnInfo{{Name: "id", DataType: "Int", IsPrimaryKey: true}, {Name: "label", DataType: "String"}}, Indexes: []IndexInfo{{Name: "one_label", Columns: []string{"label"}, Where: "id > 0", IsUnique: true}}}
+		if provider == "postgresql" {
+			table.Indexes[0].Expressions = []string{"lower(label)"}
+		}
+		src := GenerateSchema(provider, []TableInfo{table})
+		r := compiler.CompileFile("out.gcorm", []byte(src))
+		if r.HasErrors() || !strings.Contains(src, "@@unique") || len(r.Schema.Models[0].Indexes) != 1 {
+			t.Fatalf("%s: %v", src, r.Errors)
+		}
+		idx := r.Schema.Models[0].Indexes[0]
+		if !idx.IsUnique || idx.Where != "id > 0" || idx.Name != "one_label" || provider == "postgresql" && idx.Columns[0].Expression != "lower(label)" {
+			t.Fatalf("%+v", idx)
+		}
+	}
+}

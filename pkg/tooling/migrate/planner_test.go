@@ -1786,3 +1786,18 @@ func TestDDLDefaultExprBooleanLiterals(t *testing.T) {
 		}
 	}
 }
+
+func TestPartialUniqueTransition(t *testing.T) {
+	model := func() *ir.Model {
+		return &ir.Model{Name: "Book", Schema: "inbox", Fields: []*ir.Field{{Name: "number", DBName: "bid", ScalarType: "Int"}}}
+	}
+	before, after := model(), model()
+	before.Indexes = []*ir.Index{{Name: "one", Fields: []string{"number"}, IsUnique: true, Where: "bid>0"}}
+	after.UniqueConstraints = []*ir.UniqueConstraint{{Name: "one", Fields: []string{"number"}}}
+	cs := Diff(&ir.Schema{Models: []*ir.Model{before}}, &ir.Schema{Models: []*ir.Model{after}})
+	gen := DDLGenerator{Dialect: "postgresql", Schema: cs.New}
+	up, down := gen.GenerateUp(cs), gen.GenerateDown(cs)
+	if len(cs.Changes) != 2 || !strings.Contains(up, `DROP INDEX IF EXISTS "inbox"."one"`) || !strings.Contains(up, `ADD CONSTRAINT "one" UNIQUE ("bid")`) || !strings.Contains(down, `CREATE UNIQUE INDEX "one" ON "inbox"."Book" ("bid") WHERE bid>0`) {
+		t.Fatalf("%s\n%s", up, down)
+	}
+}

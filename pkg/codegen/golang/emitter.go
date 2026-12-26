@@ -136,20 +136,7 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 	mm.pgTableQuoted = strconv.Quote(quotePGIdent(mm.tableName))
 	mm.myTableQuoted = strconv.Quote(quoteMySQLIdent(mm.tableName))
 
-	inComposite := make(map[string]bool)
-	if m.PrimaryKey != nil {
-		for _, f := range m.PrimaryKey.Fields {
-			inComposite[f] = true
-		}
-	}
-	for _, idx := range m.Indexes {
-		if idx.IsUnique {
-			for _, f := range idx.Fields {
-				inComposite[f] = true
-			}
-		}
-	}
-
+	keys := singleColumnKeys(m)
 	var singlePKName string
 	if m.PrimaryKey != nil && len(m.PrimaryKey.Fields) == 1 {
 		singlePKName = m.PrimaryKey.Fields[0]
@@ -231,7 +218,7 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 		if fm.isList {
 			mm.listFields = append(mm.listFields, fm)
 		}
-		if f.IsID || f.IsUnique || inComposite[f.Name] {
+		if f.IsID || f.IsUnique || keys[f.Name] {
 			mm.uniqueFields = append(mm.uniqueFields, fm)
 		}
 	}

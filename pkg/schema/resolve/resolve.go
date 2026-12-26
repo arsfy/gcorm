@@ -189,7 +189,7 @@ func (r *resolver) resolveModel(m *ast.ModelDecl) *ir.Model {
 			model.Triggers = append(model.Triggers, trigger)
 		case "unique":
 			idx := r.resolveIndex(attr, true)
-			if indexHasExpression(idx) {
+			if indexHasExpression(idx) || strings.TrimSpace(idx.Where) != "" {
 				model.Indexes = append(model.Indexes, idx)
 			} else {
 				model.UniqueConstraints = append(model.UniqueConstraints, &ir.UniqueConstraint{
