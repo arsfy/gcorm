@@ -16,9 +16,12 @@ import (
 	"github.com/arsfy/gcorm/internal/config"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/buildinfo"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/dbflags"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
+
+const migrationTimestamp = "20060102_150405"
 
 // MigrationManifest describes a single migration.
 type MigrationManifest struct {
@@ -152,7 +155,8 @@ func runDiff(args []string) error {
 	orderedChanges := gen.orderedChanges(cs)
 
 	// Write migration files.
-	timestamp := time.Now().UTC().Format("20060102_150405")
+	createdAt := time.Now().UTC()
+	timestamp := createdAt.Format(migrationTimestamp)
 	dirName, migPath, err := createMigrationDirectory(migrationDir, timestamp, name)
 	if err != nil {
 		return err
@@ -199,8 +203,8 @@ func runDiff(args []string) error {
 		ID:             dirName,
 		Description:    name,
 		Checksum:       checksumString(upSQL),
-		CreatedAt:      time.Now().UTC(),
-		ToolVersion:    "0.1.0",
+		CreatedAt:      createdAt,
+		ToolVersion:    buildinfo.Version(),
 		DestructiveOps: destructiveOps,
 		ReviewRequired: reviewRequired,
 		Changes:        changeRecords,

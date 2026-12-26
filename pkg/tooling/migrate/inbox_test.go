@@ -248,3 +248,48 @@ func TestPostgresMigrationNamespaceRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInboxSnapshotSeedLifecycle(t *testing.T) {
+	compile := func(mode, file, statement string) *ir.Schema {
+		t.Helper()
+		source := `datasource db { provider="postgresql" url="unused" }
+model Clock {
+ id Int @id
+ @@map("clock")
+}
+seed Fill {
+ mode=` + mode + `
+ source=sqlFile("` + file + `")
+ dependsOn=[Clock]
+}`
+		project, err := schemautil.LoadFS(fstest.MapFS{"schema.gcorm": {Data: []byte(source)}, file: {Data: []byte(statement)}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return project.Schema
+	}
+	const initial = "INSERT INTO clock VALUES (1) ON CONFLICT DO NOTHING;"
+	const edited = "INSERT INTO clock VALUES (2) ON CONFLICT DO NOTHING;"
+	old := compile("Idempotent", "one.sql", initial)
+	snapshot, err := credentialFreeSchemaSnapshot(old)
+	if err != nil || len(snapshot.Seeds[0].Statements) != 0 {
+		t.Fatal(snapshot, err)
+	}
+	g := DDLGenerator{Dialect: "postgresql", Schema: old}
+	pathOnly := Diff(snapshot, compile("Idempotent", "two.sql", initial))
+	if pathOnly.Err != nil || !pathOnly.SeedsChanged || len(pathOnly.Seeds) != 0 || g.GenerateUp(pathOnly) != "" {
+		t.Fatalf("file-only handoff executed DML: %+v", pathOnly)
+	}
+	changed := Diff(snapshot, compile("Idempotent", "one.sql", edited))
+	if changed.Err != nil || !changed.SeedsChanged || len(changed.Seeds) != 1 || len(changed.Changes) != 0 || !strings.Contains(g.GenerateUp(changed), strings.TrimSuffix(edited, ";")) || strings.Contains(g.GenerateDown(changed), "DELETE FROM") {
+		t.Fatalf("seed-only diff: %+v", changed)
+	}
+	removed := Diff(snapshot, &ir.Schema{Datasource: old.Datasource, Models: old.Models})
+	if !removed.SeedsChanged || len(removed.Seeds) > 0 || g.GenerateUp(removed) != "" || g.GenerateDown(removed) != "" {
+		t.Fatalf("seed removal: %+v", removed)
+	}
+	once := Diff(compile("Once", "one.sql", initial), compile("Once", "one.sql", edited))
+	if once.Err == nil || !strings.Contains(once.Err.Error(), "new logical ID") || g.GenerateUp(once) != "" {
+		t.Fatalf("changed Once seed accepted: %+v", once)
+	}
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/buildinfo"
 )
 
 // testSchemaGCO is a minimal .gcorm schema used by integration tests.
@@ -87,8 +88,8 @@ func TestRunDiff(t *testing.T) {
 	if manifest.Checksum == "" {
 		t.Error("manifest checksum is empty")
 	}
-	if manifest.ToolVersion != "0.1.0" {
-		t.Errorf("manifest toolVersion = %q, want %q", manifest.ToolVersion, "0.1.0")
+	if manifest.ToolVersion != buildinfo.Version() {
+		t.Errorf("manifest toolVersion = %q, want %q", manifest.ToolVersion, buildinfo.Version())
 	}
 	if manifest.SchemaSnapshot == nil {
 		t.Fatal("manifest schema snapshot is missing")
@@ -237,6 +238,15 @@ func TestLoadPreviousSchemaUsesCreatedAtBeforeDirectoryName(t *testing.T) {
 	schema, err := loadPreviousSchema(migDir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, id := range []string{"20260101_120000_z", "20260101_120000_a"} {
+		if err := os.WriteFile(filepath.Join(migDir, id, "up.sql"), []byte("SELECT 1;"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending, err := loadLocalMigrations(migDir)
+	if err != nil || len(pending) != 2 || pending[0].ID != "20260101_120000_z" || pending[1].ID != "20260101_120000_a" {
+		t.Fatalf("migration execution order differs from snapshot order: %+v %v", pending, err)
 	}
 	if schema == nil || len(schema.Models) != 1 || schema.Models[0].Name != "Newer" {
 		t.Fatalf("loadPreviousSchema() = %#v, want snapshot from newer a migration", schema)

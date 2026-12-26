@@ -226,8 +226,11 @@ func loadLocalMigrations(migrationDir string) ([]localMigration, error) {
 		dir := filepath.Join(migrationDir, e.Name())
 		manifestPath := filepath.Join(dir, "manifest.json")
 		mData, err := os.ReadFile(manifestPath)
-		if err != nil {
+		if os.IsNotExist(err) {
 			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read migration manifest %s: %w", manifestPath, err)
 		}
 		var manifest MigrationManifest
 		if err := json.Unmarshal(mData, &manifest); err != nil {
@@ -246,7 +249,35 @@ func loadLocalMigrations(migrationDir string) ([]localMigration, error) {
 			Manifest: manifest,
 		})
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	// ReadDir orders by ID, but two generated migrations can have the same
+	// second and names sorting opposite to their snapshot dependencies.
+	// Only break ties for those generated IDs. Preserve the file order for
+	// legacy manifests without timestamps and for custom directory names.
+	const prefixLen = len(migrationTimestamp) + 1
+	for start := 0; start < len(list); {
+		id := list[start].ID
+		if len(id) <= prefixLen || id[prefixLen-1] != '_' {
+			start++
+			continue
+		}
+		if _, err := time.Parse(migrationTimestamp, id[:prefixLen-1]); err != nil {
+			start++
+			continue
+		}
+		end := start + 1
+		dated := !list[start].Manifest.CreatedAt.IsZero()
+		for end < len(list) && strings.HasPrefix(list[end].ID, id[:prefixLen]) {
+			dated = dated && !list[end].Manifest.CreatedAt.IsZero()
+			end++
+		}
+		if dated && end-start > 1 {
+			group := list[start:end]
+			sort.SliceStable(group, func(i, j int) bool {
+				return group[i].Manifest.CreatedAt.Before(group[j].Manifest.CreatedAt)
+			})
+		}
+		start = end
+	}
 	return list, nil
 }
 
