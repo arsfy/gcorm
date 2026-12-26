@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/arsfy/gcorm/internal/pgsql"
+	"github.com/arsfy/gcorm/internal/sqlitelex"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 )
 
@@ -960,13 +961,19 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 			where, ok := arg.Value.(ast.StringLiteral)
 			if !ok || strings.TrimSpace(where.Value) == "" || strings.ContainsRune(where.Value, 0) {
 				v.addError(arg.Span.Start, "@@unique where must be a non-empty SQL string without NUL bytes")
-			} else if v.provider == "postgresql" {
-				if err := pgsql.CheckExpression(where.Value); err != nil {
-					v.addError(arg.Span.Start, "@@unique where: "+err.Error())
-				}
+				continue
 			}
-			if v.provider == "mysql" {
+			var err error
+			switch v.provider {
+			case "mysql":
 				v.addError(arg.Span.Start, "@@unique where (partial index) is not supported by mysql")
+			case "sqlite":
+				err = sqlitelex.CheckPredicate(where.Value)
+			default:
+				err = pgsql.CheckExpression(where.Value)
+			}
+			if err != nil {
+				v.addError(arg.Span.Start, "@@unique where: "+err.Error())
 			}
 			continue
 		}
@@ -1116,7 +1123,7 @@ func (v *validator) validateIndexOptions(a ast.Attribute, fieldCount int) {
 		case "collate", "collation":
 			v.validateIndexOptionValues(arg, fieldCount, nil, "")
 		case "expression", "expressions":
-			v.validateIndexExpressionArg(arg, fieldCount, "@@index")
+			v.validateIndexExpressionArg(arg, fieldCount, "@@index", false)
 		default:
 			v.addWarning(arg.Span.Start, fmt.Sprintf("unknown @@index argument %q", arg.Name))
 		}
@@ -1126,12 +1133,12 @@ func (v *validator) validateIndexOptions(a ast.Attribute, fieldCount int) {
 func (v *validator) validateIndexExpressions(a ast.Attribute, fieldCount int, label string) {
 	for _, arg := range a.Args {
 		if arg.Name == "expression" || arg.Name == "expressions" {
-			v.validateIndexExpressionArg(arg, fieldCount, label)
+			v.validateIndexExpressionArg(arg, fieldCount, label, hasArgument(a, "where"))
 		}
 	}
 }
 
-func (v *validator) validateIndexExpressionArg(arg ast.AttributeArg, fieldCount int, label string) {
+func (v *validator) validateIndexExpressionArg(arg ast.AttributeArg, fieldCount int, label string, partialUnique bool) {
 	values := indexOptionExprs(arg.Value)
 	if len(values) != 1 && len(values) != fieldCount {
 		v.addError(arg.Span.Start, fmt.Sprintf("%s %s option has %d value(s), expected 1 or %d", label, arg.Name, len(values), fieldCount))
@@ -1143,6 +1150,11 @@ func (v *validator) validateIndexExpressionArg(arg ast.AttributeArg, fieldCount 
 		if !ok {
 			v.addError(expr.ExprSpan().Start, label+" "+arg.Name+" values must be strings")
 			continue
+		}
+		if partialUnique {
+			if err := pgsql.CheckExpression(literal.Value); err != nil {
+				v.addError(literal.Span.Start, label+" expression: "+err.Error())
+			}
 		}
 		if strings.TrimSpace(literal.Value) != "" {
 			hasExpression = true

@@ -26,6 +26,9 @@ func TestCompilePartialUnique(t *testing.T) {
 		}
 	}
 	for _, tt := range []struct{ provider, attr, want string }{
+		{"sqlite", `@@unique([uid],name:"open",where:"id > 0; DELETE FROM Notice")`, "statement delimiter"},
+		{"postgresql", `@@unique([uid],name:"open",where:"id > 0",expression:"coalesce(uid,0)); DROP TABLE t; --")`, "@@unique expression"},
+		{"sqlite", `@@unique([uid],name:"open",where:"id > 0",expression:"lower(uid)")`, "only supported by postgresql"},
 		{"mysql", `@@unique([uid],name:"open",where:"id>0")`, "not supported by mysql"},
 		{"postgresql", `@@unique([uid],where:"uid>0")`, "explicit non-empty name"},
 		{"postgresql", `@@unique([uid],name:"bad",where:" ")`, "non-empty SQL"},

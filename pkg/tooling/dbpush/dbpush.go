@@ -15,6 +15,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/arsfy/gcorm/internal/sqlitelex"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/buildinfo"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
@@ -2222,7 +2223,7 @@ func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.
 				if err := db.QueryRowContext(ctx, "SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = ?", idx.name).Scan(&createSQL); err != nil {
 					return err
 				}
-				where := sqliteIndexPredicate(createSQL)
+				where := sqlitelex.IndexPredicate(createSQL)
 				if where == "" {
 					return fmt.Errorf("cannot read SQLite partial index %q predicate", idx.name)
 				}
