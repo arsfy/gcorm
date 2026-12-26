@@ -124,19 +124,37 @@ Fix:
 
 1. Review the schema change.
 2. Back up important data.
-3. Run:
+3. Inspect the SQL on a recent restore before applying it.
 
 ```sh
-gco db push --force
+gco db push --dry-run --force
 ```
 
 ## Migrate Dev Or Deploy Did Not Apply SQL
 
-Current migration commands generate or inspect migration files. They do not
-currently execute SQL against a live database.
+Check whether the command had a connection. `dev` generates files and
+`deploy` lists local migrations when no URL is available. With a connection
+both can write to the database. Use `gco migrate status --dir migrations`
+with the same `--url` and provider as Deploy. Confirm the migration
+directory, namespace, checksums and any failed history entries. A release
+containing the migration directory alone should pass an explicit URL.
 
-Use `gco db push` for direct development synchronization, or apply reviewed SQL
-through your deployment system.
+## PostgreSQL declaration diagnostics
+
+| Diagnostic | What to check |
+| --- | --- |
+| `@@index does not accept unique` | Use a named `@@unique` and verify existing duplicates against the predicate |
+| `external index … is missing` | Confirm the DBA-created index or switch responsibility explicitly |
+| `protected index` | Inspect the table and column dependencies before releasing protection |
+| `requires explicit adoption` | Compare the signature, function attributes, trigger events and arguments with the live objects |
+| `ownership or object attributes changed` | Check the registered OID, extension membership and custom settings before retrying |
+| `NOT VALID` or inherited check | Review and resolve the unsupported state with a manual migration |
+| `sqlFile` | Resolve the literal from the declaring file, verify UTF-8 and include the SQL in your embed pattern |
+| `Once seed … checksum changed` | Keep the applied file immutable and give new initialization work a fresh ID |
+| `enum changes were already committed` | Inspect the committed labels before repairing the failed final transaction |
+
+See [PostgreSQL adoption](DB-Push.md#adopting-an-existing-postgresql-project)
+for the complete review procedure.
 
 ## Introspect Did Not Generate A Full Schema
 
@@ -155,8 +173,10 @@ through your deployment system.
   or keep the column out of pushes.
 - `schema = "..."` in the datasource: the tables were read from that
   non-`public` PostgreSQL schema, so later pushes keep targeting it.
-- `// WARNING:` comments for partial unique indexes and unique-index options
-  that the schema language cannot express. Recreate those with custom SQL.
+- Named `@@unique(where: ...)` declarations for partial unique indexes.
+  Review `@@unmanagedIndex` declarations and warnings about unrepresentable
+  options. A bare database cannot reconstruct a seed. Use `--schema` to
+  retain the prior project's explicit ownership and referenced SQL files.
 - Enum values or names with `@map`/`@@map`: the database label was not a valid
   schema identifier and was renamed in the schema only.
 

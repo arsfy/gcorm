@@ -52,11 +52,15 @@ gco validate --config gco.config.yaml
 
 ## gco fmt
 
-Format schema files.
+Format schema files. `--schema` discovers a project recursively. A positional
+directory selects its immediate `.gcorm` files. Use `--check` to detect changes
+without writing. SQL references stay in the schema and the referenced files
+are left untouched.
 
 ```sh
 gco fmt
 gco fmt --schema schema
+gco fmt --schema schema --check
 ```
 
 ## gco generate
@@ -74,6 +78,7 @@ Flags:
 
 - `--schema <path>`
 - `--config <path>`
+- `--output <path>`
 - `--dry-run`
 
 ## gco db push
@@ -81,7 +86,7 @@ Flags:
 Push schema changes directly to a database.
 
 ```sh
-gco db push
+gco db push --schema schema --dry-run
 gco db push --schema schema
 gco db push --url "$DATABASE_URL"
 gco db push --force
@@ -92,7 +97,14 @@ Flags:
 - `--schema <path>`
 - `--config <path>`
 - `--url <connection-url>`
-- `--force`
+- `--dry-run` previews the live plan without applying changes or running seeds.
+- `--force` allows reviewed risky operations, including a risky preview.
+- `--adopt-function <LogicalName>` approves an equivalent external PostgreSQL function.
+- `--adopt-trigger <Model.trigger>` approves a matching shared trigger binding.
+
+Repeat adoption flags for multiple objects. `--force` never substitutes for
+explicit adoption. Unknown flags, empty values and duplicate scalar flags
+on database commands produce errors before execution.
 
 Supported providers:
 
@@ -148,23 +160,36 @@ Create a development migration using the same diff path as `migrate diff`.
 gco migrate dev --name add_posts
 ```
 
-Current behavior: this command generates migration files and prints what would
-be applied. It does not currently execute SQL against a live database.
+With a connection the command deploys pending migrations. Use `migrate diff`
+when you only want files.
 
 ## gco migrate deploy
 
-Inspect migration directories for deployment.
+Run pending migrations against the configured database.
 
 ```sh
-gco migrate deploy --dir migrations
+gco migrate deploy --dir migrations --provider postgresql --url "$DATABASE_URL"
 ```
 
-Current behavior: this command reads migration directories and manifests. It
-does not currently execute SQL against a live database.
+Use `--schema` or `--config` to discover the datasource. An explicit
+`--url` lets Deploy run with migration files alone. Without a connection
+this command can only list directories. Review generated SQL before
+deployment, including seed statements and enum transaction boundaries.
+
+## gco migrate status
+
+```sh
+gco migrate status --dir migrations --provider postgresql --url "$DATABASE_URL"
+```
+
+Compare local migrations and checksums with the database history. The
+command requires a connection and can initialize history metadata.
 
 ## gco migrate resolve
 
-Validate and resolve migration state.
+Record a verified repair to migration history. Choose one action.
+Neither action executes a rollback script. Supply a URL or datasource
+to persist the resolution. See [Migrations](Migrations.md#resolve-command).
 
 ```sh
 gco migrate resolve --applied 20260101_120000_init
@@ -177,12 +202,15 @@ Generate a schema file from an existing database.
 
 ```sh
 gco introspect --url "$DATABASE_URL"
-gco introspect --url "$DATABASE_URL" --provider postgresql --output schema
+gco introspect --url "$DATABASE_URL" --provider postgresql --schema schema --output review
 ```
 
 The command writes `schema.gcorm` to the output directory and refuses to write
 it if the generated text does not compile. It includes managed trigger
-declarations. See [Database Triggers](Triggers.md).
+declarations. `--schema` supplies prior ownership, logical names and SQL
+sources. The exporter can retain referenced files and explicit seeds.
+A bare database cannot reconstruct seed intent. Use a fresh output
+directory and read [Reverse export](DB-Push.md#reverse-export).
 
 The generated schema keeps:
 
@@ -200,8 +228,11 @@ The generated schema keeps:
 - one relation field per foreign key plus back-relation fields on the
   referenced model; several foreign keys to the same table are named after
   their columns (`author_id` -> `author`, back-relation `posts_author`);
-- `@@index` sort, nulls, operator class and collation options. Unique indexes
-  cannot carry these options and get a warning comment instead.
+- `@@index` sort, nulls, operator class and collation options.
+- Named partial unique indexes on PostgreSQL and SQLite.
+- PostgreSQL identity modes, supported checks and registered functions.
+  PostgreSQL indexes with unrepresentable definitions are protected as
+  external. Review warnings before using the exported schema.
 
 Nullable PostgreSQL array columns are emitted as non-null lists because a
 schema type cannot be both a list and optional.

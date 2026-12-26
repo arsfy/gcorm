@@ -99,6 +99,58 @@ Run schema and code generation benchmarks:
 go test -bench=. -benchmem ./pkg/schema/compiler/... ./pkg/codegen/golang/...
 ```
 
+## Schema management benchmarks
+
+The inbox fixture in `testdata/inbox` has ten models across two PostgreSQL
+schemas, named checks, partial indexes, three functions, three shared
+trigger bindings and one idempotent seed. Run the in-memory cases from
+the module root. To include live Push, set `GCO_TEST_POSTGRES_URL` to an
+isolated test database where schema creation and cleanup are permitted.
+
+```sh
+go test -run '^$' -bench '^(BenchmarkInbox|BenchmarkPostgresInboxPush)$' \
+  -benchmem -benchtime=1s -count=3 ./pkg/tooling/dbpush
+```
+
+These are medians of three runs on an Apple M1 Pro, darwin/arm64, Go
+1.27.5. The baseline used the same inbox features before the planner
+optimization in `97e69ff`. The second run includes validation and ownership
+hardening through `0ecb6c0`. The figures measure tooling work.
+
+| In-memory operation | Earlier time | Later time | Earlier bytes/op | Later bytes/op | Allocations/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Load and compile MapFS | 109.17 µs | 107.95 µs | 135,643 | 137,446 | 827 → 843 |
+| Compare unchanged schemas | 58.80 µs | 33.59 µs | 58,168 | 26,264 | 1,183 → 492 |
+| Plan and render initial DDL | 78.91 µs | 55.68 µs | 125,112 | 81,798 | 1,258 → 902 |
+
+The planner reuses static normalization data and avoids building maps for
+absent objects. The unchanged diff used about 43% less time and 55% fewer
+allocated bytes in this sample. The extra validation added a small amount
+of compiler allocation. Run the benchmarks again on your workload.
+
+The live cases used PostgreSQL 17.12 in local Docker through a warm
+connection pool. Every iteration includes source compilation and live
+catalog comparisons on an already provisioned database.
+
+| Live operation | Median | Range across runs |
+| --- | ---: | ---: |
+| Dry run | 19.52 ms | 18.88–20.17 ms |
+| Push with no seeds | 22.88 ms | 22.83–23.42 ms |
+| Push with one idempotent seed | 23.26 ms | 23.16–24.09 ms |
+
+The two real Push ranges overlap. This sample cannot isolate the incremental
+seed cost. It also does not estimate cold startup, large-table validation,
+network latency in production or query throughput. Catalog round trips and
+transaction work dominate the measured local Push. PostgreSQL can use
+temporary tables and rolled-back savepoints to compare expressions. Real
+pushes write an audit row even without structural changes.
+
+Measure index builds, check validation, lock waits and trigger write costs
+on a realistic restore. Use an explicit migrator job to avoid several
+workers competing for the same advisory lock. Scope managed schemas
+deliberately. Measure MySQL and SQLite deployment times independently,
+especially SQLite rebuilds and MySQL multi-statement DDL.
+
 ## Interpreting Results
 
 Schema parsing and generation are offline developer operations. Runtime

@@ -110,6 +110,40 @@ or destroy database objects.
 Use separate database credentials for schema management. Application runtime
 credentials usually should not have permission to drop tables or alter schemas.
 
+### PostgreSQL source and ownership review
+
+- Treat every `.gcorm` file, referenced SQL file, generated migration and
+  introspection export as executable input. Restrict write access to the
+  project, build artifacts and migration directory. Review diffs in
+  functions, predicates, checks and seed files before running the CLI.
+- `sqlFile` accepts only literal relative paths. Disk loading uses a
+  confined project root and rejects symbolic links in the SQL path.
+  A custom `fs.FS` or `compiler.SQLResolver` is part of the trusted
+  application. It must confine reads to the intended source tree.
+- Lexical checks preserve statement boundaries. They cannot make arbitrary
+  SQL safe. A DML statement can invoke functions, fire triggers or affect
+  existing data. Keep seed data non-sensitive, make `Idempotent` actions
+  safe to repeat, and avoid nontransactional side effects.
+- Prefer database roles with access only to the intended schemas.
+  Qualify references inside function and trigger bodies. Restrict who can
+  create objects in the deployment search path, including `public` when
+  present. Review grants separately, including who can execute functions.
+  A successful adoption leaves existing privileges in place.
+- Only the migrator should modify `__gco_objects`, `__gco_unmanaged_indexes`,
+  `__gco_seeds`, `__gco_migrations` or `__gco_schema_pushes`. Metadata and
+  OID checks help detect replaced objects. Anyone able to rewrite these
+  records can change the tool's ownership or history decisions.
+- The PostgreSQL advisory lock serializes cooperating GCORM operations.
+  Coordinate other DDL writers separately. `--force` is insufficient to
+  adopt objects, release explicit protection or rewrite unsupported
+  functions such as `SECURITY DEFINER` or extension members.
+- A preview can contain schema SQL and complete function bodies. Seed
+  reports contain IDs, modes and checksums. The migration files and
+  `migrate init-sql` contain actual DML. Protect build logs, database
+  statement logs and error reporting. Avoid secrets in all SQL sources.
+  Prefer environment-backed credentials. Be aware that a shell-expanded
+  `--url` may be visible to process inspection tools.
+
 ## Operational Recommendations
 
 - Use least-privilege database users.

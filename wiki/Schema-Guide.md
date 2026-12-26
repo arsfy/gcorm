@@ -12,10 +12,26 @@ datasource  Database provider and URL
 generator   Code generation settings
 model       Database table model
 enum        Enumeration type
+function    PostgreSQL function and its dependencies
+seed        PostgreSQL initialization DML
 ```
 
 GCORM supports multiple `.gcorm` files. Files are discovered from the configured
 schema roots and merged in deterministic path order.
+
+### Support by provider
+
+| Declaration | PostgreSQL 17 | SQLite | MySQL 8.4 |
+| --- | --- | --- | --- |
+| `@@index(where: ...)` and named `@@unique(where: ...)` on columns | Yes | Yes | Rejected |
+| Index expressions, including a partial unique expression | Yes | Rejected | Rejected |
+| `@@unmanagedIndex`, `@@check`, `@identity` | Yes | Rejected | Rejected |
+| Single-event `@@trigger` with an inline body | Yes | Yes | Yes |
+| `columns` for an update event | Yes | Yes | Rejected |
+| `events`, shared trigger functions, `args`, `sqlFile`, `function` and `seed` | Yes | Rejected | Rejected |
+
+The table describes GCORM schema support. Existing unconditional keys and
+`@default(autoincrement())` continue to work on all three providers.
 
 ## Datasource
 
@@ -153,6 +169,31 @@ Default semantics:
   `dbgenerated`) is filled by the database when the value is omitted.
 - Enum defaults store the enum value's `@map` name when it has one.
 
+### PostgreSQL identity columns
+
+```gcorm
+model Outbox {
+  id        BigInt @id @identity(Always)
+  chapterId BigInt @unique @map("chapter_id")
+
+  @@map("outbox")
+  @@schema("inbox")
+}
+```
+
+Use `@identity(Always)` to let the database supply every ordinary insert ID.
+The generated client can read and filter on it. Normal writes omit the field
+and reject explicit assignments. A controlled SQL import can use
+`OVERRIDING SYSTEM VALUE`. Use `@identity(ByDefault)` to allow explicit
+values as well. Check the sequence after importing explicit values.
+
+Both modes require a non-null scalar `SmallInt`, `Int` or `BigInt`. Do not
+combine them with `@default`. PostgreSQL introspection records the actual
+identity mode. A legacy `@default(autoincrement())` creates a `BY DEFAULT`
+identity and accepts either existing mode. An ordinary `nextval(...)`
+default needs a reviewed conversion before adopting an explicit mode.
+See [identity changes](Migrations.md#identity-mode-changes).
+
 ### Native Types
 
 `@db.*` annotations are checked against the datasource provider and the field
@@ -276,12 +317,170 @@ Single-column example:
 @@index([clickhouseRecordedAt], name: "idx_ihce_retry", where: "clickhouse_recorded_at IS NULL")
 ```
 
-`where` and `expression(s)` are database SQL, not GCORM expressions. Use
-database column names, including names declared with `@map`, in these values.
-Partial indexes are supported by PostgreSQL and SQLite. Expression options are
-PostgreSQL-only; schemas using them with MySQL or SQLite fail validation. MySQL
-does not support partial indexes, so GCORM will not emit a valid MySQL partial
-index for schemas that use `where`.
+Use physical database column names inside SQL expressions and predicates.
+Write the corresponding schema field names in the field list. GCORM resolves
+`@map` there and preserves SQL text as written.
+
+### Conditional uniqueness
+
+```gcorm
+model Notification {
+  id     BigInt    @id @default(autoincrement())
+  uid    BigInt
+  bid    BigInt?
+  kind   String
+  readAt DateTime? @map("read_at")
+  total  Int       @default(1)
+
+  @@unique([uid, bid], name: "one_open_book", where: "kind = 'comic_update' AND read_at IS NULL")
+  @@map("notification")
+}
+```
+
+For each non-null `(uid, bid)` this permits one unread comic update and any
+number of read updates. Null keys keep the database's usual null semantics.
+Each predicate needs a distinct, explicit name. Use `@@unique` for this
+rule. `@@index(unique: true)` is a compile error. Removing `where` from a
+plain column key changes the index into a table-wide unique constraint.
+
+A partial or expression index cannot establish a relation target or a global
+unique selector for the generated client. To use the partial index as a
+PostgreSQL conflict target, include its predicate in reviewed SQL.
+
+```sql
+INSERT INTO notification AS n (uid, bid, kind)
+VALUES (7, 42, 'comic_update')
+ON CONFLICT (uid, bid) WHERE kind = 'comic_update' AND read_at IS NULL
+DO UPDATE SET total = n.total + 1
+RETURNING total;
+```
+
+PostgreSQL also accepts `expression` or `expressions` together with `where`.
+SQLite supports column keys. SQLite introspection stops on expression keys
+and on partial unique keys with custom collation or descending order, since
+export or table rebuild could otherwise change their meaning.
+
+### External indexes
+
+Use `@@unmanagedIndex("one_open_book")` on the model when another tool owns
+that PostgreSQL index. Remove the managed declaration for the same name.
+GCORM preserves the index and warns if it is missing. This declaration
+provides no uniqueness guarantee on a new database. It cannot protect a
+primary key or unique constraint. Review [ownership transfers](DB-Push.md#external-index-ownership)
+before removing a declaration.
+
+## PostgreSQL checks
+
+```gcorm
+model Broadcast {
+  id     BigInt  @id @identity(ByDefault)
+  kind   String
+  postId BigInt? @map("post_id")
+
+  @@check(name: "allowed_kind", expression: "kind IN ('announcement', 'post_announcement')")
+  @@check(name: "post_required", expression: "(kind = 'post_announcement') = (post_id IS NOT NULL)")
+  @@map("broadcast")
+}
+```
+
+Give each check a distinct name on the table. A check rejects a row when
+its expression is false. An unknown result from a null operand can pass.
+Use required fields or explicit null tests where needed. Write a single
+trusted expression without comments or a statement terminator. GCORM
+manages validated local checks and stops on unsupported catalog states
+such as `NOT VALID`. See [migration review](Migrations.md#postgresql-objects-and-ordering).
+
+## PostgreSQL functions and SQL files
+
+Keep the following declaration next to a `functions` directory and the
+`Outbox` model shown above.
+
+```gcorm
+function InboxChapter {
+  schema     = "inbox"
+  name       = "chapter"
+  parameters = [param("p_chapter", "int8")]
+  returns    = "void"
+  language   = "plpgsql"
+  body       = sqlFile("functions/chapter.sql")
+  dependsOn  = [Outbox]
+}
+```
+
+Put only the body in `functions/chapter.sql`. GCORM generates the
+`CREATE FUNCTION` statement and chooses a dollar quote delimiter.
+
+```sql
+BEGIN
+  INSERT INTO inbox.outbox(chapter_id) VALUES (p_chapter)
+  ON CONFLICT (chapter_id) DO NOTHING;
+END;
+```
+
+- `InboxChapter` is the logical name used by other declarations. PostgreSQL
+  identity uses the physical schema, function name and ordered input types.
+  `int8` and `bigint` identify the same argument type. Overloads need
+  different logical names.
+- Specify `schema`, `name`, `parameters`, `returns`, `language` and `body`.
+  The body can also be a string literal. Use `sql` or `plpgsql`.
+  Named inputs accept integer, floating point, numeric, boolean, text,
+  varchar, date, time, timestamp, timestamptz, interval, uuid, bytea, json
+  and jsonb types. Returns can also be `void` or `trigger`. OUT, VARIADIC,
+  default arguments, custom types and set returns are unsupported.
+- List model and function logical names in `dependsOn`. GCORM checks names
+  and cycles, then orders functions by these dependencies. It does not infer
+  calls from SQL bodies. Use schema-qualified references and grant the
+  caller the necessary access. Functions execute with invoker rights.
+- [Shared trigger functions](Triggers.md#shared-postgresql-functions) use
+  `parameters = []`, `returns = "trigger"` and `language = "plpgsql"`.
+
+`sqlFile` takes a literal path relative to the declaring `.gcorm` file.
+Use `/` separators and regular, nonempty UTF-8 files without NUL bytes.
+Absolute paths, URLs, backslashes, `.` and `..` components and symbolic
+links in SQL paths are rejected by the project loaders. Reference only
+trusted files. The SQL remains executable code.
+
+CLI validation, generation, migrations and embedded Push load the same
+sources. Formatting preserves the reference and leaves SQL files alone.
+Only referenced SQL paths and bytes affect the schema hash. Projects with
+external SQL use root-relative names for all inputs. Other projects retain
+the previous hash scheme. In-memory compiler callers can pass a confined
+resolver to `compiler.CompileWithSQL`. `CompileFile` never searches the
+working directory for SQL.
+
+## PostgreSQL initialization data
+
+```gcorm
+model Clock {
+  singleton Boolean @id @default(true)
+  revision  BigInt  @default(0)
+
+  @@check(name: "clock_true", expression: "singleton")
+  @@map("clock")
+  @@schema("inbox")
+}
+
+seed InboxClock {
+  mode      = Idempotent
+  source    = sqlFile("seeds/clock.sql")
+  dependsOn = [Clock]
+}
+```
+
+In `seeds/clock.sql`, preserve an existing revision with a conflict clause.
+
+```sql
+INSERT INTO inbox.clock(singleton, revision)
+VALUES (true, 0) ON CONFLICT (singleton) DO NOTHING;
+```
+
+Use `Idempotent` to run after each real Push. The author must make repeats
+safe. Use `Once` for a stable logical ID that must run only once per
+metadata namespace. Changing the contents of an applied `Once` file
+requires a new logical ID. A seed may depend on models and functions.
+Use trusted initialization DML only. Keep transaction control, backfills
+and external side effects out of seeds. See [Push results](Embedded-DB-Push.md#results-and-initialization)
+and [migration behavior](Migrations.md#seed-migrations).
 
 ## Relations
 

@@ -1,3 +1,48 @@
+## Unreleased
+
+### Added
+
+- Named partial unique indexes on PostgreSQL and SQLite. The compiler,
+  planner, introspection and generated client distinguish conditional
+  uniqueness from a table-wide key.
+- PostgreSQL `@@unmanagedIndex` protection, named `@@check` rules and
+  `@identity(Always)` or `@identity(ByDefault)`.
+- Confined `sqlFile` sources for PostgreSQL function bodies, inline triggers
+  and initialization data. Migration snapshots retain executable function
+  definitions and relative source paths.
+- PostgreSQL functions with normalized signatures, explicit dependencies,
+  ownership tracking and opt-in adoption of equivalent functions and
+  shared triggers. Multi-event bindings support ordered `TG_ARGV` strings.
+- `Once` and `Idempotent` seeds with separate reporting, transaction
+  protection and shared Once history across Push and Deploy.
+- CLI `db push --dry-run`, repeatable `--adopt-function` and
+  `--adopt-trigger` flags, `introspect --schema` for project-aware exports,
+  and `fmt --schema` for recursive formatting.
+- Inbox integration fixtures, generated-client tests, migration rollback
+  tests, concurrent CLI initialization and reproducible planner benchmarks.
+
+### Changed
+
+- `@@index(unique: ...)` and ambiguous uniqueness options now fail validation.
+  Use `@@unique` and verify existing duplicates before applying.
+  Unsupported providers reject the new syntax. See the
+  [provider matrix](wiki/Schema-Guide.md#support-by-provider).
+- Database commands reject unknown flags and missing values before connecting.
+  Push reports ownership changes and seed actions separately from structural
+  changes. `Noop` can be true when initialization work is performed.
+- PostgreSQL migration deployment pins the history namespace and advisory
+  lock through enum and final transaction phases. Generated migrations
+  within one second use their manifest creation order.
+- Reduced index normalization and unchanged-diff allocation costs. See
+  [schema management benchmarks](wiki/Performance.md#schema-management-benchmarks).
+
+### Upgrade
+
+Upgrade the CLI, module and embedded migrator together. Include all SQL
+files and test a preview on a restore. Verify protected indexes, ownership,
+grants and seed behavior before retiring duplicate application DDL.
+See [the handoff checklist](wiki/DB-Push.md#adopting-an-existing-postgresql-project).
+
 ## v0.2.9
 
 ### Added

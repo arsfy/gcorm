@@ -2,8 +2,8 @@
 
 Declare a row-level database trigger with `@@trigger` inside the model whose
 table fires it. PostgreSQL, MySQL, and SQLite support `Before` and `After`
-triggers for `Insert`, `Update`, and `Delete`. Each declaration takes one timing
-and one event. Add a separate declaration for each additional event.
+triggers for `Insert`, `Update`, and `Delete`. Use one `event` per declaration
+on SQLite and MySQL. On PostgreSQL choose either `event` or an `events` list.
 
 ## SQLite and MySQL
 
@@ -38,8 +38,8 @@ quote, and `\\` for a backslash inside the schema string.
 
 Use the same models with a PostgreSQL datasource and provide a complete
 PL/pgSQL function body. GCORM creates the associated trigger function in the
-table's schema: the `@@schema` of the model, or the active schema when the
-model has none. The function captures the migration session's `search_path`,
+table's schema. This is the model's `@@schema` or the active schema when
+the model has none. The function captures the migration session's `search_path`,
 so qualify references to tables in other schemas inside the body. When a
 model's `@@schema` changes, the function moves with the table.
 
@@ -56,6 +56,90 @@ Return `NEW` from a `Before` insert or update to write the row, including any
 changes the trigger made to `NEW`. Return `OLD` from a `Before` delete to let the
 operation proceed. PostgreSQL ignores the return value of `After` triggers.
 [PostgreSQL trigger functions](https://www.postgresql.org/docs/current/plpgsql-trigger.html)
+
+PostgreSQL inline triggers also accept `body: sqlFile("functions/order.sql")`.
+The file contains the complete PL/pgSQL body, including `BEGIN` and `END;`.
+A private helper named `__gco_trg_…` belongs to the trigger. If the trigger
+was deleted manually, GCORM can reuse its unchanged, unreferenced helper.
+A conflicting helper or unsupported execution setting requires manual review.
+
+## Shared PostgreSQL functions
+
+A function declaration can serve several tables. The following example
+records the table name, source ID and operation on each qualifying write.
+
+```gcorm
+model Audit {
+  id       BigInt @id @identity(Always)
+  source   String
+  sourceId BigInt @map("source_id")
+  op       String
+
+  @@map("audit")
+  @@schema("inbox")
+}
+
+function InboxSourceChange {
+  schema     = "inbox"
+  name       = "source_change"
+  parameters = []
+  returns    = "trigger"
+  language   = "plpgsql"
+  body       = sqlFile("functions/source_change.sql")
+  dependsOn  = [Audit]
+}
+
+model Comment {
+  cid     BigInt @id
+  content String @map("body")
+  likes   Int    @default(0)
+
+  @@map("comment")
+  @@trigger(
+    name: "inbox_comment",
+    timing: After,
+    events: [Insert, Delete, Update],
+    columns: [content],
+    function: InboxSourceChange,
+    args: ["cid"]
+  )
+}
+```
+
+Save this body in `functions/source_change.sql` relative to the declaration.
+
+```sql
+DECLARE
+  row_data jsonb;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    row_data := to_jsonb(OLD);
+  ELSE
+    row_data := to_jsonb(NEW);
+  END IF;
+  INSERT INTO inbox.audit(source, source_id, op)
+  VALUES (TG_TABLE_NAME, (row_data ->> TG_ARGV[0])::bigint, TG_OP);
+  RETURN NULL;
+END;
+```
+
+For a second table, reference `InboxSourceChange` and pass its physical
+key name in `args`. GCORM resolves the logical function name and emits a
+schema-qualified call even when two schemas have functions with identical
+physical names.
+
+- Choose exactly one of `body` and `function`. Only `function` accepts
+  `args`. Each argument is a string available through `TG_ARGV`. Order,
+  empty strings, quotes and backslashes are preserved.
+- Supply at least one event and no duplicates. Event order has no effect.
+  The example fires on all inserts and deletes, and only on updates that
+  set `body`. Updating just `likes` produces no audit row.
+- Changing the function body alone preserves its bindings. Removing a
+  binding leaves the shared function and its other callers intact.
+  Removing the last binding also leaves a declared function in place.
+- Use [explicit adoption](DB-Push.md#adopting-an-existing-postgresql-project)
+  for matching native functions and triggers. GCORM checks both objects
+  separately and records their identities.
 
 ## Limiting Update Triggers to Columns
 
@@ -80,8 +164,8 @@ model Product {
 }
 ```
 
-- `columns` is valid only with `event: Update` and must list distinct scalar
-  fields of the same model.
+- `columns` requires `event: Update` or a PostgreSQL `events` list that includes
+  `Update`. List distinct scalar fields on the same model.
 - MySQL has no `UPDATE OF` clause, so `columns` fails validation there. Compare
   `OLD` and `NEW` values in the trigger body instead.
 - The trigger fires when a listed column appears in the `UPDATE`'s `SET`
@@ -101,8 +185,8 @@ model Product {
 - Treat trigger bodies as trusted SQL. GCORM validates the declaration
   arguments. The database validates the SQL when it compiles or executes the
   trigger.
-- For features such as statement-level triggers, `WHEN` clauses, or multi-event
-  triggers, use custom SQL migrations.
+- Use custom SQL migrations for statement-level triggers, `WHEN` clauses,
+  constraint triggers and transition tables.
 
 ## Applying Changes
 
@@ -129,9 +213,9 @@ dropped. Correct the definition and rerun the push to create the missing
 trigger.
 
 `gco introspect` writes managed trigger definitions back to `.gcorm`. Existing
-triggers created by custom SQL stay outside GCORM's management. A declaration
-that reuses an existing unmanaged name produces a database error. Dropping a
-table also drops its triggers.
+triggers created by custom SQL stay external until explicitly adopted.
+An external trigger with a matching name can block creation. Dropping a
+table also drops its triggers, so inspect native bindings before approval.
 
 During a SQLite table rebuild, `db push` restores native triggers attached to
 the rebuilt table and checks that managed triggers compile against the new

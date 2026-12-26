@@ -18,6 +18,9 @@ The project is designed around generated Go code: define your data model in
   aggregate, and group-by operations
 - Parameterized SQL generation for normal user-provided values
 - PostgreSQL, MySQL, and SQLite dialect support
+- Named partial unique indexes on PostgreSQL and SQLite
+- PostgreSQL checks, identity modes, external index protection, SQL files,
+  managed functions, shared triggers and initialization seeds
 - Migration diff generation with `up.sql`, `down.sql`, and manifest files
 - Development utilities: `init`, `generate`, `fmt`, `validate`, `introspect`,
   `migrate`, and `db push`
@@ -152,10 +155,16 @@ Commands:
   introspect   Generate schema from existing database
   migrate      Manage database migrations
     diff       Generate migration from schema diff
+    init-sql   Generate full initialization SQL from schema
     dev        Apply migrations in development mode
     deploy     Apply migrations in production mode
+    status     Show migration status
     resolve    Resolve migration state
   db push      Push schema changes directly to database
+    --dry-run                        Preview changes without applying them
+    --force                          Allow destructive changes
+    --adopt-function <Name>          Adopt an equivalent PostgreSQL function
+    --adopt-trigger <Model.trigger>  Adopt an equivalent PostgreSQL trigger
   version      Print version information
   upgrade      Upgrade gco when installed with go install
   help         Show this help message
@@ -194,6 +203,21 @@ format:
 If no config is present, GCORM discovers schema files from `schema/`, `prisma/`,
 or the current directory.
 
+## Schema management
+
+Check the [provider matrix](wiki/Schema-Guide.md#support-by-provider) before
+choosing declarations. For a live database, begin with a preview.
+
+```sh
+gco validate --schema schema
+gco db push --schema schema --dry-run
+```
+
+Review [existing project adoption](wiki/DB-Push.md#adopting-an-existing-postgresql-project)
+before transferring ownership. [Embedded Push](wiki/Embedded-DB-Push.md)
+uses the same schema and SQL files. PostgreSQL `Idempotent` seeds run
+even when there is no structural change.
+
 ## Migrations
 
 Create a migration from the current schema:
@@ -218,12 +242,14 @@ Development and deployment helpers are available:
 
 ```sh
 gco migrate dev --name add_posts --schema schema
-gco migrate deploy --dir migrations
+gco migrate status --dir migrations --url "$DATABASE_URL"
+gco migrate deploy --dir migrations --url "$DATABASE_URL"
 gco migrate resolve --applied <migration_id>
 ```
 
-Review generated SQL before applying it, especially destructive changes and
-SQLite table rebuild scenarios.
+With a configured connection, `dev` and `deploy` apply pending migrations.
+Review [the generated SQL](wiki/Migrations.md) first, especially seed data,
+destructive changes and SQLite rebuilds.
 
 ## Query Examples
 

@@ -119,6 +119,21 @@ Database-generated (computed) columns are read-only: they are part of the model
 struct and can be filtered and ordered, but they have no `Set`/`SetNull`
 helpers, are absent from `CreateInput`, and the client rejects writes to them.
 
+### Identity and partial uniqueness
+
+PostgreSQL `@identity(Always)` fields are readable. The generated client
+omits them from normal writes and rejects explicit assignments. Use
+`@identity(ByDefault)` when the client should also accept supplied values.
+An explicit high value can leave sequence state behind the imported rows.
+
+`@id`, `@unique` and unconditional unique constraints can provide unique
+selectors. A partial or expression index alone cannot. For example,
+`@@unique([uid, bid], name: "open", where: "read_at IS NULL")` allows
+multiple rows with the same keys outside the predicate. Use a filtered
+query for those rows. `UpsertOne` cannot infer a partial conflict target.
+See [the predicate-aware SQL example](Schema-Guide.md#conditional-uniqueness)
+and bind application values as parameters.
+
 ## Table References and `@@schema`
 
 On PostgreSQL a model with `@@schema("audit")` is addressed as

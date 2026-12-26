@@ -35,7 +35,11 @@ datasource db {
 }
 ```
 
-Embed the schema directory in the binary:
+Embed the entire trusted schema directory so nested `.gcorm` files and
+every referenced SQL file travel together. Keep `SchemaRoot` set to the
+directory inside the embedded filesystem. With a narrower embed pattern,
+include `schema/functions/*.sql` and `schema/seeds/*.sql` explicitly if the
+project uses them. Missing files fail compilation before any DDL.
 
 ```go
 package main
@@ -52,7 +56,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/tooling/dbpush"
 )
 
-//go:embed schema/*.gcorm
+//go:embed schema
 var schemaFS embed.FS
 
 func main() {
@@ -77,6 +81,12 @@ func main() {
 
 	fmt.Printf("db push: models=%d changes=%d hash=%s noop=%v\n",
 		result.ModelCount, result.ChangeCount, result.SchemaHash, result.Noop)
+	for _, warning := range result.Warnings {
+		fmt.Fprintln(os.Stderr, warning)
+	}
+	for _, seed := range result.AppliedSeeds {
+		fmt.Printf("applied seed %s (%s) %s\n", seed.ID, seed.Mode, seed.Checksum)
+	}
 }
 ```
 
@@ -108,7 +118,8 @@ On every run, `dbpush.Push`:
    PostgreSQL commits new enum values in a separate locked transaction first,
    then plans and applies the rest; `Result.AppliedStatements` lists both
    parts.
-7. Records a row in `__gco_schema_pushes`.
+7. Persists approved ownership changes and executes planned PostgreSQL seeds.
+8. Records a row in `__gco_schema_pushes`.
 
 For MySQL, DDL statements are not atomic. MySQL implicitly commits most DDL, so
 a multi-statement push can partially apply if a later statement fails. In that
@@ -117,11 +128,33 @@ continuing the deployment. On MySQL execution failures, `Push` may return both
 an error and a non-nil `Result`; check `Result.AppliedStatements` to see which
 user DDL statements completed before the error.
 
-If the live database already matches the embedded schema, the result has
-`Noop=true`, no user schema SQL is executed, and a noop metadata row is still
-recorded.
+## Results and initialization
 
-## Metadata Table
+`Noop` and `ChangeCount` describe the structural diff. A successful
+`Noop=true` can still record an index handoff, adopt a function, run a seed
+and append an audit row. Check the individual result fields.
+
+| Result fields | What to inspect |
+| --- | --- |
+| `Statements` and `AppliedStatements` | Structural plan and completed SQL, including any function definitions |
+| `PlannedIndexOwnership` and `AppliedIndexOwnership` | Resolved schema, table, index and `Protected` flag for each handoff |
+| `PlannedAdoptions` and `AppliedAdoptions` | Logical names approved for ownership transfer |
+| `PlannedSeeds` and `AppliedSeeds` | ID, mode and checksum, with DML omitted |
+| `Warnings` | Missing external indexes and preserved unsupported definitions |
+
+Use `Options.AdoptFunctions` and `Options.AdoptTriggers` only for a reviewed
+handoff. Populate them with logical names such as `[]string{"InboxSourceChange"}`
+and `[]string{"Comment.inbox_comment"}`. The declarations and actual
+definitions must agree. Live introspection is required. See
+[the upgrade procedure](DB-Push.md#adopting-an-existing-postgresql-project).
+
+The caller supplies an open `*sql.DB`. `DatabaseURL` supplies connection
+metadata for planning and namespace resolution. Make sure both refer to
+the same database and use the correct default schema. Rebuild the migrator
+when referenced SQL changes. The schema hash includes its exact bytes and
+logical path.
+
+## Metadata tables
 
 Successful pushes create and write to `__gco_schema_pushes`. The table stores:
 
@@ -132,8 +165,19 @@ Successful pushes create and write to `__gco_schema_pushes`. The table stores:
 - Applied time.
 - GCORM tool version.
 
-GCORM ignores `__gco_schema_pushes` and `__gco_migrations` during introspection,
-so metadata tables do not appear as drift from the `.gcorm` schema.
+PostgreSQL also uses the following tables in the default namespace when
+the corresponding features are used.
+
+- `__gco_unmanaged_indexes` remembers external index protection across Push calls.
+- `__gco_objects` identifies managed functions and shared trigger bindings
+  by name, signature and OID, and stores their dependency metadata and digest.
+- `__gco_seeds` stores successful `Once` IDs, checksums and application times.
+  A project with only `Idempotent` seeds needs no seed table.
+
+These names, `__gco_schema_pushes` and the migration history table
+`__gco_migrations` are reserved on PostgreSQL and excluded from model
+introspection. Preserve their data during backups. After a restore or manual
+object recreation, review changed OIDs before approving adoption again.
 
 The metadata table is for audit and visibility. Live database introspection is
 still the source of truth for deciding what SQL to apply.
@@ -160,8 +204,8 @@ By default it still introspects the live database so the plan reflects current
 database state. On large databases, this can run catalog queries over tables,
 columns, indexes, and foreign keys.
 
-For a pure local initialization plan that does not touch the database, combine
-`DryRun` with `SkipIntrospection`:
+For an offline initialization plan on a project without `Once` seeds or
+adoptions, combine `DryRun` with `SkipIntrospection`.
 
 ```go
 result, err := dbpush.Push(ctx, nil, dbpush.Options{
@@ -172,8 +216,12 @@ result, err := dbpush.Push(ctx, nil, dbpush.Options{
 })
 ```
 
-`SkipIntrospection` is only valid with `DryRun`; it plans SQL from an empty
-database to the embedded schema.
+`SkipIntrospection` requires `DryRun` and plans structural SQL from an
+empty database. With `Once` seeds it still requires a database connection
+to check the ledger. Dry runs never execute seed DML or persist ownership.
+Use `AllowDestructive: true` together with `DryRun: true` to inspect a risky
+plan after the default policy reports it. Review every statement before
+using that permission on a real Push.
 
 ## Production Guidance
 
@@ -181,6 +229,8 @@ database to the embedded schema.
   from every web worker automatically.
 - Locks are enabled by default. Use `DisableLock=true` only for single-process
   test workflows where external serialization is already guaranteed.
+  PostgreSQL projects with seeds always take the transaction lock, including
+  the history check and the final DML.
 - Keep `AllowDestructive=false` by default.
 - Treat MySQL push failures as potentially partial because MySQL DDL is not
   transactional.

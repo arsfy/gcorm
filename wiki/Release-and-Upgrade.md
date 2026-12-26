@@ -2,6 +2,23 @@
 
 This page explains how GCORM CLI versions are built, checked, and upgraded.
 
+## Upgrading a v0.2.9 project
+
+Install a CLI and Go module build containing the new syntax before adopting
+it. Regenerate the client, update embedded file patterns and rebuild the
+migrator. Keep SQL sources and generated migration artifacts together in
+review. Older binaries cannot safely manage the new declarations or their
+tracking tables.
+
+First validate existing schemas. Replace any ignored `@@index(unique: true)`
+with a reviewed `@@unique` declaration and check for existing duplicates.
+Legacy `@default(autoincrement())` can stay in place. Test the release
+against a restore, declare external indexes, approve matching functions
+and trigger bindings explicitly, then verify a second preview. Coordinate
+the switchover with any startup DDL scripts. Follow the
+[existing project checklist](DB-Push.md#adopting-an-existing-postgresql-project)
+before retiring those scripts.
+
 ## Version Output
 
 ```sh

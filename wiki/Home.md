@@ -6,7 +6,9 @@ GCORM is a schema-first ORM toolkit for Go. You describe your data model in
 
 GCORM currently targets PostgreSQL, MySQL, and SQLite. The CLI can initialize
 schemas, validate and format schema files, generate Go clients, create migration
-files, and push schema changes directly to a database.
+files, deploy migrations and push schema changes directly to a database.
+Check the [provider matrix](Schema-Guide#support-by-provider) for partial
+uniqueness and PostgreSQL object management.
 
 ## Recommended Reading Order
 
@@ -43,6 +45,7 @@ gco init
 gco validate
 gco fmt
 gco generate
+gco db push --dry-run
 gco db push
 ```
 
