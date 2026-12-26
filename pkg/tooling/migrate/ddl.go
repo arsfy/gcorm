@@ -289,6 +289,8 @@ func (g DDLGenerator) changeToUp(c Change, cs *Changeset) string {
 			return ""
 		}
 		return g.alterDefaultSQL(c)
+	case AddCheck, DropCheck:
+		return g.checkSQL(c, c.Type == AddCheck, c.NewValue)
 	case AddIndex:
 		return g.addIndexSQL(c)
 	case DropIndex:
@@ -393,6 +395,12 @@ func (g DDLGenerator) createTableDefinitionSQL(model *ir.Model, schemaName, tabl
 	if model.PrimaryKey != nil && len(model.PrimaryKey.Fields) > 0 && inlinePKColumn == "" {
 		quoted := g.quoteIDs(normalizeFieldNames(model, model.PrimaryKey.Fields))
 		cols = append(cols, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(quoted, ", ")))
+	}
+
+	if g.Dialect == "postgresql" {
+		for _, check := range model.Checks {
+			cols = append(cols, fmt.Sprintf("  CONSTRAINT %s CHECK (%s)", g.quoteID(check.Name), check.Expression))
+		}
 	}
 
 	for _, uc := range modelUniqueConstraints(model) {
@@ -1082,9 +1090,9 @@ func orderOtherChanges(changes []Change) []Change {
 
 func schemaChangePriority(changeType ChangeType) int {
 	switch changeType {
-	case DropIndex, DropUnique:
+	case DropIndex, DropUnique, DropCheck:
 		return 0
-	case AddIndex, AddUnique:
+	case AddIndex, AddUnique, AddCheck:
 		return 2
 	default:
 		return 1
@@ -1298,6 +1306,8 @@ func (g DDLGenerator) changeToDown(c Change, cs *Changeset) string {
 		rev.OldValue, rev.NewValue = c.NewValue, c.OldValue
 		rev.OldField, rev.NewField = c.NewField, c.OldField
 		return g.alterDefaultSQL(rev)
+	case AddCheck, DropCheck:
+		return g.checkSQL(c, c.Type == DropCheck, c.OldValue)
 	case AddIndex:
 		rev := c
 		rev.OldValue = c.NewValue

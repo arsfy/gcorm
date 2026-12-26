@@ -915,3 +915,11 @@ func TestPartialUniqueExport(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckConstraintExport(t *testing.T) {
+	src := GenerateSchema("postgresql", []TableInfo{{Name: "clock", Columns: []ColumnInfo{{Name: "singleton", DataType: "boolean", IsPrimaryKey: true}}, Checks: []*ir.Check{{Name: "clock_true", Expression: "singleton"}, {Name: "legacy", Expression: "false", Unsupported: "NOT VALID"}}}})
+	r := compiler.CompileFile("clock.gcorm", []byte(src))
+	if r.HasErrors() || len(r.Schema.Models[0].Checks) != 1 || !strings.Contains(src, "NOT VALID") {
+		t.Fatalf("%s: %v", src, r.Errors)
+	}
+}

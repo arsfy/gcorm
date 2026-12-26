@@ -28,6 +28,7 @@ type TableInfo struct {
 	Indexes          []IndexInfo
 	FKs              []ForeignKeyInfo
 	Triggers         []*ir.Trigger
+	Checks           []*ir.Check
 	UnmanagedIndexes []string
 }
 
@@ -199,7 +200,7 @@ func tablesFromIR(schema *ir.Schema) []TableInfo {
 	}
 	out := make([]TableInfo, 0, len(schema.Models))
 	for _, model := range schema.Models {
-		t := TableInfo{Name: model.TableName(), Schema: model.Schema, Triggers: model.Triggers, UnmanagedIndexes: append([]string(nil), model.UnmanagedIndexes...)}
+		t := TableInfo{Name: model.TableName(), Schema: model.Schema, Triggers: model.Triggers, Checks: model.Checks, UnmanagedIndexes: append([]string(nil), model.UnmanagedIndexes...)}
 		pk := map[string]bool{}
 		if model.PrimaryKey != nil {
 			for _, f := range model.PrimaryKey.Fields {
@@ -387,6 +388,13 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 			fmt.Fprintf(&b, "\n  @@id([%s])\n", strings.Join(cols, ", "))
 		}
 
+		for _, c := range t.Checks {
+			if c.Unsupported != "" {
+				fmt.Fprintf(&b, "\n  // WARNING: CHECK %q omitted (%s)\n", c.Name, c.Unsupported)
+				continue
+			}
+			fmt.Fprintf(&b, "\n  @@check(name: %q, expression: %s)\n", c.Name, formatter.FormatExpression(ast.StringLiteral{Value: c.Expression}))
+		}
 		for _, name := range t.UnmanagedIndexes {
 			fmt.Fprintf(&b, "\n  @@unmanagedIndex(%q)\n", name)
 		}

@@ -248,6 +248,9 @@ func introspectPostgresWithTarget(ctx context.Context, db sqlRunner, defaultSche
 	if err := loadPostgresKeyConstraints(ctx, db, schemas, catalog); err != nil {
 		return nil, err
 	}
+	if err := loadPostgresChecks(ctx, db, schemas, catalog); err != nil {
+		return nil, err
+	}
 	if err := loadPostgresIndexes(ctx, db, schemas, catalog); err != nil {
 		return nil, err
 	}

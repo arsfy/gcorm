@@ -735,6 +735,9 @@ func clearSchemaSourceLocations(schema *ir.Schema) {
 				relation.Field.Span = ast.Span{}
 			}
 		}
+		for _, c := range model.Checks {
+			c.Span = ast.Span{}
+		}
 		for _, index := range model.Indexes {
 			if index != nil {
 				index.Span = ast.Span{}

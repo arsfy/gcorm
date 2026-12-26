@@ -44,6 +44,7 @@ type Model struct {
 	Fields           []*Field
 	Relations        []*Relation
 	Indexes          []*Index
+	Checks           []*Check `json:",omitempty"`
 	UnmanagedIndexes []string `json:",omitempty"`
 	PrimaryKeyName   string   `json:"-"` // Catalog name, including custom names.
 
@@ -51,6 +52,14 @@ type Model struct {
 	PrimaryKey        *PrimaryKey
 	UniqueConstraints []*UniqueConstraint
 	Span              ast.Span
+}
+
+// Check is a named PostgreSQL table constraint. Expressions use physical column names.
+type Check struct {
+	Name        string
+	Expression  string
+	Span        ast.Span
+	Unsupported string `json:"-"`
 }
 
 // Trigger is a GCORM-managed, row-level database trigger.

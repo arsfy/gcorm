@@ -168,6 +168,17 @@ func (r *resolver) resolveModel(m *ast.ModelDecl) *ir.Model {
 			}
 		case "id":
 			model.PrimaryKey = r.resolveCompositePK(attr)
+		case "check":
+			check := &ir.Check{Span: attr.Span}
+			for _, arg := range attr.Args {
+				switch arg.Name {
+				case "name":
+					check.Name = exprToString(arg.Value)
+				case "expression":
+					check.Expression = strings.TrimSpace(exprToString(arg.Value))
+				}
+			}
+			model.Checks = append(model.Checks, check)
 		case "unmanagedIndex":
 			model.UnmanagedIndexes = append(model.UnmanagedIndexes, exprToString(attr.Args[0].Value))
 		case "index":

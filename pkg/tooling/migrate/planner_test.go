@@ -1821,3 +1821,23 @@ func TestUnmanagedIndexSnapshot(t *testing.T) {
 		t.Fatal(down)
 	}
 }
+
+func TestCheckConstraintRoundTrip(t *testing.T) {
+	schema := func(expr string) *ir.Schema {
+		return &ir.Schema{Models: []*ir.Model{{Name: "Clock", Schema: "inbox", Fields: []*ir.Field{testField("tick", "Int")}, Checks: []*ir.Check{{Name: "tick_range", Expression: expr}}}}}
+	}
+	old, next := schema("tick >= 0"), schema("tick > 0")
+	g := DDLGenerator{Dialect: "postgresql", Schema: next}
+	if init := g.GenerateUp(Diff(nil, next)); strings.Count(init, `CONSTRAINT "tick_range" CHECK (tick > 0)`) != 1 {
+		t.Fatal(init)
+	}
+	cs := Diff(old, next)
+	if len(cs.Changes) != 2 || cs.Changes[0].Rollback == SafeRollback || cs.Changes[1].Rollback == SafeRollback {
+		t.Fatalf("%+v", cs)
+	}
+	for sql, expr := range map[string]string{g.GenerateUp(cs): "tick > 0", g.GenerateDown(cs): "tick >= 0"} {
+		if !strings.HasPrefix(sql, `ALTER TABLE "inbox"."Clock" DROP CONSTRAINT "tick_range";`) || !strings.Contains(sql, `ADD CONSTRAINT "tick_range" CHECK (`+expr+")") {
+			t.Fatal(sql)
+		}
+	}
+}

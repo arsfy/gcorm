@@ -29,6 +29,8 @@ const (
 	AlterType      ChangeType = "AlterType"
 	AlterNull      ChangeType = "AlterNullability"
 	AlterDefault   ChangeType = "AlterDefault"
+	AddCheck       ChangeType = "AddCheck"
+	DropCheck      ChangeType = "DropCheck"
 	AddIndex       ChangeType = "AddIndex"
 	DropIndex      ChangeType = "DropIndex"
 	AddUnique      ChangeType = "AddUnique"
@@ -86,7 +88,7 @@ func classifyRollback(ct ChangeType) RollbackSafety {
 	switch ct {
 	case CreateTable, AddColumn, AddIndex, AddUnique, AddFK, CreateEnum, AddTrigger:
 		return SafeRollback
-	case DropTable, DropColumn, DropIndex, DropUnique, DropFK:
+	case DropTable, DropColumn, DropIndex, DropUnique, DropFK, DropCheck:
 		return DestructiveRollback
 	default:
 		return ReviewRequired
@@ -347,6 +349,7 @@ func compareModels(cs *Changeset, oldSchema, newSchema *ir.Schema, oldM, newM *i
 	compareFields(cs, tableName, oldM.ScalarFields(), newM.ScalarFields())
 	cs.checkIndexOwnership(oldM, newM)
 	compareIndexes(cs, tableName, oldSchema, newSchema, oldM, newM)
+	compareChecks(cs, oldM, newM)
 	compareUniques(cs, tableName, oldM, newM)
 	comparePrimaryKey(cs, tableName, oldM, newM)
 	compareForeignKeys(cs, tableName, oldSchema, newSchema, oldM, newM)

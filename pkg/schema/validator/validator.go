@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 )
 
@@ -467,10 +468,15 @@ func (v *validator) validateModel(m ast.ModelDecl) {
 	}
 
 	v.validateIndexOwnership(m)
+	checks := map[string]bool{}
 	hasModelID := false
 	for _, a := range m.Attributes {
 		if a.Name == "id" {
 			hasModelID = true
+		}
+		if a.Name == "check" {
+			v.validateCheck(a, checks)
+			continue
 		}
 		v.validateModelAttribute(a, m, fieldNames)
 	}
@@ -922,6 +928,10 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 			where, ok := arg.Value.(ast.StringLiteral)
 			if !ok || strings.TrimSpace(where.Value) == "" || strings.ContainsRune(where.Value, 0) {
 				v.addError(arg.Span.Start, "@@unique where must be a non-empty SQL string without NUL bytes")
+			} else if v.provider == "postgresql" {
+				if err := pgsql.CheckExpression(where.Value); err != nil {
+					v.addError(arg.Span.Start, "@@unique where: "+err.Error())
+				}
 			}
 			if v.provider == "mysql" {
 				v.addError(arg.Span.Start, "@@unique where (partial index) is not supported by mysql")

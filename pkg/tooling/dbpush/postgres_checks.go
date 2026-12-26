@@ -1,0 +1,130 @@
+package dbpush
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+
+	"github.com/arsfy/gcorm/pkg/schema/ir"
+)
+
+func loadPostgresChecks(ctx context.Context, db sqlRunner, schemas []string, catalog *postgresCatalog) error {
+	rows, err := db.QueryContext(ctx, `
+SELECT ns.nspname,t.relname,c.conname,pg_catalog.pg_get_expr(c.conbin,c.conrelid),
+ CASE WHEN NOT c.convalidated THEN 'NOT VALID'
+      WHEN NOT c.conislocal OR c.coninhcount>0 OR c.conparentid<>0 THEN 'inherited'
+      WHEN c.connoinherit THEN 'NO INHERIT'
+      ELSE '' END
+FROM pg_catalog.pg_constraint c
+JOIN pg_catalog.pg_class t ON c.conrelid=t.oid
+JOIN pg_catalog.pg_namespace ns ON t.relnamespace=ns.oid
+WHERE c.contype='c' AND ns.nspname=ANY($1::text[]) AND NOT t.relispartition
+ORDER BY ns.nspname,t.relname,c.conname`, postgresTextArray(schemas))
+	if err != nil {
+		return fmt.Errorf("load PostgreSQL checks: %w", err)
+	}
+	defer rows.Close()
+	type probe struct {
+		table  string
+		live   map[string]*ir.Check
+		target map[string]string
+	}
+	var probes []*probe
+	for rows.Next() {
+		var ns, name string
+		c := new(ir.Check)
+		if err := rows.Scan(&ns, &name, &c.Name, &c.Expression, &c.Unsupported); err != nil {
+			return err
+		}
+		m := catalog.model(ns, name)
+		if m == nil {
+			continue
+		}
+		m.Checks = append(m.Checks, c)
+		target := catalog.target(ns, name)
+		if target == nil || c.Unsupported != "" {
+			continue
+		}
+		for _, want := range target.Checks {
+			if want.Name != c.Name || want.Expression == c.Expression {
+				continue
+			}
+			table := quotePostgresIdent(ns) + "." + quotePostgresIdent(name)
+			if len(probes) == 0 || probes[len(probes)-1].table != table {
+				probes = append(probes, &probe{table: table, live: map[string]*ir.Check{}, target: map[string]string{}})
+			}
+			p := probes[len(probes)-1]
+			p.live[c.Name] = c
+			p.target[c.Name] = want.Expression
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(probes) == 0 {
+		return nil
+	}
+
+	// Compare PostgreSQL's own deparse of both expressions on equal column
+	// types. Probe only differences and batch all candidates for a table.
+	tx, ok := db.(*sql.Tx)
+	if !ok {
+		runner, ok := db.(transactionalRunner)
+		if !ok {
+			return fmt.Errorf("CHECK comparison requires a transaction")
+		}
+		tx, err = runner.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+	}
+	for _, p := range probes {
+		if err := probeChecks(ctx, tx, p.table, p.live, p.target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func probeChecks(ctx context.Context, tx *sql.Tx, table string, live map[string]*ir.Check, target map[string]string) (err error) {
+	if _, err = tx.ExecContext(ctx, "SAVEPOINT gco_check_probe"); err != nil {
+		return err
+	}
+	defer func() {
+		if _, e := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_check_probe"); e != nil && err == nil {
+			err = e
+		}
+		if _, e := tx.ExecContext(ctx, "RELEASE SAVEPOINT gco_check_probe"); e != nil && err == nil {
+			err = e
+		}
+	}()
+	var b strings.Builder
+	fmt.Fprintf(&b, "CREATE TEMP TABLE gco_check_probe (LIKE %s", table)
+	for name, expr := range target {
+		fmt.Fprintf(&b, ", CONSTRAINT %s CHECK (%s)", quotePostgresIdent(name), expr)
+	}
+	b.WriteByte(')')
+	if _, err := tx.ExecContext(ctx, b.String()); err != nil {
+		// A new column referenced by a changed check may not exist yet.
+		// Keep the change subject to review and let the real ALTER validate it.
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT conname,pg_catalog.pg_get_expr(conbin,conrelid)
+ FROM pg_catalog.pg_constraint WHERE conrelid='pg_temp.gco_check_probe'::regclass AND contype='c'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, expr string
+		if err := rows.Scan(&name, &expr); err != nil {
+			return err
+		}
+		if c := live[name]; c != nil && expr == c.Expression {
+			c.Expression = target[name]
+		}
+	}
+	return rows.Err()
+}
