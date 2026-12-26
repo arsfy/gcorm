@@ -27,6 +27,7 @@ type postgresMigrationDB struct {
 	t    *testing.T
 	db   *sql.DB
 	base string
+	dsn  string
 }
 
 func openPostgresMigrationDB(t *testing.T) *postgresMigrationDB {
@@ -80,7 +81,7 @@ func openPostgresMigrationDB(t *testing.T) *postgresMigrationDB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	return &postgresMigrationDB{t: t, db: db, base: base}
+	return &postgresMigrationDB{t: t, db: db, base: base, dsn: u.String()}
 }
 
 // schema compiles a PostgreSQL schema; {{b}} expands to the base schema.
