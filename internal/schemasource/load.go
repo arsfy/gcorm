@@ -66,7 +66,7 @@ func Disk(roots, files []string) (*Project, error) {
 }
 
 func FS(fsys fs.FS, root string, files []string) (*Project, error) {
-	root = path.Clean(strings.TrimSpace(root))
+	root = path.Clean(strings.TrimSpace(filepath.ToSlash(root)))
 	if len(files) == 1 && files[0] == root {
 		root = path.Dir(root)
 	}
