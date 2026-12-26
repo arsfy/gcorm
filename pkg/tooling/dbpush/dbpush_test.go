@@ -1391,9 +1391,15 @@ model User {
 `)},
 	}
 
-	// A postgresql schema pushed through a sqlite connection fails in the
-	// postgresql-specific transaction setup (schema check / search_path).
-	_, err := Push(context.Background(), db, Options{SchemaFS: schemaFS, SchemaRoot: "schema"})
+	// With the lock enabled, the PostgreSQL-specific lock must run before
+	// creating a missing namespace. Without it, the schema check runs first.
+	opts := Options{SchemaFS: schemaFS, SchemaRoot: "schema"}
+	_, err := Push(t.Context(), db, opts)
+	if err == nil || !strings.Contains(err.Error(), "acquire db push lock") {
+		t.Fatalf("Push() error = %v, want lock failure", err)
+	}
+	opts.DisableLock = true
+	_, err = Push(t.Context(), db, opts)
 	if err == nil || !strings.Contains(err.Error(), `check postgresql schema "app"`) {
 		t.Fatalf("Push() error = %v, want search_path failure", err)
 	}

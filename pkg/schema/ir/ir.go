@@ -9,6 +9,7 @@ type Schema struct {
 	Live              bool `json:"-"` // Catalog observations can distinguish missing objects from omitted definitions.
 	Datasource        *Datasource
 	Generators        []*Generator
+	Seeds             []*Seed     `json:",omitempty"`
 	Functions         []*Function `json:",omitempty"`
 	Models            []*Model
 	Enums             []*Enum

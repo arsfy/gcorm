@@ -4,6 +4,7 @@
 //   - datasource: database connection configuration
 //   - generator: code generation configuration
 //   - function: PostgreSQL functions
+//   - seed: initialization DML
 //   - model: data model definitions with fields, types, and attributes
 //   - enum: enumeration type definitions
 //
@@ -49,6 +50,7 @@ type Comment struct {
 type Document struct {
 	Datasources []DatasourceDecl // datasource blocks.
 	Generators  []GeneratorDecl  // generator blocks.
+	Seeds       []SQLDecl
 	Functions   []SQLDecl
 	Models      []ModelDecl // model blocks.
 	Enums       []EnumDecl  // enum blocks.

@@ -62,6 +62,10 @@ func Format(doc *ast.Document) string {
 		blocks = append(blocks, formatConfigBlock("function", decl.Name, decl.Entries, decl.Comments))
 	}
 
+	for _, d := range doc.Seeds {
+		blocks = append(blocks, formatConfigBlock("seed", d.Name, d.Entries, d.Comments))
+	}
+
 	if len(blocks) == 0 {
 		return ""
 	}

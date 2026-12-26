@@ -14,7 +14,9 @@ import (
 // It contains no executable source or connection credentials.
 const ObjectRegistry = "__gco_objects"
 
-func (g DDLGenerator) registryName() string {
+func (g DDLGenerator) registryName() string { return g.metadataTable(ObjectRegistry) }
+
+func (g DDLGenerator) metadataTable(name string) string {
 	ns := g.RegistrySchema
 	if ns == "" && g.Schema != nil && g.Schema.Datasource != nil {
 		ns = g.Schema.Datasource.Schema
@@ -22,7 +24,7 @@ func (g DDLGenerator) registryName() string {
 			ns = g.Schema.Datasource.Schemas[0]
 		}
 	}
-	return g.qualifiedName(ns, ObjectRegistry)
+	return g.qualifiedName(ns, name)
 }
 
 func (g DDLGenerator) registryDDL() DDLStep {

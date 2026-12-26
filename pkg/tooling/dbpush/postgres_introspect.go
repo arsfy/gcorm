@@ -312,7 +312,7 @@ ORDER BY n.nspname, c.relname`, postgresTextArray(schemas), catalog.defaultSchem
 		if t.name == indexRegistry && t.schema == catalog.defaultSchema {
 			catalog.hasIndexRegistry = true
 		}
-		if isInternalTable(t.name) {
+		if isPostgresInternalTable(t.name) {
 			continue
 		}
 		tables = append(tables, t)

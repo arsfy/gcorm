@@ -99,6 +99,8 @@ type Result struct {
 	AppliedStatements []string
 	Noop              bool
 	Warnings          []string
+	PlannedSeeds      []SeedAction
+	AppliedSeeds      []SeedAction
 	PlannedAdoptions  []string
 	AppliedAdoptions  []string
 }
@@ -127,7 +129,30 @@ func Push(ctx context.Context, db *sql.DB, opts Options) (*Result, error) {
 		if !opts.DryRun {
 			return nil, fmt.Errorf("db push: SkipIntrospection requires DryRun")
 		}
-		return planWithoutIntrospection(loaded.Schema, loaded.Hash)
+		result, err := planWithoutIntrospection(loaded.Schema, loaded.Hash)
+		if err != nil {
+			return nil, err
+		}
+		var q sqlRunner
+		if db != nil {
+			q = db
+		}
+		// Resolve the same namespace as an actual Push, including a URL
+		// supplied through the datasource environment variable.
+		var dsn string
+		for _, s := range loaded.Schema.Seeds {
+			if s.Mode == "Once" && db != nil {
+				dsn, _, err = resolveURL(opts.DatabaseURL, loaded.Schema)
+				if err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+		if _, err := planSeeds(ctx, q, loaded.Schema, resolveSchemaName(loaded.Schema, dsn), result); err != nil {
+			return nil, err
+		}
+		return result, nil
 	}
 	if db == nil {
 		return nil, fmt.Errorf("db push: nil database")
@@ -218,6 +243,13 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
+	for _, seed := range result.PlannedSeeds {
+		action := "Applied"
+		if dryRun {
+			action = "Planned"
+		}
+		fmt.Printf("%s seed %s (%s, checksum %s)\n", action, seed.ID, seed.Mode, seed.Checksum)
+	}
 	for _, name := range result.PlannedAdoptions {
 		if dryRun {
 			fmt.Println("Would adopt", name)
@@ -236,6 +268,10 @@ func Run(args []string) error {
 		return nil
 	}
 	if result.Noop {
+		if len(result.AppliedSeeds) > 0 || len(result.AppliedAdoptions) > 0 {
+			fmt.Println("db push: no structural changes.")
+			return nil
+		}
 		fmt.Printf("db push: schema compiled with %d model(s). No database changes detected.\n", result.ModelCount)
 		return nil
 	}
@@ -278,6 +314,14 @@ func beginPushTransaction(ctx context.Context, db transactionalRunner, provider 
 	if err != nil {
 		return nil, fmt.Errorf("begin transaction: %w", err)
 	}
+	// Serialize creation of the default namespace too. Once planning and
+	// execution must share a lock regardless of the structural lock option.
+	if !opts.DisableLock || (targetSchema != nil && len(targetSchema.Seeds) > 0) {
+		if err := lockPushTransaction(ctx, tx, provider); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+	}
 	if provider == "postgresql" {
 		defaultSchema := resolveSchemaName(targetSchema, dsn)
 		// PostgreSQL skips missing schemas in search_path, so objects for a
@@ -289,12 +333,6 @@ func beginPushTransaction(ctx context.Context, db transactionalRunner, provider 
 		if _, err := tx.ExecContext(ctx, postgresSearchPathSQL(defaultSchema)); err != nil {
 			tx.Rollback()
 			return nil, fmt.Errorf("set postgresql search_path: %w", err)
-		}
-	}
-	if !opts.DisableLock {
-		if err := lockPushTransaction(ctx, tx, provider); err != nil {
-			tx.Rollback()
-			return nil, err
 		}
 	}
 	return tx, nil
@@ -353,32 +391,11 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		result.Statements = append(result.Statements, committed.Statements...)
 		result.AppliedStatements = append(result.AppliedStatements, committed.AppliedStatements...)
 	}
-	if len(cs.Changes) == 0 {
-		result.Noop = committed == nil
-		if opts.DryRun {
-			return result, nil
-		}
-		if err := ensureSchemaPushesTable(ctx, tx, provider); err != nil {
-			return nil, err
-		}
-		if len(adoptions) > 0 {
-			if err := applyAdoptions(ctx, tx, adoptions); err != nil {
-				return nil, err
-			}
-			result.AppliedAdoptions = result.PlannedAdoptions
-		}
-		if provider == "postgresql" && cs.OwnershipChanged {
-			if err := saveIndexRegistry(ctx, tx, currentSchema, targetSchema, resolveSchemaName(targetSchema, dsn)); err != nil {
-				return nil, err
-			}
-		}
-		if err := insertSchemaPushRecord(ctx, tx, provider, schemaHash, len(targetSchema.Models), result.ChangeCount); err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("commit transaction: %w", err)
-		}
-		return result, nil
+	result.Noop = len(cs.Changes) == 0 && committed == nil
+	ns := resolveSchemaName(targetSchema, dsn)
+	pending, err := planSeeds(ctx, runner, targetSchema, ns, result)
+	if err != nil {
+		return nil, err
 	}
 
 	risky := riskyChanges(cs)
@@ -386,15 +403,12 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		return nil, err
 	}
 
-	gen := migrate.DDLGenerator{Dialect: provider, Schema: targetSchema, RegistrySchema: resolveSchemaName(targetSchema, dsn)}
+	gen := migrate.DDLGenerator{Dialect: provider, Schema: targetSchema, RegistrySchema: ns}
 	stmts, commitCount, unsupported := upStatements(gen, cs)
 	if len(unsupported) > 0 {
 		return nil, fmt.Errorf("db push generated unsupported SQL:\n%s", strings.Join(unsupported, "\n"))
 	}
 	result.Statements = append(result.Statements, stmts...)
-	if len(stmts) == 0 {
-		return result, nil
-	}
 	if opts.DryRun {
 		return result, nil
 	}
@@ -461,12 +475,16 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 			return nil, err
 		}
 	}
+	if err := applySeeds(ctx, tx, gen, pending); err != nil {
+		return nil, err
+	}
 	if err := insertSchemaPushRecord(ctx, tx, provider, schemaHash, len(targetSchema.Models), result.ChangeCount); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit transaction: %w", err)
 	}
+	result.AppliedSeeds = result.PlannedSeeds
 	result.AppliedStatements = append(result.AppliedStatements, stmts...)
 
 	return result, nil
@@ -563,6 +581,7 @@ func planWithoutIntrospection(targetSchema *ir.Schema, schemaHash string) (*Resu
 	}
 
 	cs := migrate.Diff(nil, targetSchema)
+	cs.Seeds = nil // Once history is checked separately, and seed SQL is never part of the preview.
 	if cs.Err != nil {
 		return nil, cs.Err
 	}
@@ -1271,7 +1290,7 @@ func readDollarQuoteTag(s string) string {
 func lockPushTransaction(ctx context.Context, tx *sql.Tx, provider string) error {
 	switch provider {
 	case "postgresql":
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(2824262875)`); err != nil {
+		if _, err := tx.ExecContext(ctx, migrate.PostgresPushLock); err != nil {
 			return fmt.Errorf("acquire db push lock: %w", err)
 		}
 	case "sqlite":
@@ -1358,10 +1377,19 @@ func insertSchemaPushRecord(ctx context.Context, runner sqlRunner, provider, sch
 
 func isInternalTable(tableName string) bool {
 	switch tableName {
-	case schemaPushesTable, migrationsTable, indexRegistry, migrate.ObjectRegistry:
+	case schemaPushesTable, migrationsTable:
 		return true
 	default:
 		return false
+	}
+}
+
+func isPostgresInternalTable(tableName string) bool {
+	switch tableName {
+	case indexRegistry, migrate.ObjectRegistry, migrate.SeedTable:
+		return true
+	default:
+		return isInternalTable(tableName)
 	}
 }
 
@@ -1369,8 +1397,12 @@ func validateNoInternalTableConflict(schema *ir.Schema) error {
 	if schema == nil {
 		return nil
 	}
+	reserved := isInternalTable
+	if provider, _ := detectProvider(schema); provider == "postgresql" {
+		reserved = isPostgresInternalTable
+	}
 	for _, model := range schema.Models {
-		if isInternalTable(model.TableName()) {
+		if reserved(model.TableName()) {
 			return fmt.Errorf("db push: model %s maps to reserved GCORM internal table %q", model.Name, model.TableName())
 		}
 	}

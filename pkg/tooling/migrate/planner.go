@@ -85,6 +85,8 @@ type Changeset struct {
 	// Err prevents SQL generation for plans that cannot preserve an object.
 	Err              error
 	Warnings         []string
+	Seeds            []*ir.Seed // Offline migration DML, separate from structural changes.
+	SeedsChanged     bool
 	OwnershipChanged bool
 	Changes          []Change
 	Old              *ir.Schema // Source schema (may be nil for initial migration).
@@ -154,6 +156,9 @@ func Diff(old, new *ir.Schema) *Changeset {
 	addForeignKeysForCreatedTables(cs, newModels, createdTables)
 	compareEnums(cs, old, new)
 	compareFunctions(cs, old, new)
+	if !old.Live {
+		compareSeeds(cs, old, new)
+	}
 
 	return cs
 }

@@ -46,7 +46,19 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 	if db == nil {
 		return nil, fmt.Errorf("migrate deploy: nil database connection")
 	}
-	if _, err := db.ExecContext(ctx, CreateMigrationsTable(dialect)); err != nil {
+	var runner migrationRunner = db
+	var conn *sql.Conn
+	if dialect == "postgresql" {
+		var release func()
+		var err error
+		conn, release, err = lockDeployment(ctx, db)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		runner = conn
+	}
+	if _, err := runner.ExecContext(ctx, CreateMigrationsTable(dialect)); err != nil {
 		return nil, fmt.Errorf("ensure __gco_migrations table: %w", err)
 	}
 
@@ -55,7 +67,7 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 		return nil, err
 	}
 
-	records, err := loadMigrationRecords(ctx, db)
+	records, err := loadMigrationRecords(ctx, runner)
 	if err != nil {
 		return nil, err
 	}
@@ -80,27 +92,24 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 		}
 
 		start := time.Now()
-		if err := applyMigrationSQL(ctx, db, dialect, mig.UpSQL); err != nil {
-			elapsed := time.Since(start).Milliseconds()
-			_ = upsertMigrationRecord(ctx, db, dialect, MigrationRecord{
-				ID:              mig.ID,
-				Checksum:        mig.Checksum,
-				ExecutionTimeMs: elapsed,
-				Status:          "failed",
-				ToolVersion:     buildinfo.Version(),
+		record := func(q migrationRunner, status string) error {
+			return upsertMigrationRecord(ctx, q, dialect, MigrationRecord{
+				ID: mig.ID, Checksum: mig.Checksum, ExecutionTimeMs: time.Since(start).Milliseconds(), Status: status, ToolVersion: buildinfo.Version(),
 			})
+		}
+		if dialect == "postgresql" {
+			err = applyPostgresScript(ctx, conn, mig.UpSQL, func(q migrationRunner) error { return record(q, "applied") })
+		} else {
+			err = applyMigrationSQL(ctx, db, dialect, mig.UpSQL)
+		}
+		if err != nil {
+			_ = record(runner, "failed")
 			return res, fmt.Errorf("apply migration %q: %w", mig.ID, err)
 		}
-
-		elapsed := time.Since(start).Milliseconds()
-		if err := upsertMigrationRecord(ctx, db, dialect, MigrationRecord{
-			ID:              mig.ID,
-			Checksum:        mig.Checksum,
-			ExecutionTimeMs: elapsed,
-			Status:          "applied",
-			ToolVersion:     buildinfo.Version(),
-		}); err != nil {
-			return res, fmt.Errorf("record applied migration %q: %w", mig.ID, err)
+		if dialect != "postgresql" {
+			if err := record(runner, "applied"); err != nil {
+				return res, fmt.Errorf("record applied migration %q: %w", mig.ID, err)
+			}
 		}
 		res.Applied = append(res.Applied, mig.ID)
 	}
@@ -242,7 +251,7 @@ func loadLocalMigrations(migrationDir string) ([]localMigration, error) {
 	return list, nil
 }
 
-func loadMigrationRecords(ctx context.Context, db *sql.DB) (map[string]MigrationRecord, error) {
+func loadMigrationRecords(ctx context.Context, db migrationRunner) (map[string]MigrationRecord, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, checksum, applied_at, execution_time_ms, status, tool_version FROM __gco_migrations`)
 	if err != nil {
 		return nil, fmt.Errorf("query __gco_migrations: %w", err)
@@ -272,7 +281,7 @@ func loadMigrationRecords(ctx context.Context, db *sql.DB) (map[string]Migration
 	return records, nil
 }
 
-func upsertMigrationRecord(ctx context.Context, db *sql.DB, dialect string, rec MigrationRecord) error {
+func upsertMigrationRecord(ctx context.Context, db migrationRunner, dialect string, rec MigrationRecord) error {
 	switch dialect {
 	case "postgresql":
 		_, err := db.ExecContext(ctx, `INSERT INTO __gco_migrations (id, checksum, execution_time_ms, status, tool_version)
@@ -296,15 +305,20 @@ ON CONFLICT (id) DO UPDATE SET checksum = excluded.checksum, applied_at = dateti
 }
 
 func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) error {
+	if dialect == "postgresql" {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return applyPostgresScript(ctx, conn, script, nil)
+	}
 	stmts := splitSQLStatements(script)
 	if len(stmts) == 0 {
 		return nil
 	}
 
-	// Scripts that explicitly control transactions (e.g. SQLite table rebuilds
-	// with PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE; ... COMMIT;) or
-	// PostgreSQL enum ADD VALUE statements that cannot run inside a single tx
-	// execute sequentially on a single pinned connection.
+	// SQLite table rebuilds control their transaction and PRAGMAs.
 	if scriptManagesOwnTx(script, stmts) || dialect == "mysql" {
 		conn, err := db.Conn(ctx)
 		if err != nil {

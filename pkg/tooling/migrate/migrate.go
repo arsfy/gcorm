@@ -152,7 +152,7 @@ func runDiff(args []string) error {
 	for _, w := range cs.Warnings {
 		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
-	if len(cs.Changes) == 0 && !cs.OwnershipChanged {
+	if len(cs.Changes) == 0 && !cs.OwnershipChanged && !cs.SeedsChanged {
 		fmt.Println("No schema changes detected.")
 		return nil
 	}
@@ -181,7 +181,7 @@ func runDiff(args []string) error {
 	// Build manifest with change records.
 	var changeRecords []ChangeRecord
 	var destructiveOps []string
-	reviewRequired := false
+	reviewRequired := len(cs.Seeds) > 0
 
 	for _, c := range orderedChanges {
 		changeRecords = append(changeRecords, ChangeRecord{
@@ -231,6 +231,9 @@ func runDiff(args []string) error {
 
 	// Print summary.
 	fmt.Printf("Created migration %s with %d change(s):\n", dirName, len(cs.Changes))
+	for _, s := range cs.Seeds {
+		fmt.Printf("  Seed %s (%s, checksum %s) [REVIEW REQUIRED]\n", s.Name, s.Mode, s.Checksum)
+	}
 	for _, c := range orderedChanges {
 		if c.Schema != "" {
 			fmt.Printf("  %s %s.%s", c.Type, c.Schema, c.Model)
@@ -719,6 +722,9 @@ func clearSchemaSourceLocations(schema *ir.Schema) {
 	}
 	if schema.Datasource != nil {
 		schema.Datasource.Span = ast.Span{}
+	}
+	for _, seed := range schema.Seeds {
+		seed.Span = ast.Span{}
 	}
 	for _, fn := range schema.Functions {
 		fn.Span = ast.Span{}

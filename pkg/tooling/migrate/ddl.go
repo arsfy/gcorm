@@ -123,6 +123,9 @@ func (g DDLGenerator) UpSteps(cs *Changeset) []DDLStep {
 			steps = append(steps, DDLStep{SQL: sql})
 		}
 	}
+	if g.Dialect == "postgresql" && len(cs.Seeds) > 0 {
+		steps = append(steps, g.SeedSteps(cs.Seeds)...)
+	}
 	return append(steps, restore...)
 }
 
@@ -250,6 +253,9 @@ func (g DDLGenerator) GenerateDown(cs *Changeset) string {
 		}
 	}
 	var b strings.Builder
+	if len(cs.Seeds) > 0 {
+		b.WriteString("-- REVIEW REQUIRED: seed data changes cannot be automatically reversed.\n\n")
+	}
 	ordered := g.orderedChanges(cs)
 	for i := len(ordered) - 1; i >= 0; i-- {
 		c := ordered[i]

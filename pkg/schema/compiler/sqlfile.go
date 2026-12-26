@@ -110,6 +110,11 @@ func CompileWithSQL(ds *ast.DocumentSet, read SQLResolver) *CompileResult {
 		} else if funcs != nil {
 			edit().Functions = funcs
 		}
+		if seeds, err := loader.blocks(doc.Seeds, "source"); err != nil {
+			return &CompileResult{Errors: []error{err}}
+		} else if seeds != nil {
+			edit().Seeds = seeds
+		}
 		clonedModels := false
 		for j, m := range doc.Models {
 			clonedAttrs := false

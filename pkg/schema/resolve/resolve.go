@@ -3,6 +3,7 @@
 package resolve
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 
@@ -81,6 +82,28 @@ func (r *resolver) resolve(ds *ast.DocumentSet) (*ir.Schema, []error) {
 		}
 		for i := range doc.Models {
 			schema.Models = append(schema.Models, r.resolveModel(&doc.Models[i]))
+		}
+		for _, d := range doc.Seeds {
+			seed := &ir.Seed{Name: d.Name, Span: d.Span}
+			for _, e := range d.Entries {
+				switch e.Key {
+				case "mode":
+					seed.Mode = exprToString(e.Value)
+				case "source":
+					if val, ok := e.Value.(ast.StringLiteral); ok {
+						seed.Source = val.Source
+						seed.Checksum = fmt.Sprintf("%x", sha256.Sum256([]byte(val.Value)))
+						var err error
+						seed.Statements, err = pgsql.SeedStatements(val.Value)
+						if err != nil {
+							r.addError(err.Error(), e.Span.Start)
+						}
+					}
+				case "dependsOn":
+					seed.DependsOn = exprToStringSlice(e.Value)
+				}
+			}
+			schema.Seeds = append(schema.Seeds, seed)
 		}
 		for _, decl := range doc.Functions {
 			schema.Functions = append(schema.Functions, resolveFunction(decl))

@@ -266,6 +266,10 @@ func (p *parser) parseDocument() *ast.Document {
 			decl := p.parseGenerator()
 			decl.Comments = append(comments, decl.Comments...)
 			doc.Generators = append(doc.Generators, decl)
+		case "seed":
+			decl := p.parseSQLDecl()
+			decl.Comments = append(comments, decl.Comments...)
+			doc.Seeds = append(doc.Seeds, decl)
 		case "function":
 			decl := p.parseSQLDecl()
 			decl.Comments = append(comments, decl.Comments...)
