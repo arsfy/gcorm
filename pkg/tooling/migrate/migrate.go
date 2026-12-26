@@ -720,6 +720,9 @@ func clearSchemaSourceLocations(schema *ir.Schema) {
 	if schema.Datasource != nil {
 		schema.Datasource.Span = ast.Span{}
 	}
+	for _, fn := range schema.Functions {
+		fn.Span = ast.Span{}
+	}
 	for _, model := range schema.Models {
 		if model == nil {
 			continue

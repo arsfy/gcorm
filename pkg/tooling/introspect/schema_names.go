@@ -60,7 +60,11 @@ func newSchemaNames(tables []TableInfo, enums []EnumInfo) *schemaNames {
 	}
 	usedFields := make(map[string]map[string]bool)
 	for _, t := range tables {
-		n.models[t.Name] = uniqueName(sanitizeModelName(t.Name), usedTypes)
+		name := t.LogicalName
+		if name == "" {
+			name = sanitizeModelName(t.Name)
+		}
+		n.models[t.Name] = uniqueName(name, usedTypes)
 		used := make(map[string]bool)
 		usedFields[t.Name] = used
 		n.fields[t.Name] = make(map[string]string)

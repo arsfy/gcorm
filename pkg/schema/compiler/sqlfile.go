@@ -57,6 +57,28 @@ func (l *sqlLoader) literal(call ast.FunctionCall) (ast.StringLiteral, error) {
 	return ast.StringLiteral{Value: s, Source: name, Span: call.Span}, nil
 }
 
+func (l *sqlLoader) blocks(decls []ast.SQLDecl, key string) ([]ast.SQLDecl, error) {
+	var out []ast.SQLDecl
+	for i, d := range decls {
+		for j, e := range d.Entries {
+			call, ok := e.Value.(ast.FunctionCall)
+			if e.Key != key || !ok || call.Name != "sqlFile" {
+				continue
+			}
+			val, err := l.literal(call)
+			if err != nil {
+				return nil, err
+			}
+			if out == nil {
+				out = slices.Clone(decls)
+			}
+			out[i].Entries = slices.Clone(out[i].Entries)
+			out[i].Entries[j].Value = val
+		}
+	}
+	return out, nil
+}
+
 // CompileWithSQL compiles with an explicit SQL source resolver. It leaves the
 // caller's AST intact so subsequent formatting retains sqlFile references.
 func CompileWithSQL(ds *ast.DocumentSet, read SQLResolver) *CompileResult {
@@ -82,6 +104,11 @@ func CompileWithSQL(ds *ast.DocumentSet, read SQLResolver) *CompileResult {
 				copySet.Documents[i] = updated
 			}
 			return updated
+		}
+		if funcs, err := loader.blocks(doc.Functions, "body"); err != nil {
+			return &CompileResult{Errors: []error{err}}
+		} else if funcs != nil {
+			edit().Functions = funcs
 		}
 		clonedModels := false
 		for j, m := range doc.Models {

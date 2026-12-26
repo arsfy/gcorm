@@ -923,3 +923,14 @@ func TestCheckConstraintExport(t *testing.T) {
 		t.Fatalf("%s: %v", src, r.Errors)
 	}
 }
+
+func TestFunctionExportPreservesLogicalReferences(t *testing.T) {
+	s := &ir.Schema{Live: true, Models: []*ir.Model{{Name: "notes", DBName: "notes", Schema: "inbox", Fields: []*ir.Field{{Name: "id", ScalarType: "Int", IsID: true}}}},
+		Functions: []*ir.Function{{Name: "NoteCount", Schema: "inbox", DBName: "note_count", Language: "sql", Body: "SELECT count(*) FROM inbox.notes;", Returns: "bigint", DependsOn: []string{"Note"}}, {Name: "External", DBName: "outside", External: true}}}
+	prior := &ir.Schema{Models: []*ir.Model{{Name: "Note", DBName: "notes", Schema: "inbox"}}}
+	source := GenerateProject("postgresql", "public", s, prior)
+	r := compiler.CompileFile("new.gcorm", []byte(source))
+	if r.HasErrors() || len(r.Schema.Functions) != 1 || r.Schema.Functions[0].DependsOn[0] != "Note" {
+		t.Fatalf("%s\n%v", source, r.Errors)
+	}
+}

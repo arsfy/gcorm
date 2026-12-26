@@ -1,8 +1,9 @@
 // Package ast defines the abstract syntax tree types for the GCORM schema DSL.
 //
-// The DSL is Prisma-like and supports four top-level block types:
+// The DSL is Prisma-like and supports these top-level block types:
 //   - datasource: database connection configuration
 //   - generator: code generation configuration
+//   - function: PostgreSQL functions
 //   - model: data model definitions with fields, types, and attributes
 //   - enum: enumeration type definitions
 //
@@ -48,9 +49,10 @@ type Comment struct {
 type Document struct {
 	Datasources []DatasourceDecl // datasource blocks.
 	Generators  []GeneratorDecl  // generator blocks.
-	Models      []ModelDecl      // model blocks.
-	Enums       []EnumDecl       // enum blocks.
-	Comments    []Comment        // Free-floating comments not attached to any declaration.
+	Functions   []SQLDecl
+	Models      []ModelDecl // model blocks.
+	Enums       []EnumDecl  // enum blocks.
+	Comments    []Comment   // Free-floating comments not attached to any declaration.
 }
 
 // DocumentSet aggregates multiple parsed schema files into a single unit,
@@ -63,6 +65,14 @@ type DocumentSet struct {
 // ---------------------------------------------------------------------------
 // Datasource
 // ---------------------------------------------------------------------------
+
+// SQLDecl is a named top-level SQL object with configuration entries.
+type SQLDecl struct {
+	Name     string
+	Entries  []ConfigEntry
+	Span     Span
+	Comments []Comment
+}
 
 // DatasourceDecl represents a `datasource` block that configures the database
 // connection (provider, url, schema, etc.).

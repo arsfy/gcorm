@@ -266,6 +266,10 @@ func (p *parser) parseDocument() *ast.Document {
 			decl := p.parseGenerator()
 			decl.Comments = append(comments, decl.Comments...)
 			doc.Generators = append(doc.Generators, decl)
+		case "function":
+			decl := p.parseSQLDecl()
+			decl.Comments = append(comments, decl.Comments...)
+			doc.Functions = append(doc.Functions, decl)
 		case "model":
 			decl := p.parseModel()
 			decl.Comments = append(comments, decl.Comments...)
@@ -314,6 +318,15 @@ func (p *parser) parseGenerator() ast.GeneratorDecl {
 		Comments: comments,
 		Span:     spanFromTo(startTok, rbrace),
 	}
+}
+
+func (p *parser) parseSQLDecl() ast.SQLDecl {
+	start := p.advance()
+	name, _ := p.expect(TokenIdent)
+	p.expect(TokenLBrace)
+	entries, comments := p.parseConfigBlock()
+	end, _ := p.expect(TokenRBrace)
+	return ast.SQLDecl{Name: name.Value, Entries: entries, Comments: comments, Span: spanFromTo(start, end)}
 }
 
 func (p *parser) parseConfigBlock() ([]ast.ConfigEntry, []ast.Comment) {

@@ -69,6 +69,7 @@ type Options struct {
 	DisableLock       bool
 	DryRun            bool
 	SkipIntrospection bool
+	AdoptFunctions    []string // Logical names of equivalent external functions to adopt.
 }
 
 type pushOptions struct {
@@ -97,6 +98,8 @@ type Result struct {
 	AppliedStatements []string
 	Noop              bool
 	Warnings          []string
+	PlannedAdoptions  []string
+	AppliedAdoptions  []string
 }
 
 // Push compiles embedded .gcorm schema files, compares them to the live
@@ -117,6 +120,9 @@ func Push(ctx context.Context, db *sql.DB, opts Options) (*Result, error) {
 		return nil, err
 	}
 	if opts.SkipIntrospection {
+		if len(opts.AdoptFunctions) > 0 {
+			return nil, fmt.Errorf("function adoption requires live introspection")
+		}
 		if !opts.DryRun {
 			return nil, fmt.Errorf("db push: SkipIntrospection requires DryRun")
 		}
@@ -139,6 +145,7 @@ func Run(args []string) error {
 	explicitURL := ""
 	force := false
 	dryRun := false
+	var adopt []string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -157,6 +164,12 @@ func Run(args []string) error {
 				explicitURL = args[i+1]
 				i++
 			}
+		case "--adopt-function":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--adopt-function requires a logical name")
+			}
+			i++
+			adopt = append(adopt, args[i])
 		case "--dry-run":
 			dryRun = true
 		case "--force":
@@ -192,11 +205,18 @@ func Run(args []string) error {
 	}
 
 	result, err := pushCompiled(ctx, db, targetSchema, loaded.Hash, dsn, pushOptions{
-		Options: Options{DatabaseURL: explicitURL, AllowDestructive: force, DryRun: dryRun},
+		Options: Options{DatabaseURL: explicitURL, AllowDestructive: force, DryRun: dryRun, AdoptFunctions: adopt},
 		cli:     true,
 	})
 	if err != nil {
 		return err
+	}
+	for _, name := range result.PlannedAdoptions {
+		if dryRun {
+			fmt.Println("Would adopt function", name)
+		} else {
+			fmt.Println("Adopted function", name)
+		}
 	}
 	for _, w := range result.Warnings {
 		fmt.Fprintln(os.Stderr, "warning:", w)
@@ -227,6 +247,9 @@ func pushCompiled(ctx context.Context, db *sql.DB, targetSchema *ir.Schema, sche
 	}
 	if err := validateNoInternalTableConflict(targetSchema); err != nil {
 		return nil, err
+	}
+	if provider != "postgresql" && len(opts.AdoptFunctions) > 0 {
+		return nil, fmt.Errorf("function adoption requires postgresql")
 	}
 	if provider == "mysql" {
 		return pushCompiledMySQL(ctx, db, targetSchema, schemaHash, dsn, opts)
@@ -294,6 +317,10 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		return nil, fmt.Errorf("introspect database: %w", err)
 	}
 
+	adoptions, err := planAdoptions(currentSchema, targetSchema, opts.AdoptFunctions)
+	if err != nil {
+		return nil, err
+	}
 	cs := migrate.Diff(currentSchema, targetSchema)
 	if cs.Err != nil {
 		return nil, cs.Err
@@ -311,6 +338,9 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		ChangeCount: len(cs.Changes),
 		Warnings:    cs.Warnings,
 	}
+	for _, a := range adoptions {
+		result.PlannedAdoptions = append(result.PlannedAdoptions, a.fn.Name)
+	}
 	if committed != nil {
 		result.ChangeCount = committed.ChangeCount
 		result.Statements = append(result.Statements, committed.Statements...)
@@ -323,6 +353,12 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		}
 		if err := ensureSchemaPushesTable(ctx, tx, provider); err != nil {
 			return nil, err
+		}
+		if len(adoptions) > 0 {
+			if err := applyAdoptions(ctx, tx, resolveSchemaName(targetSchema, dsn), adoptions); err != nil {
+				return nil, err
+			}
+			result.AppliedAdoptions = result.PlannedAdoptions
 		}
 		if provider == "postgresql" && cs.OwnershipChanged {
 			if err := saveIndexRegistry(ctx, tx, currentSchema, targetSchema, resolveSchemaName(targetSchema, dsn)); err != nil {
@@ -343,7 +379,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		return nil, err
 	}
 
-	gen := migrate.DDLGenerator{Dialect: provider, Schema: targetSchema}
+	gen := migrate.DDLGenerator{Dialect: provider, Schema: targetSchema, RegistrySchema: resolveSchemaName(targetSchema, dsn)}
 	stmts, commitCount, unsupported := upStatements(gen, cs)
 	if len(unsupported) > 0 {
 		return nil, fmt.Errorf("db push generated unsupported SQL:\n%s", strings.Join(unsupported, "\n"))
@@ -406,6 +442,12 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		if err := checkSQLiteForeignKeys(ctx, tx); err != nil {
 			return nil, err
 		}
+	}
+	if len(adoptions) > 0 {
+		if err := applyAdoptions(ctx, tx, resolveSchemaName(targetSchema, dsn), adoptions); err != nil {
+			return nil, err
+		}
+		result.AppliedAdoptions = result.PlannedAdoptions
 	}
 	if provider == "postgresql" && cs.OwnershipChanged {
 		if err := saveIndexRegistry(ctx, tx, currentSchema, targetSchema, resolveSchemaName(targetSchema, dsn)); err != nil {
@@ -1309,7 +1351,7 @@ func insertSchemaPushRecord(ctx context.Context, runner sqlRunner, provider, sch
 
 func isInternalTable(tableName string) bool {
 	switch tableName {
-	case schemaPushesTable, migrationsTable, indexRegistry:
+	case schemaPushesTable, migrationsTable, indexRegistry, migrate.ObjectRegistry:
 		return true
 	default:
 		return false

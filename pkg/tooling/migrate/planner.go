@@ -45,9 +45,13 @@ const (
 	DropEnum       ChangeType = "DropEnum"
 	// RenameEnum renames an enum's database type after an @@map change.
 	// OldValue and NewValue hold the previous and new type names.
-	RenameEnum  ChangeType = "RenameEnum"
-	AddTrigger  ChangeType = "AddTrigger"
-	DropTrigger ChangeType = "DropTrigger"
+	RenameEnum      ChangeType = "RenameEnum"
+	CreateFunction  ChangeType = "CreateFunction"
+	ReplaceFunction ChangeType = "ReplaceFunction"
+	DropFunction    ChangeType = "DropFunction"
+	RecordFunction  ChangeType = "RecordFunction"
+	AddTrigger      ChangeType = "AddTrigger"
+	DropTrigger     ChangeType = "DropTrigger"
 )
 
 // RollbackSafety indicates how safe it is to reverse a change.
@@ -61,17 +65,19 @@ const (
 
 // Change represents a single schema change.
 type Change struct {
-	Type     ChangeType
-	Model    string            // Table/model name.
-	Schema   string            // PostgreSQL schema of the table (@@schema); empty uses search_path.
-	Field    string            // Column name (if applicable).
-	OldValue string            // Previous value (for renames, type changes).
-	NewValue string            // New value.
-	Details  map[string]string // Additional context.
-	Rollback RollbackSafety
-	OldField *ir.Field   // Complete source column definition for dialects such as MySQL.
-	NewField *ir.Field   // Complete target column definition for dialects such as MySQL.
-	Trigger  *ir.Trigger // Definition for either an add or a drop.
+	Type        ChangeType
+	Model       string            // Table/model name.
+	Schema      string            // PostgreSQL schema of the table (@@schema); empty uses search_path.
+	Field       string            // Column name (if applicable).
+	OldValue    string            // Previous value (for renames, type changes).
+	NewValue    string            // New value.
+	Details     map[string]string // Additional context.
+	Rollback    RollbackSafety
+	OldField    *ir.Field // Complete source column definition for dialects such as MySQL.
+	NewField    *ir.Field // Complete target column definition for dialects such as MySQL.
+	OldFunction *ir.Function
+	NewFunction *ir.Function
+	Trigger     *ir.Trigger // Definition for either an add or a drop.
 }
 
 // Changeset is an ordered list of changes from old to new schema.
@@ -147,6 +153,7 @@ func Diff(old, new *ir.Schema) *Changeset {
 
 	addForeignKeysForCreatedTables(cs, newModels, createdTables)
 	compareEnums(cs, old, new)
+	compareFunctions(cs, old, new)
 
 	return cs
 }

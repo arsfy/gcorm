@@ -91,6 +91,7 @@ func Validate(doc *ast.Document) *ValidationResult {
 	}
 	ds := &ast.DocumentSet{Documents: []*ast.Document{doc}}
 	v.validateExpressionIndexProvider(ds)
+	v.validateFunctions(ds)
 	v.validateTriggers(ds)
 	v.validateCrossReferences(ds)
 	return v.result
@@ -160,6 +161,7 @@ func ValidateDocumentSet(ds *ast.DocumentSet) *ValidationResult {
 
 	// Cross-reference validation.
 	v.validateExpressionIndexProvider(ds)
+	v.validateFunctions(ds)
 	v.validateTriggers(ds)
 	v.validateCrossReferences(ds)
 

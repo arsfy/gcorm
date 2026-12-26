@@ -184,10 +184,12 @@ func postgresTextArray(values []string) string {
 // physical schema and table name, together with the target model each one
 // corresponds to.
 type postgresCatalog struct {
-	defaultSchema    string
-	hasIndexRegistry bool
-	models           map[string]*ir.Model
-	targets          map[string]*ir.Model
+	defaultSchema     string
+	hasIndexRegistry  bool
+	hasObjectRegistry bool
+	objects           map[objectKey]objectRecord
+	models            map[string]*ir.Model
+	targets           map[string]*ir.Model
 }
 
 func postgresTableKey(schemaName, table string) string {
@@ -257,6 +259,9 @@ func introspectPostgresWithTarget(ctx context.Context, db sqlRunner, defaultSche
 	if err := loadPostgresForeignKeys(ctx, db, schemas, catalog); err != nil {
 		return nil, err
 	}
+	if err := loadPostgresFunctions(ctx, db, catalog, schema, target); err != nil {
+		return nil, err
+	}
 	if err := loadPostgresTriggers(ctx, db, schemas, catalog); err != nil {
 		return nil, err
 	}
@@ -286,8 +291,8 @@ func loadPostgresTables(ctx context.Context, db sqlRunner, schemas []string, tar
 SELECT n.nspname, c.relname
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p') AND NOT c.relispartition
-ORDER BY n.nspname, c.relname`, postgresTextArray(schemas))
+WHERE (n.nspname = ANY($1::text[]) OR (n.nspname=$2 AND c.relname IN ('__gco_objects','__gco_unmanaged_indexes'))) AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+ORDER BY n.nspname, c.relname`, postgresTextArray(schemas), catalog.defaultSchema)
 	if err != nil {
 		return err
 	}
@@ -300,6 +305,9 @@ ORDER BY n.nspname, c.relname`, postgresTextArray(schemas))
 		var t table
 		if err := rows.Scan(&t.schema, &t.name); err != nil {
 			return err
+		}
+		if t.name == migrate.ObjectRegistry && t.schema == catalog.defaultSchema {
+			catalog.hasObjectRegistry = true
 		}
 		if t.name == indexRegistry && t.schema == catalog.defaultSchema {
 			catalog.hasIndexRegistry = true

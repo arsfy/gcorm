@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
@@ -81,6 +82,9 @@ func (r *resolver) resolve(ds *ast.DocumentSet) (*ir.Schema, []error) {
 		for i := range doc.Models {
 			schema.Models = append(schema.Models, r.resolveModel(&doc.Models[i]))
 		}
+		for _, decl := range doc.Functions {
+			schema.Functions = append(schema.Functions, resolveFunction(decl))
+		}
 		for i := range doc.Enums {
 			schema.Enums = append(schema.Enums, r.resolveEnum(&doc.Enums[i]))
 		}
@@ -92,6 +96,37 @@ func (r *resolver) resolve(ds *ast.DocumentSet) (*ir.Schema, []error) {
 // ---------------------------------------------------------------------------
 // Datasource
 // ---------------------------------------------------------------------------
+
+func resolveFunction(d ast.SQLDecl) *ir.Function {
+	f := &ir.Function{Name: d.Name, Span: d.Span}
+	for _, e := range d.Entries {
+		switch e.Key {
+		case "schema":
+			f.Schema = exprToString(e.Value)
+		case "name":
+			f.DBName = exprToString(e.Value)
+		case "language":
+			f.Language = exprToString(e.Value)
+		case "returns":
+			f.Returns = pgsql.ReturnType(exprToString(e.Value))
+		case "dependsOn":
+			f.DependsOn = exprToStringSlice(e.Value)
+		case "body":
+			if s, ok := e.Value.(ast.StringLiteral); ok {
+				f.Body = s.Value
+				f.Source = s.Source
+			}
+		case "parameters":
+			args, _ := e.Value.(ast.ArrayLiteral)
+			for _, arg := range args.Elements {
+				if p, ok := arg.(ast.FunctionCall); ok && len(p.Args) == 2 {
+					f.Parameters = append(f.Parameters, ir.Parameter{Name: exprToString(p.Args[0]), Type: pgsql.ScalarType(exprToString(p.Args[1]))})
+				}
+			}
+		}
+	}
+	return f
+}
 
 func (r *resolver) resolveDatasource(d *ast.DatasourceDecl) *ir.Datasource {
 	ds := &ir.Datasource{

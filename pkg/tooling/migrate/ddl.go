@@ -15,8 +15,9 @@ import (
 
 // DDLGenerator generates dialect-specific DDL from a changeset.
 type DDLGenerator struct {
-	Dialect string     // "postgresql", "mysql", "sqlite"
-	Schema  *ir.Schema // Target schema for type lookups.
+	RegistrySchema string     // Resolved PostgreSQL metadata namespace during live push.
+	Dialect        string     // "postgresql", "mysql", "sqlite"
+	Schema         *ir.Schema // Target schema for type lookups.
 }
 
 // GenerateUp produces the up migration SQL.
@@ -66,6 +67,7 @@ func (g DDLGenerator) UpSteps(cs *Changeset) []DDLStep {
 		return nil
 	}
 	var steps []DDLStep
+	registryReady := false
 	if g.Dialect == "postgresql" {
 		steps = append(steps, g.postgresPreludeSteps(cs)...)
 	}
@@ -84,6 +86,13 @@ func (g DDLGenerator) UpSteps(cs *Changeset) []DDLStep {
 	rebuilt := make(map[string]bool)
 	for _, c := range g.orderedChanges(cs) {
 		switch c.Type {
+		case CreateFunction, ReplaceFunction, DropFunction, RecordFunction:
+			if c.Type == CreateFunction && !registryReady {
+				steps = append(steps, g.registryDDL())
+				registryReady = true
+			}
+			steps = append(steps, g.functionSteps(c, false)...)
+			continue
 		case AddTrigger:
 			steps = append(steps, g.createTriggerSteps(c.Schema, c.Model, c.Trigger)...)
 			continue
@@ -1042,7 +1051,7 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	createTables := make([]Change, 0)
 	addFKs := make([]Change, 0)
 	dropTables := make([]Change, 0)
-	var dropTriggers, addTriggers, schemaMoves []Change
+	var dropTriggers, addTriggers, schemaMoves, dropFunctions, functions []Change
 
 	for _, c := range cs.Changes {
 		switch c.Type {
@@ -1069,6 +1078,10 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 			addFKs = append(addFKs, c)
 		case DropTable:
 			dropTables = append(dropTables, c)
+		case DropFunction:
+			dropFunctions = append(dropFunctions, c)
+		case CreateFunction, ReplaceFunction, RecordFunction:
+			functions = append(functions, c)
 		case DropTrigger:
 			dropTriggers = append(dropTriggers, c)
 		case AddTrigger:
@@ -1082,6 +1095,7 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	// Triggers are dropped from their source tables before tables move;
 	// every later change addresses a moved table in its target schema.
 	ordered = append(ordered, dropTriggers...)
+	ordered = append(ordered, dropFunctions...)
 	ordered = append(ordered, schemaMoves...)
 	ordered = append(ordered, createEnums...)
 	ordered = append(ordered, dropFKs...)
@@ -1090,6 +1104,7 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	ordered = append(ordered, addFKs...)
 	ordered = append(ordered, g.sortTableChanges(dropTables, cs.Old, true)...)
 	ordered = append(ordered, dropEnums...)
+	ordered = append(ordered, functions...)
 	ordered = append(ordered, addTriggers...)
 	return ordered
 }
@@ -1275,6 +1290,12 @@ func (g DDLGenerator) changeToDown(c Change, cs *Changeset) string {
 		g.Schema = cs.Old
 	}
 	switch c.Type {
+	case CreateFunction, ReplaceFunction, DropFunction, RecordFunction:
+		var statements []string
+		for _, step := range g.functionSteps(c, true) {
+			statements = append(statements, step.SQL)
+		}
+		return strings.Join(statements, "\n\n")
 	case AddTrigger:
 		return g.dropTriggerSQL(c.Schema, c.Model, c.Field)
 	case DropTrigger:

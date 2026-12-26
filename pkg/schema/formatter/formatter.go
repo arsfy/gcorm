@@ -58,6 +58,10 @@ func Format(doc *ast.Document) string {
 		blocks = append(blocks, formatModel(m))
 	}
 
+	for _, decl := range doc.Functions {
+		blocks = append(blocks, formatConfigBlock("function", decl.Name, decl.Entries, decl.Comments))
+	}
+
 	if len(blocks) == 0 {
 		return ""
 	}

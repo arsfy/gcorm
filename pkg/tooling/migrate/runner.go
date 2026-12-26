@@ -334,7 +334,7 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 }
 
 func scriptManagesOwnTx(script string, stmts []string) bool {
-	if strings.Contains(script, "must commit before statements") {
+	if strings.HasPrefix(strings.TrimSpace(script), requiresCommitStartComment) {
 		return true
 	}
 	for _, s := range stmts {

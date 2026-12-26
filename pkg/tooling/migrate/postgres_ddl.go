@@ -58,6 +58,12 @@ func newModelSchemas(cs *Changeset) []string {
 			names = append(names, m.Schema)
 		}
 	}
+	for _, c := range cs.Changes {
+		if c.Type == CreateFunction && c.Schema != "" && !existing[c.Schema] {
+			names = append(names, c.Schema)
+			existing[c.Schema] = true
+		}
+	}
 	sort.Strings(names)
 	return names
 }

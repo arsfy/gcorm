@@ -22,6 +22,8 @@ import (
 
 // TableInfo represents a database table discovered during introspection.
 type TableInfo struct {
+	DBName           string // Physical name when Name disambiguates tables across schemas.
+	LogicalName      string // Optional original model name from --schema.
 	Name             string
 	Schema           string // database schema/namespace
 	Columns          []ColumnInfo
@@ -160,7 +162,7 @@ func Run(args []string) error {
 	if provider == "postgresql" && schema != nil && schema.Datasource != nil {
 		dbSchema = schema.Datasource.Schema
 	}
-	content := GenerateSchemaForDatasource(provider, dbSchema, tablesFromIR(schema), enumsFromIR(schema))
+	content := GenerateProject(provider, dbSchema, schema, target)
 	if compiled := compiler.CompileFile("schema.gcorm", []byte(content)); compiled.HasErrors() {
 		return fmt.Errorf("generated schema is invalid: %v", compiled.Errors[0])
 	}
@@ -200,7 +202,10 @@ func tablesFromIR(schema *ir.Schema) []TableInfo {
 	}
 	out := make([]TableInfo, 0, len(schema.Models))
 	for _, model := range schema.Models {
-		t := TableInfo{Name: model.TableName(), Schema: model.Schema, Triggers: model.Triggers, Checks: model.Checks, UnmanagedIndexes: append([]string(nil), model.UnmanagedIndexes...)}
+		t := TableInfo{Name: model.Name, DBName: model.TableName(), Schema: model.Schema, Triggers: model.Triggers, Checks: model.Checks, UnmanagedIndexes: append([]string(nil), model.UnmanagedIndexes...)}
+		if t.Name == "" || !schema.Live {
+			t.Name = t.DBName
+		}
 		pk := map[string]bool{}
 		if model.PrimaryKey != nil {
 			for _, f := range model.PrimaryKey.Fields {
@@ -447,8 +452,12 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 				formatter.FormatExpression(ast.StringLiteral{Value: trigger.Body}))
 		}
 
-		if modelName != t.Name {
-			fmt.Fprintf(&b, "\n  @@map(%q)\n", t.Name)
+		dbName := t.DBName
+		if dbName == "" {
+			dbName = t.Name
+		}
+		if modelName != dbName {
+			fmt.Fprintf(&b, "\n  @@map(%q)\n", dbName)
 		}
 
 		if t.Schema != "" {
