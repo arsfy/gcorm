@@ -120,7 +120,7 @@ func TestTriggerMigrationDialectSQL(t *testing.T) {
 	}{
 		{
 			dialect: "postgresql", name: `mixed"Case`, body: "BEGIN\nRAISE NOTICE '$gco$';\nRETURN OLD;\nEND;",
-			up:   []string{"CREATE OR REPLACE FUNCTION", "AS $gco1$", `CREATE TRIGGER "mixed""Case" BEFORE DELETE ON "items" FOR EACH ROW EXECUTE FUNCTION`},
+			up:   []string{"CREATE FUNCTION", "AS $gco1$", `CREATE TRIGGER "mixed""Case" BEFORE DELETE ON "items" FOR EACH ROW EXECUTE FUNCTION`},
 			down: []string{`DROP TRIGGER IF EXISTS "mixed""Case" ON "items";`, "DROP FUNCTION IF EXISTS"},
 		},
 		{

@@ -86,3 +86,51 @@ func TestPostgresPushSharedTrigger(t *testing.T) {
 	}
 	p.requireNoop(schema(2))
 }
+
+func TestPostgresPushTriggerNamespaces(t *testing.T) {
+	p := openPostgresPushDB(t)
+	p.db.SetMaxOpenConns(1)
+	p.exec("SET standard_conforming_strings=off")
+	const arg = `a\'b;\end`
+	source := fmt.Sprintf(`function Here {
+ schema="{{b}}"
+ name="write_tag"
+ parameters=[]
+ returns="trigger"
+ language="plpgsql"
+ body="BEGIN NEW.tag := 'here:' || TG_ARGV[0] || TG_ARGV[1]; RETURN NEW; END;"
+}
+function There {
+ schema="{{b}}_other"
+ name="write_tag"
+ parameters=[]
+ returns="trigger"
+ language="plpgsql"
+ body="BEGIN NEW.tag := 'there:' || TG_ARGV[0] || TG_ARGV[1]; RETURN NEW; END;"
+}
+model Item {
+ id Int @id
+ tag String
+ @@map("item")
+ @@trigger(name:"tag",timing:Before,events:[Insert,Update],columns:[id],function:Here,args:[%q,""])
+}
+model Other {
+ id Int @id
+ tag String
+ @@map("other")
+ @@trigger(name:"tag",timing:Before,events:[Insert,Update],columns:[id],function:There,args:["",%q])
+}`, arg, arg)
+	p.push(source, false)
+	p.requireNoop(source)
+	p.exec("INSERT INTO item (id) VALUES (1)")
+	p.exec("INSERT INTO other (id) VALUES (1)")
+	p.check("here:"+arg, "SELECT tag FROM item")
+	p.check("there:"+arg, "SELECT tag FROM other")
+	rebound := strings.Replace(source, "function:Here", "function:There", 1)
+	if r := p.push(rebound, true); r.ChangeCount != 2 || strings.Contains(strings.Join(r.Statements, " "), "DROP FUNCTION") {
+		t.Fatalf("unexpected trigger rebind: %+v", r)
+	}
+	p.requireNoop(rebound)
+	p.exec("UPDATE item SET id=2")
+	p.check("there:"+arg, "SELECT tag FROM item")
+}

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
@@ -33,6 +34,15 @@ func (g DDLGenerator) registryDDL() DDLStep {
 );`, SingleStatement: true}
 }
 
+// An explicit escape literal keeps backslashes intact regardless of the
+// server's standard_conforming_strings setting.
+func quotePostgresString(s string) string {
+	if strings.Contains(s, `\`) {
+		return "E" + quoteSQLString(strings.ReplaceAll(s, `\`, `\\`))
+	}
+	return quoteSQLString(s)
+}
+
 func dollarQuoted(body string) string {
 	tag := "$gco$"
 	for i := 1; strings.Contains(body, tag); i++ {
@@ -51,22 +61,22 @@ func (o registeredObject) namespace() string {
 	if o.ns == "" {
 		return "current_schema()"
 	}
-	return quoteSQLString(o.ns)
+	return quotePostgresString(o.ns)
 }
 
 func (o registeredObject) filter() string {
-	return "kind=" + quoteSQLString(o.kind) + " AND ns=" + o.namespace() + " AND name=" + quoteSQLString(o.name) + " AND signature=" + quoteSQLString(o.signature)
+	return "kind=" + quotePostgresString(o.kind) + " AND ns=" + o.namespace() + " AND name=" + quotePostgresString(o.name) + " AND signature=" + quotePostgresString(o.signature)
 }
 
 func (g DDLGenerator) recordObject(o registeredObject) DDLStep {
 	deps, _ := json.Marshal(o.deps)
-	vals := []string{quoteSQLString(o.kind), o.namespace(), quoteSQLString(o.name), quoteSQLString(o.signature), o.oid, quoteSQLString(o.logicalName), quoteSQLString(string(deps)), quoteSQLString(o.digest)}
+	vals := []string{quotePostgresString(o.kind), o.namespace(), quotePostgresString(o.name), quotePostgresString(o.signature), o.oid, quotePostgresString(o.logicalName), quotePostgresString(string(deps)), quotePostgresString(o.digest)}
 	sql := "INSERT INTO " + g.registryName() + " (kind, ns, name, signature, object_oid, logical_name, dependencies, digest) VALUES (" + strings.Join(vals, ", ") + ") ON CONFLICT (kind, ns, name, signature) DO UPDATE SET object_oid=EXCLUDED.object_oid, logical_name=EXCLUDED.logical_name, dependencies=EXCLUDED.dependencies, digest=EXCLUDED.digest;"
 	return DDLStep{SQL: sql, SingleStatement: true}
 }
 
 func (g DDLGenerator) guardObject(o registeredObject, extra string) DDLStep {
-	body := "BEGIN\n  IF NOT EXISTS (SELECT 1 FROM " + g.registryName() + " WHERE " + o.filter() + " AND object_oid=" + o.oid + extra + ") THEN\n    RAISE EXCEPTION 'gcorm ownership or object attributes changed';\n  END IF;\nEND;"
+	body := "BEGIN\n  IF NOT EXISTS (SELECT 1 FROM " + g.registryName() + " WHERE " + o.filter() + " AND object_oid=" + o.oid + extra + ") THEN\n    RAISE EXCEPTION 'gcorm ownership or object attributes changed for % %.%(%)', " + quotePostgresString(o.kind) + ", " + o.namespace() + ", " + quotePostgresString(o.name) + ", " + quotePostgresString(o.signature) + ";\n  END IF;\nEND;"
 	return DDLStep{SQL: "DO " + dollarQuoted(body) + ";", SingleStatement: true}
 }
 
@@ -76,7 +86,7 @@ func (g DDLGenerator) forgetObject(o registeredObject) DDLStep {
 
 func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 	reg := g.qualifiedName(f.Schema, f.DBName) + "(" + f.InputTypes() + ")"
-	oid := "pg_catalog.to_regprocedure(" + quoteSQLString(reg) + ")::oid"
+	oid := "pg_catalog.to_regprocedure(" + quotePostgresString(reg) + ")::oid"
 	data, _ := json.Marshal([]any{f.Parameters, f.Returns, f.Language, strings.TrimSpace(f.Body)})
 	return registeredObject{kind: "function", ns: f.Schema, name: f.DBName, signature: f.InputTypes(), oid: oid, logicalName: f.Name, deps: f.DependsOn, digest: fmt.Sprintf("%x", sha256.Sum256(data))}
 }
@@ -85,7 +95,8 @@ func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 // Bind to the observed OID so a concurrently recreated function is not adopted.
 func (g DDLGenerator) AdoptionSteps(f *ir.Function, oid int64) []DDLStep {
 	obj := g.functionObject(f)
-	obj.oid = fmt.Sprintf("(SELECT oid FROM pg_catalog.pg_proc WHERE oid=%d AND oid=%s)", oid, obj.oid)
+	obj.oid = fmt.Sprintf(`(SELECT p.oid FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+        WHERE p.oid=%d AND p.oid=%s AND (%s)='')`, oid, obj.oid, pgsql.FunctionIssue)
 	return []DDLStep{g.registryDDL(), g.recordObject(obj)}
 }
 
@@ -98,10 +109,9 @@ func (g DDLGenerator) functionSteps(c Change, reverse bool) []DDLStep {
 	if old != nil {
 		o := g.functionObject(old)
 		// Recheck ownership at deploy time as well as during db push planning.
-		guard := ` AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc p WHERE p.oid=object_oid
-        AND NOT p.prosecdef AND p.proconfig IS NULL AND NOT p.proleakproof
-        AND NOT p.proisstrict AND p.provolatile='v' AND p.proparallel='u'
-        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e'))`
+		guard := ` AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+        WHERE p.oid=object_oid AND (` + pgsql.FunctionIssue + `)='')`
 		steps = append(steps, g.guardObject(o, guard))
 		if f == nil {
 			drop := "DROP FUNCTION " + g.qualifiedName(old.Schema, old.DBName) + "(" + old.InputTypes() + ");"

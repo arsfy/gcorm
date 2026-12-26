@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/triggerddl"
 )
@@ -32,18 +33,13 @@ func (g DDLGenerator) createTriggerSteps(schemaName, table string, trigger *ir.T
 		if trigger.Function != "" {
 			args := make([]string, len(trigger.Args))
 			for i, arg := range trigger.Args {
-				args[i] = quoteSQLString(arg)
+				args[i] = quotePostgresString(arg)
 			}
 			sql := header + " EXECUTE FUNCTION " + g.qualifiedName(trigger.FunctionSchema, trigger.FunctionName) + "(" + strings.Join(args, ", ") + ");"
 			return []DDLStep{{SQL: sql, SingleStatement: true}, g.recordObject(g.triggerObject(schemaName, table, trigger))}
 		}
 		name := g.qualifiedName(schemaName, triggerddl.PostgresFunctionName(table, trigger.Name)) + "()"
-		tag := "$gco$"
-		for n := 1; strings.Contains(trigger.Body, tag); n++ {
-			tag = "$gco" + strconv.Itoa(n) + "$"
-		}
-		function := fmt.Sprintf("CREATE OR REPLACE FUNCTION %s RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS %s\n%s\n%s;",
-			name, tag, trigger.Body, tag)
+		function := privateTriggerFunction(name, trigger.Body)
 		return []DDLStep{
 			{SQL: function, SingleStatement: true},
 			{SQL: header + " EXECUTE FUNCTION " + name + ";"},
@@ -54,6 +50,45 @@ func (g DDLGenerator) createTriggerSteps(schemaName, table string, trigger *ir.T
 		return []DDLStep{{SQL: header + "\n" + triggerddl.SQLiteBegin + "\n" + trigger.Body + "\nEND;", SingleStatement: true}}
 	}
 	return nil
+}
+
+// A manually dropped inline trigger may leave its function behind. Reuse
+// only the exact legacy helper. A name alone never authorizes a replacement.
+func privateTriggerFunction(name, body string) string {
+	digest := sha256.Sum256([]byte("\n" + body + "\n"))
+	block := fmt.Sprintf(`DECLARE existing oid := pg_catalog.to_regprocedure(%[1]s);
+BEGIN
+  IF existing IS NULL THEN
+    CREATE FUNCTION %[2]s RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS %[3]s;
+  ELSIF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+    WHERE p.oid=existing AND %[4]s
+      AND pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc,'UTF8')),'hex')='%[5]x'
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgfoid=p.oid)
+  ) THEN
+    RAISE EXCEPTION 'refusing to reuse conflicting trigger function %%', %[1]s;
+  END IF;
+END;`, quotePostgresString(name), name, dollarQuoted(body), pgsql.PrivateTriggerFunction, digest)
+	return "DO " + dollarQuoted(block) + ";"
+}
+
+// Recheck that a previously generated migration still targets the inline
+// helper attached to this trigger. An unrelated replacement must survive.
+func (g DDLGenerator) guardPrivateTrigger(c Change) DDLStep {
+	table := quotePostgresString(g.tableRef(c.Schema, c.Model))
+	fn := quotePostgresString(g.qualifiedName(c.Schema, triggerddl.PostgresFunctionName(c.Model, c.Field)) + "()")
+	body := fmt.Sprintf(`BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+    JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+    JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+    WHERE t.tgrelid=pg_catalog.to_regclass(%[1]s) AND t.tgname=%[2]s AND NOT t.tgisinternal
+      AND t.tgnargs=0 AND p.oid=pg_catalog.to_regprocedure(%[3]s) AND %[4]s
+  ) THEN
+    RAISE EXCEPTION 'inline trigger ownership changed for %%.%%', %[1]s, %[2]s;
+  END IF;
+END;`, table, quotePostgresString(c.Field), fn, pgsql.PrivateTriggerFunction)
+	return DDLStep{SQL: "DO " + dollarQuoted(body) + ";", SingleStatement: true}
 }
 
 func triggerEvents(t *ir.Trigger) []string {
@@ -76,7 +111,7 @@ func TriggerDefinitionsEqual(m *ir.Model, live, target *ir.Trigger) bool {
 }
 
 func (g DDLGenerator) triggerObject(schema, table string, t *ir.Trigger) registeredObject {
-	oid := "(SELECT oid FROM pg_catalog.pg_trigger WHERE tgrelid=pg_catalog.to_regclass(" + quoteSQLString(g.tableRef(schema, table)) + ") AND tgname=" + quoteSQLString(t.Name) + " AND NOT tgisinternal)"
+	oid := "(SELECT oid FROM pg_catalog.pg_trigger WHERE tgrelid=pg_catalog.to_regclass(" + quotePostgresString(g.tableRef(schema, table)) + ") AND tgname=" + quotePostgresString(t.Name) + " AND NOT tgisinternal)"
 	data, _ := json.Marshal([]any{t.Timing, triggerEvents(t), t.Columns, t.FunctionSchema, t.FunctionName, t.Args})
 	return registeredObject{kind: "trigger", ns: schema, name: t.Name, signature: table, oid: oid, logicalName: t.Function, digest: fmt.Sprintf("%x", sha256.Sum256(data))}
 }
@@ -89,7 +124,11 @@ func (g DDLGenerator) TriggerAdoptionSteps(m *ir.Model, t *ir.Trigger, oid int64
 
 func (g DDLGenerator) dropTriggerSteps(c Change) []DDLStep {
 	if c.Trigger == nil || c.Trigger.Function == "" {
-		return []DDLStep{{SQL: g.dropTriggerSQL(c.Schema, c.Model, c.Field)}}
+		drop := DDLStep{SQL: g.dropTriggerSQL(c.Schema, c.Model, c.Field)}
+		if g.Dialect == "postgresql" {
+			return []DDLStep{g.guardPrivateTrigger(c), drop}
+		}
+		return []DDLStep{drop}
 	}
 	o := g.triggerObject(c.Schema, c.Model, c.Trigger)
 	sql := "DROP TRIGGER " + g.quoteID(c.Field) + " ON " + g.tableRef(c.Schema, c.Model) + ";"

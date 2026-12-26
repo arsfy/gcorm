@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/triggerddl"
@@ -795,7 +796,7 @@ func loadPostgresTriggers(ctx context.Context, db sqlRunner, schemas []string, c
 	rows, err := db.QueryContext(ctx, `
 SELECT n.nspname, c.relname, t.tgname, t.tgtype, p.proname, p.prosrc,
        t.tgenabled <> 'O' OR t.tgqual IS NOT NULL OR t.tgconstraint<>0 OR t.tgoldtable IS NOT NULL OR t.tgnewtable IS NOT NULL,
-       t.oid::bigint,t.tgfoid::bigint,pn.nspname,t.tgnargs,t.tgargs,p.prosecdef,
+       t.oid::bigint,t.tgfoid::bigint,pn.nspname,t.tgnargs,t.tgargs,COALESCE((`+pgsql.PrivateTriggerFunction+`),false),
        ARRAY(
          SELECT a.attname::text
          FROM unnest(t.tgattr::int2[]) WITH ORDINALITY AS u(attnum, ord)
@@ -806,6 +807,7 @@ FROM pg_catalog.pg_trigger t
 JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+JOIN pg_catalog.pg_language l ON l.oid=p.prolang
 JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
 WHERE n.nspname = ANY($1::text[]) AND NOT t.tgisinternal AND NOT c.relispartition AND t.tgparentid=0
 ORDER BY n.nspname, c.relname, t.tgname`, postgresTextArray(schemas))
@@ -819,9 +821,9 @@ ORDER BY n.nspname, c.relname, t.tgname`, postgresTextArray(schemas))
 		var oid int64
 		var fnSchema string
 		var raw []byte
-		var definer bool
+		var privateAttributes bool
 		trigger := &ir.Trigger{}
-		if err := rows.Scan(&schemaName, &table, &trigger.Name, &flags, &function, &trigger.Body, &trigger.NeedsReplacement, &trigger.OID, &oid, &fnSchema, &nargs, &raw, &definer, &columns); err != nil {
+		if err := rows.Scan(&schemaName, &table, &trigger.Name, &flags, &function, &trigger.Body, &trigger.NeedsReplacement, &trigger.OID, &oid, &fnSchema, &nargs, &raw, &privateAttributes, &columns); err != nil {
 			return err
 		}
 		// tgattr lists the columns of an UPDATE OF trigger in declared order.
@@ -865,7 +867,7 @@ ORDER BY n.nspname, c.relname, t.tgname`, postgresTextArray(schemas))
 					return fmt.Errorf("unexpected argument count for %s", trigger.Name)
 				}
 			}
-		} else if definer || nargs != 0 {
+		} else if !privateAttributes || nargs != 0 {
 			return fmt.Errorf("unsupported private trigger function %s", function)
 		}
 		if flags&1 == 0 || flags&^31 != 0 {

@@ -295,3 +295,27 @@ func requireAuditMessage(t *testing.T, db *sql.DB, table string, id int, want st
 		t.Fatalf("audit message for id %d = %q, error = %v, want %q", id, got, err, want)
 	}
 }
+
+func TestPostgresPushPrivateTriggerCollision(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const source = `model Item {
+ id Int @id
+ @@map("item")
+ @@trigger(name:"record",timing:After,event:Insert,body:"BEGIN RETURN NEW; END;")
+}`
+	name := triggerddl.PostgresFunctionName("item", "record")
+	p.exec("CREATE FUNCTION " + name + "() RETURNS trigger SECURITY DEFINER LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;'")
+	opts := Options{DatabaseURL: p.dsn, SchemaFS: triggerFS(p.content(source)), AllowDestructive: true}
+	if _, err := Push(t.Context(), p.db, opts); err == nil || !strings.Contains(err.Error(), "conflicting trigger function") {
+		t.Fatalf("unexpected collision result: %v", err)
+	}
+	p.check("true", "SELECT prosecdef FROM pg_proc WHERE oid=to_regprocedure($1)", name+"()")
+	p.check("true", "SELECT to_regclass('item') IS NULL")
+	p.exec("DROP FUNCTION " + name + "()")
+	p.push(source, false)
+	p.exec("ALTER FUNCTION " + name + "() COST 7")
+	if _, err := Push(t.Context(), p.db, opts); err == nil || !strings.Contains(err.Error(), "unsupported private trigger") {
+		t.Fatalf("unexpected result for unsupported trigger: %v", err)
+	}
+	p.check("7", "SELECT procost FROM pg_proc WHERE oid=to_regprocedure($1)", name+"()")
+}

@@ -96,7 +96,7 @@ model Plain {
 		`CREATE TABLE "Plain" (`,
 		`CREATE INDEX "idx_Item_label" ON "audit"."Item" ("label");`,
 		`ALTER TABLE "audit"."Item" ADD CONSTRAINT "fk_Item_owner_id" FOREIGN KEY ("owner_id") REFERENCES "crm"."Owner" ("id");`,
-		`CREATE OR REPLACE FUNCTION "audit"."`+function+`"()`,
+		`CREATE FUNCTION "audit"."`+function+`"()`,
 		`CREATE TRIGGER "item_touch" BEFORE INSERT ON "audit"."Item" FOR EACH ROW EXECUTE FUNCTION "audit"."`+function+`"();`,
 	)
 	requireOrder(t, up, `CREATE SCHEMA IF NOT EXISTS "audit";`, `CREATE TABLE "crm"."Owner"`, `CREATE TABLE "audit"."Item"`)

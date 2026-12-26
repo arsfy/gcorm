@@ -73,13 +73,7 @@ func loadPostgresFunctions(ctx context.Context, db sqlRunner, c *postgresCatalog
 SELECT n.nspname,p.proname,p.oid::bigint,l.lanname,pg_catalog.format_type(p.prorettype,NULL),p.prosrc,
  COALESCE((SELECT json_agg(json_build_object('Name',coalesce(p.proargnames[a.i],''),'Type',pg_catalog.format_type(a.t,NULL)) ORDER BY a.i)
            FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY a(t,i)), '[]')::text,
- CASE WHEN EXISTS(SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e') THEN 'extension member'
-      WHEN p.prosecdef THEN 'SECURITY DEFINER'
-      WHEN p.proconfig IS NOT NULL THEN 'custom SET configuration'
-      WHEN p.prokind<>'f' OR p.proretset OR p.proargmodes IS NOT NULL OR p.pronargdefaults<>0 OR p.provariadic<>0 THEN 'unsupported function signature'
-      WHEN p.provolatile<>'v' OR p.proparallel<>'u' OR p.proisstrict OR p.proleakproof OR p.procost<>100 OR p.prosupport<>0 THEN 'unsupported execution attributes'
-      WHEN l.lanname NOT IN ('sql','plpgsql') THEN 'unsupported language'
-      ELSE '' END,
+ `+pgsql.FunctionIssue+`,
  EXISTS(SELECT 1 FROM pg_catalog.pg_depend d WHERE d.refclassid='pg_catalog.pg_proc'::regclass AND d.refobjid=p.oid AND d.classid<>'pg_catalog.pg_trigger'::regclass),
  ARRAY(SELECT t.oid::text FROM pg_catalog.pg_trigger t WHERE t.tgfoid=p.oid AND NOT t.tgisinternal)::text
 FROM pg_catalog.pg_proc p
