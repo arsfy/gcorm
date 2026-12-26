@@ -151,6 +151,40 @@ workers competing for the same advisory lock. Scope managed schemas
 deliberately. Measure MySQL and SQLite deployment times independently,
 especially SQLite rebuilds and MySQL multi-statement DDL.
 
+### Cost for existing projects
+
+The same four-model project in `testdata/full_schema.gcorm` compiles and
+generates clients on both the starting commit `7456bac` and `acff606`.
+On the machine above, six one-second samples per revision alternated
+execution order with `-cpu=1`. These are medians. The compiler measurement
+includes parsing. Client generation starts from a compiled schema.
+
+| Operation | Starting time | Updated time | Bytes/op | Allocations/op |
+| --- | ---: | ---: | ---: | ---: |
+| Compile the original schema | 37.89 µs | 39.42 µs | 40,497 → 42,188 | 224 → 240 |
+| Generate the Go client | 145.59 µs | 151.17 µs | 314,992 → 314,993 | 610 → 610 |
+
+Both operations took about 4% longer in this small sample. The compiler
+now checks physical index names and ownership across models. The client
+generator checks whether unique indexes can identify a row globally.
+These measurements do not include executing a generated query.
+
+A separate synthetic model contains a primary key, 100 mapped integer
+fields, 20 composite unique constraints and 20 conditional unique indexes.
+Reusing field metadata during validation in `56e8463` reduced median
+compile time from 587.60 µs to 181.11 µs and allocated bytes per
+compilation from 1,414,676 to 233,433. Allocations fell from 5,198 to
+1,027. This comparison uses the same benchmark on `c41c40b` and the
+optimized validator, with three one-second samples each. The original
+project revision cannot compile the conditional declarations.
+
+```sh
+go test -run '^$' -bench '^Benchmark(Compile|Codegen)$' -benchmem \
+  -cpu=1 -benchtime=1s -count=6 ./pkg/schema/compiler ./pkg/codegen/golang
+go test -run '^$' -bench '^BenchmarkCompileIndexedModel$' -benchmem \
+  -cpu=1 -benchtime=1s -count=3 ./pkg/schema/compiler
+```
+
 ## Interpreting Results
 
 Schema parsing and generation are offline developer operations. Runtime
