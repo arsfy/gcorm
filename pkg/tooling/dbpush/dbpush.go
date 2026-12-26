@@ -2193,6 +2193,9 @@ func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.
 				return err
 			}
 			if idx.partial {
+				if idx.unique && len(columns) > 0 {
+					return fmt.Errorf("SQLite partial unique index %q has a non-default collation or sort order that @@unique cannot represent", idx.name)
+				}
 				var createSQL string
 				if err := db.QueryRowContext(ctx, "SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = ?", idx.name).Scan(&createSQL); err != nil {
 					return err
@@ -2220,12 +2223,12 @@ func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.
 }
 
 // loadSQLiteIndexColumns returns the key columns of an index. columns carries
-// per-column sort order and is nil when every column is ascending, so plain
+// sort order and collation and is nil for ascending binary keys, so plain
 // indexes keep the Fields-only shape. pragma_index_info has no sort order;
 // pragma_index_xinfo reports it in desc (key = 0 rows are auxiliary rowid
 // columns, not part of the index key).
 func loadSQLiteIndexColumns(ctx context.Context, db sqlRunner, indexName string) ([]string, []ir.IndexColumn, error) {
-	rows, err := db.QueryContext(ctx, `SELECT seqno, cid, name, "desc" FROM pragma_index_xinfo(?) WHERE "key" = 1 ORDER BY seqno`, indexName)
+	rows, err := db.QueryContext(ctx, `SELECT seqno, cid, name, "desc", coll FROM pragma_index_xinfo(?) WHERE "key" = 1 ORDER BY seqno`, indexName)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2233,11 +2236,11 @@ func loadSQLiteIndexColumns(ctx context.Context, db sqlRunner, indexName string)
 
 	var fields []string
 	var columns []ir.IndexColumn
-	hasDesc := false
+	hasOptions := false
 	for rows.Next() {
 		var seqno, cid, desc int
-		var columnName sql.NullString
-		if err := rows.Scan(&seqno, &cid, &columnName, &desc); err != nil {
+		var columnName, coll sql.NullString
+		if err := rows.Scan(&seqno, &cid, &columnName, &desc, &coll); err != nil {
 			return nil, nil, err
 		}
 		if !columnName.Valid {
@@ -2247,14 +2250,18 @@ func loadSQLiteIndexColumns(ctx context.Context, db sqlRunner, indexName string)
 		col := ir.IndexColumn{Field: columnName.String, Sort: "ASC"}
 		if desc != 0 {
 			col.Sort = "DESC"
-			hasDesc = true
+			hasOptions = true
+		}
+		if coll.String != "" && !strings.EqualFold(coll.String, "BINARY") {
+			col.Collation = coll.String
+			hasOptions = true
 		}
 		columns = append(columns, col)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	if !hasDesc {
+	if !hasOptions {
 		columns = nil
 	}
 	return fields, columns, nil

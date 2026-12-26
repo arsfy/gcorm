@@ -55,7 +55,7 @@ jobs:
           go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushSQLite'
           go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTriggerLifecycle$/^sqlite$'
           go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestDeployStatusAndResolveSQLite$'
-          go test -race -v -count=1 ./pkg/tooling/introspect -run '^(TestIntrospectManagedSQLiteTrigger|TestIntrospectTriggerUpdateOfColumnsRoundTrip)$'
+          go test -race -v -count=1 ./pkg/tooling/introspect -run '^(TestIntrospectManagedSQLiteTrigger|TestIntrospectTriggerUpdateOfColumnsRoundTrip|TestIntrospectSQLitePartialUniqueRoundTrip)$'
           go test -race -v -count=1 ./pkg/codegen/golang -run '^(TestGeneratedClientSQLiteRuntime|TestGeneratedClientEndToEndSQLite)$'
 
       - name: Generated client runtime benchmark smoke check
