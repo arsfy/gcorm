@@ -202,3 +202,52 @@ func TestFormatSkipsUnchangedFile(t *testing.T) {
 		t.Error("content changed for already-formatted file")
 	}
 }
+
+func TestFormatSQLFileProject(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "nested")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const schema = `function Example {
+schema="app"
+name="write_audit"
+language="sql"
+parameters=[]
+returns="void"
+body=sqlFile("body.sql")
+}
+seed Init {
+mode=Idempotent
+source=sqlFile("seed.sql")
+}`
+	const body = "-- $gco$ ;\nSELECT 'a;b';\n"
+	const seed = "INSERT INTO audit VALUES (1) ON CONFLICT DO NOTHING;\n"
+	for name, src := range map[string]string{"model.gcorm": schema, "body.sql": body, "seed.sql": seed} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Run([]string{"--check", "--schema", root}); err == nil {
+		t.Fatal("skipped nested schema")
+	}
+	if err := Run([]string{"--schema=" + root}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run([]string{"--schema", root, "--check"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run([]string{filepath.Join(dir, "seed.sql")}); err == nil {
+		t.Fatal("accepted SQL target")
+	}
+	for name, want := range map[string]string{"body.sql": body, "seed.sql": seed} {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(got) != want {
+			t.Fatalf("SQL changed %s: %v", name, err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "model.gcorm"))
+	if err != nil || !strings.Contains(string(got), `sqlFile("body.sql")`) || !strings.Contains(string(got), `sqlFile("seed.sql")`) {
+		t.Fatalf("lost SQL sources: %v\n%s", err, got)
+	}
+}

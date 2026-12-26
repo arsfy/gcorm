@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/arsfy/gcorm/internal/config"
 	"github.com/arsfy/gcorm/pkg/schema/formatter"
 	"github.com/arsfy/gcorm/pkg/schema/parser"
 )
@@ -13,22 +15,38 @@ import (
 // Run executes the fmt command.
 func Run(args []string) error {
 	check := false
-	var targets []string
-
+	var targets, roots []string
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--check":
+		arg := args[i]
+		switch {
+		case arg == "--check":
 			check = true
+		case arg == "--schema" || strings.HasPrefix(arg, "--schema="):
+			_, value, attached := strings.Cut(arg, "=")
+			if !attached && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				value = args[i]
+			}
+			if strings.TrimSpace(value) == "" {
+				return fmt.Errorf("--schema requires a path")
+			}
+			roots = append(roots, value)
+		case strings.HasPrefix(arg, "--"):
+			return fmt.Errorf("unknown fmt flag %q", arg)
 		default:
-			targets = append(targets, args[i])
+			targets = append(targets, arg)
 		}
 	}
-
-	if len(targets) == 0 {
+	if len(targets)+len(roots) == 0 {
 		targets = []string{"."}
 	}
 
-	var files []string
+	// Explicit schema roots follow the same discovery rules as validate
+	// and generate. A positional directory keeps its original shallow scope.
+	files, err := config.DiscoverSchemaFiles(roots)
+	if err != nil {
+		return err
+	}
 	for _, t := range targets {
 		info, err := os.Stat(t)
 		if err != nil {
@@ -45,6 +63,9 @@ func Run(args []string) error {
 				}
 			}
 		} else {
+			if filepath.Ext(t) != ".gcorm" {
+				return fmt.Errorf("fmt requires a .gcorm file or schema directory")
+			}
 			files = append(files, t)
 		}
 	}
@@ -55,6 +76,13 @@ func Run(args []string) error {
 
 	unformatted := 0
 	for _, f := range files {
+		info, err := os.Lstat(f)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("fmt requires a regular schema file: %s", f)
+		}
 		data, err := os.ReadFile(f)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", f, err)
