@@ -9,6 +9,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/testdata/inbox"
 )
@@ -174,5 +175,70 @@ func changeInbox(files fstest.MapFS) {
 	} {
 		file := files[e.file]
 		file.Data = bytes.Replace(file.Data, []byte(e.old), []byte(e.new), 1)
+	}
+}
+
+// The deploy URL can omit the namespace even when the data source names one.
+// The history and all unqualified objects must stay in the declared schema.
+func TestPostgresMigrationInboxNamespace(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	p.db.SetMaxOpenConns(1)
+	target := p.base + "_project"
+	files := inbox.Project(t, target)
+	files["sql.gcorm"].Data = bytes.Replace(files["sql.gcorm"].Data, []byte("Idempotent"), []byte("Once"), 1)
+	files["seeds/inbox_clock.sql"].Data = append(files["seeds/inbox_clock.sql"].Data, []byte("INSERT INTO app_user VALUES(73);\n")...)
+	dir := t.TempDir()
+	if err := Run([]string{"diff", "--dir", dir, "--schema", inbox.Write(t, files)}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Deploy(t.Context(), p.db, "postgresql", dir)
+	if err != nil || len(result.Applied) != 1 {
+		t.Fatal(result, err)
+	}
+	p.check(p.base, "SELECT current_schema()")
+	for _, table := range []string{"app_user", "__gco_migrations", "__gco_objects", "__gco_seeds"} {
+		p.check("true", "SELECT to_regclass($1) IS NULL AND to_regclass($2) IS NOT NULL", p.base+"."+table, target+"."+table)
+	}
+	p.check("73", "SELECT uid FROM "+target+".app_user")
+	if err := Resolve(t.Context(), p.db, "postgresql", dir, result.Applied[0], "applied"); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := Status(t.Context(), p.db, "postgresql", dir)
+	if err != nil || len(statuses) != 1 || statuses[0].State != "applied" {
+		t.Fatal(statuses, err)
+	}
+	result, err = Deploy(t.Context(), p.db, "postgresql", dir)
+	if err != nil || len(result.Skipped) != 1 {
+		t.Fatal(result, err)
+	}
+	p.check(p.base, "SELECT current_schema()")
+	p.check("true", "SELECT to_regclass('__gco_migrations') IS NULL")
+}
+
+func TestPostgresMigrationNamespaceRestore(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	p.db.SetMaxOpenConns(1)
+	local := func(schema string) localMigration {
+		return localMigration{ID: "m", Manifest: MigrationManifest{SchemaSnapshot: &ir.Schema{Datasource: &ir.Datasource{Schema: schema}}}}
+	}
+	ctx := t.Context()
+	path := p.query("SHOW search_path")
+	name := p.base + `_A,"tenant`
+	session, err := openMigrationSession(ctx, p.db, "postgresql", []localMigration{local(name)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current string
+	err = session.pg.QueryRowContext(ctx, "SELECT current_schema()").Scan(&current)
+	if err == nil {
+		err = applyPostgresScript(ctx, session.pg, "SELECT 1/0", nil)
+	}
+	session.close()
+	if current != name || err == nil || !strings.Contains(err.Error(), "22012") {
+		t.Fatal(current, err)
+	}
+	p.check(path, "SHOW search_path")
+	if _, err := openMigrationSession(ctx, p.db, "postgresql", []localMigration{local(p.base), local(name)}); err == nil || !strings.Contains(err.Error(), "default PostgreSQL schema") {
+		t.Fatal(err)
 	}
 }

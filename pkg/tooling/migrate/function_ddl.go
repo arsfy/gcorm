@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
 
 // ObjectRegistry records explicit ownership in the project's default schema.
@@ -18,11 +19,8 @@ func (g DDLGenerator) registryName() string { return g.metadataTable(ObjectRegis
 
 func (g DDLGenerator) metadataTable(name string) string {
 	ns := g.RegistrySchema
-	if ns == "" && g.Schema != nil && g.Schema.Datasource != nil {
-		ns = g.Schema.Datasource.Schema
-		if ns == "" && len(g.Schema.Datasource.Schemas) == 1 {
-			ns = g.Schema.Datasource.Schemas[0]
-		}
+	if ns == "" {
+		ns = schemautil.PostgresNamespace(g.Schema)
 	}
 	return g.qualifiedName(ns, name)
 }

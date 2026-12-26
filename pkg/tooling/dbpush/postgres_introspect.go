@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/triggerddl"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
@@ -17,11 +18,8 @@ import (
 // resolve to during db push: the datasource schema, a single datasource
 // schemas entry, the first explicit search_path entry of the URL, or public.
 func resolveSchemaName(schema *ir.Schema, dsn string) string {
-	if schema != nil && schema.Datasource != nil && strings.TrimSpace(schema.Datasource.Schema) != "" {
-		return strings.TrimSpace(schema.Datasource.Schema)
-	}
-	if schema != nil && schema.Datasource != nil && len(schema.Datasource.Schemas) == 1 {
-		return schema.Datasource.Schemas[0]
+	if name := schemautil.PostgresNamespace(schema); name != "" {
+		return name
 	}
 	if schemaName := postgresSchemaFromURL(dsn); schemaName != "" {
 		return schemaName
@@ -88,28 +86,7 @@ func splitPostgresSearchPath(value string) []string {
 // postgresSearchPathSQL sets the push transaction's search_path to the
 // default schema followed by public, where extensions are usually installed.
 func postgresSearchPathSQL(defaultSchema string) string {
-	quote := func(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
-	if defaultSchema == "public" {
-		return "SET LOCAL search_path TO " + quote(defaultSchema)
-	}
-	return "SET LOCAL search_path TO " + quote(defaultSchema) + ", public"
-}
-
-// ensurePostgresSchema creates schemaName when it does not exist. Existence is
-// checked first so roles without CREATE on the database can still push into
-// an existing schema.
-func ensurePostgresSchema(ctx context.Context, runner sqlRunner, schemaName string) error {
-	var exists bool
-	if err := runner.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)", schemaName).Scan(&exists); err != nil {
-		return fmt.Errorf("check postgresql schema %q: %w", schemaName, err)
-	}
-	if exists {
-		return nil
-	}
-	if _, err := runner.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+`"`+strings.ReplaceAll(schemaName, `"`, `""`)+`"`); err != nil {
-		return fmt.Errorf("create postgresql schema %q: %w", schemaName, err)
-	}
-	return nil
+	return "SET LOCAL search_path TO " + schemautil.PostgresSearchPath(defaultSchema)
 }
 
 // postgresManagesDefaultSchema reports whether db push manages the default

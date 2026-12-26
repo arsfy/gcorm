@@ -57,7 +57,7 @@ func openPostgresMigrationDB(t *testing.T) *postgresMigrationDB {
 			if err := rows.Scan(&name); err != nil {
 				t.Error(err)
 			}
-			names = append(names, `"`+name+`"`)
+			names = append(names, `"`+strings.ReplaceAll(name, `"`, `""`)+`"`)
 		}
 		rows.Close()
 		if len(names) > 0 {

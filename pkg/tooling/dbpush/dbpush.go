@@ -326,7 +326,7 @@ func beginPushTransaction(ctx context.Context, db transactionalRunner, provider 
 		defaultSchema := resolveSchemaName(targetSchema, dsn)
 		// PostgreSQL skips missing schemas in search_path, so objects for a
 		// missing default schema would silently land in public. Create it.
-		if err := ensurePostgresSchema(ctx, tx, defaultSchema); err != nil {
+		if err := schemautil.EnsurePostgresNamespace(ctx, tx, defaultSchema); err != nil {
 			tx.Rollback()
 			return nil, err
 		}

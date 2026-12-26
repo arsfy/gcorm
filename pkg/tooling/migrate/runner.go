@@ -46,28 +46,16 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 	if db == nil {
 		return nil, fmt.Errorf("migrate deploy: nil database connection")
 	}
-	var runner migrationRunner = db
-	var conn *sql.Conn
-	if dialect == "postgresql" {
-		var release func()
-		var err error
-		conn, release, err = lockDeployment(ctx, db)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		runner = conn
-	}
-	if _, err := runner.ExecContext(ctx, CreateMigrationsTable(dialect)); err != nil {
-		return nil, fmt.Errorf("ensure __gco_migrations table: %w", err)
-	}
-
 	locals, err := loadLocalMigrations(migrationDir)
 	if err != nil {
 		return nil, err
 	}
-
-	records, err := loadMigrationRecords(ctx, runner)
+	session, err := openMigrationSession(ctx, db, dialect, locals)
+	if err != nil {
+		return nil, err
+	}
+	defer session.close()
+	records, err := loadMigrationRecords(ctx, session)
 	if err != nil {
 		return nil, err
 	}
@@ -98,16 +86,16 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 			})
 		}
 		if dialect == "postgresql" {
-			err = applyPostgresScript(ctx, conn, mig.UpSQL, func(q migrationRunner) error { return record(q, "applied") })
+			err = applyPostgresScript(ctx, session.pg, mig.UpSQL, func(q migrationRunner) error { return record(q, "applied") })
 		} else {
 			err = applyMigrationSQL(ctx, db, dialect, mig.UpSQL)
 		}
 		if err != nil {
-			_ = record(runner, "failed")
+			_ = record(session, "failed")
 			return res, fmt.Errorf("apply migration %q: %w", mig.ID, err)
 		}
 		if dialect != "postgresql" {
-			if err := record(runner, "applied"); err != nil {
+			if err := record(session, "applied"); err != nil {
 				return res, fmt.Errorf("record applied migration %q: %w", mig.ID, err)
 			}
 		}
@@ -122,15 +110,16 @@ func Status(ctx context.Context, db *sql.DB, dialect, migrationDir string) ([]Mi
 	if db == nil {
 		return nil, fmt.Errorf("migrate status: nil database connection")
 	}
-	if _, err := db.ExecContext(ctx, CreateMigrationsTable(dialect)); err != nil {
-		return nil, fmt.Errorf("ensure __gco_migrations table: %w", err)
-	}
-
 	locals, err := loadLocalMigrations(migrationDir)
 	if err != nil {
 		return nil, err
 	}
-	records, err := loadMigrationRecords(ctx, db)
+	session, err := openMigrationSession(ctx, db, dialect, locals)
+	if err != nil {
+		return nil, err
+	}
+	defer session.close()
+	records, err := loadMigrationRecords(ctx, session)
 	if err != nil {
 		return nil, err
 	}
@@ -191,9 +180,19 @@ func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID
 	if action != "applied" && action != "rolled_back" {
 		return fmt.Errorf("unsupported resolve action %q", action)
 	}
-	if _, err := db.ExecContext(ctx, CreateMigrationsTable(dialect)); err != nil {
-		return fmt.Errorf("ensure __gco_migrations table: %w", err)
+	var locals []localMigration
+	if dialect == "postgresql" {
+		var err error
+		locals, err = loadLocalMigrations(migrationDir)
+		if err != nil {
+			return err
+		}
 	}
+	session, err := openMigrationSession(ctx, db, dialect, locals)
+	if err != nil {
+		return err
+	}
+	defer session.close()
 
 	checksum := ""
 	upPath := filepath.Join(migrationDir, migrationID, "up.sql")
@@ -201,7 +200,7 @@ func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID
 		checksum = checksumString(string(data))
 	}
 
-	return upsertMigrationRecord(ctx, db, dialect, MigrationRecord{
+	return upsertMigrationRecord(ctx, session, dialect, MigrationRecord{
 		ID:              migrationID,
 		Checksum:        checksum,
 		ExecutionTimeMs: 0,
