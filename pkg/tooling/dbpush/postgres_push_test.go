@@ -23,13 +23,13 @@ import (
 var postgresPushSeq atomic.Int64
 
 type postgresPushDB struct {
-	t    *testing.T
+	t    testing.TB
 	db   *sql.DB
 	dsn  string
 	base string
 }
 
-func openPostgresPushDB(t *testing.T) *postgresPushDB {
+func openPostgresPushDB(t testing.TB) *postgresPushDB {
 	t.Helper()
 	rawURL := os.Getenv("GCO_TEST_POSTGRES_URL")
 	if rawURL == "" {
@@ -141,7 +141,7 @@ func (p *postgresPushDB) introspect(target string) *ir.Schema {
 	return schema
 }
 
-func compileTestContent(t *testing.T, content string) *ir.Schema {
+func compileTestContent(t testing.TB, content string) *ir.Schema {
 	t.Helper()
 	loaded, err := schemautil.LoadFS(triggerFS(content), "")
 	if err != nil {

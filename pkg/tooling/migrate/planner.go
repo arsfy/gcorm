@@ -215,11 +215,12 @@ func compareTriggers(cs *Changeset, oldModel, newModel *ir.Model) {
 }
 
 func indexTriggers(model *ir.Model) map[string]*ir.Trigger {
-	triggers := make(map[string]*ir.Trigger)
-	if model != nil {
-		for _, trigger := range model.Triggers {
-			triggers[trigger.Name] = normalizedTrigger(model, trigger)
-		}
+	if model == nil || len(model.Triggers) == 0 {
+		return nil
+	}
+	triggers := make(map[string]*ir.Trigger, len(model.Triggers))
+	for _, trigger := range model.Triggers {
+		triggers[trigger.Name] = normalizedTrigger(model, trigger)
 	}
 	return triggers
 }
@@ -530,6 +531,9 @@ func fieldTypeSignature(f *ir.Field) string {
 // ---------------------------------------------------------------------------
 
 func compareIndexes(cs *Changeset, model string, oldSchema, newSchema *ir.Schema, oldM, newM *ir.Model) {
+	if len(oldM.Indexes)+len(newM.Indexes) == 0 {
+		return
+	}
 	provider := schemaProvider(newSchema, oldSchema)
 	oldMap := mapIndexes(provider, oldM, oldM.Indexes)
 	newMap := mapIndexes(provider, newM, newM.Indexes)
@@ -605,9 +609,12 @@ func indexSignature(schema *ir.Schema, model *ir.Model, idx *ir.Index) string {
 	if idx == nil {
 		return ""
 	}
-	normalizer := newIndexNormalizer(schema, model)
+	var normalizer indexNormalizer
 	cols := effectiveIndexColumns(idx)
 	predicate := strings.TrimSpace(idx.Where)
+	if predicate != "" || indexHasExpressions(idx) {
+		normalizer = newIndexNormalizer(schema, model)
+	}
 	if schema == nil || schema.Datasource == nil || schema.Datasource.Provider != "sqlite" {
 		predicate = normalizer.predicate(predicate)
 	}
@@ -1309,6 +1316,9 @@ type foreignKey struct {
 }
 
 func compareForeignKeys(cs *Changeset, model string, oldSchema, newSchema *ir.Schema, oldM, newM *ir.Model) {
+	if len(oldM.Relations)+len(newM.Relations) == 0 {
+		return
+	}
 	oldMap := mapFKRelations(oldSchema, oldM, oldM.Relations)
 	newMap := mapFKRelations(newSchema, newM, newM.Relations)
 	newByIdentity := mapFKRelationsByIdentity(newMap)
@@ -1559,14 +1569,24 @@ func columnName(f *ir.Field) string {
 }
 
 func toSnakeCase(s string) string {
-	var result []rune
-	for i, r := range s {
-		if unicode.IsUpper(r) && i > 0 {
-			result = append(result, '_')
-		}
-		result = append(result, unicode.ToLower(r))
+	// Already-lowercase ASCII column names need no transformation.
+	i := 0
+	for i < len(s) && s[i] < utf8.RuneSelf && (s[i] < 'A' || s[i] > 'Z') {
+		i++
 	}
-	return string(result)
+	if i == len(s) {
+		return s
+	}
+	var result strings.Builder
+	result.Grow(len(s) + 1)
+	result.WriteString(s[:i])
+	for offset, r := range s[i:] {
+		if unicode.IsUpper(r) && i+offset > 0 {
+			result.WriteByte('_')
+		}
+		result.WriteRune(unicode.ToLower(r))
+	}
+	return result.String()
 }
 
 func coalesceField(values ...*ir.Field) *ir.Field {

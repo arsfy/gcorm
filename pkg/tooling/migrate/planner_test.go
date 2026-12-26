@@ -1870,3 +1870,14 @@ func TestIdentityModeMigration(t *testing.T) {
 		t.Fatal(g.GenerateUp(cs), g.GenerateDown(cs))
 	}
 }
+
+func TestColumnSnakeCase(t *testing.T) {
+	for input, want := range map[string]string{
+		"": "", "chapter_id": "chapter_id", "chapterID": "chapter_i_d",
+		"Id": "id", "myÉvent": "my_évent", "数量Total": "数量_total", "ÜserID": "üser_i_d",
+	} {
+		if got := toSnakeCase(input); got != want {
+			t.Errorf("toSnakeCase(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

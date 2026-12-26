@@ -124,6 +124,8 @@ func (g DDLGenerator) UpSteps(cs *Changeset) []DDLStep {
 		}
 	}
 	if g.Dialect == "postgresql" && len(cs.Seeds) > 0 {
+		// Direct Push already holds the transaction lock before planning.
+		steps = append(steps, DDLStep{SQL: PostgresPushLock + ";", SingleStatement: true})
 		steps = append(steps, g.SeedSteps(cs.Seeds)...)
 	}
 	return append(steps, restore...)
@@ -1465,9 +1467,10 @@ func (g DDLGenerator) quoteIDs(names []string) []string {
 // Type mapping
 // ---------------------------------------------------------------------------
 
-// sqlType maps a GCO scalar type to the dialect-specific SQL type.
-func (g DDLGenerator) sqlType(scalarType string) string {
-	pg := map[string]string{
+// These lookup tables are shared by DDL emission and index normalization.
+// Building all three for every column dominated allocation in unchanged Diff.
+var (
+	postgresScalarTypes = map[string]string{
 		"String":   "TEXT",
 		"Int":      "INTEGER",
 		"SmallInt": "SMALLINT",
@@ -1480,7 +1483,7 @@ func (g DDLGenerator) sqlType(scalarType string) string {
 		"Json":     "JSONB",
 		"UUID":     "UUID",
 	}
-	my := map[string]string{
+	mysqlScalarTypes = map[string]string{
 		"String":   "VARCHAR(255)",
 		"Int":      "INT",
 		"SmallInt": "SMALLINT",
@@ -1493,7 +1496,7 @@ func (g DDLGenerator) sqlType(scalarType string) string {
 		"Json":     "JSON",
 		"UUID":     "CHAR(36)",
 	}
-	sl := map[string]string{
+	sqliteScalarTypes = map[string]string{
 		"String":   "TEXT",
 		"Int":      "INTEGER",
 		"SmallInt": "INTEGER",
@@ -1506,15 +1509,16 @@ func (g DDLGenerator) sqlType(scalarType string) string {
 		"Json":     "TEXT",
 		"UUID":     "TEXT",
 	}
+)
 
-	var m map[string]string
+// sqlType maps a GCO scalar type to the dialect-specific SQL type.
+func (g DDLGenerator) sqlType(scalarType string) string {
+	m := sqliteScalarTypes
 	switch g.Dialect {
 	case "postgresql":
-		m = pg
+		m = postgresScalarTypes
 	case "mysql":
-		m = my
-	default:
-		m = sl
+		m = mysqlScalarTypes
 	}
 
 	if t, ok := m[scalarType]; ok {

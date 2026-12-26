@@ -43,7 +43,7 @@ func compareSeeds(cs *Changeset, old, target *ir.Schema) {
 	}
 }
 
-// SeedSteps produces self-contained migration SQL. A DO block contains the
+// SeedSteps produces DML for an already locked transaction. A DO block contains the
 // Once claim and DML, keeping both atomic even for statement-based callers.
 // PostgreSQL executes each DML statement separately, never inside a string
 // concatenated with transaction control or other author-provided statements.
@@ -52,7 +52,7 @@ func (g DDLGenerator) SeedSteps(seeds []*ir.Seed) []DDLStep {
 		return nil
 	}
 	table := g.metadataTable(SeedTable)
-	steps := []DDLStep{{SQL: PostgresPushLock + ";", SingleStatement: true}}
+	steps := make([]DDLStep, 0, len(seeds)+1)
 	created := false
 	for _, s := range seeds {
 		if s.Mode == "Once" && !created {
