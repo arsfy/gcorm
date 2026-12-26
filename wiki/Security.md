@@ -130,7 +130,8 @@ credentials usually should not have permission to drop tables or alter schemas.
   present. Review grants separately, including who can execute functions.
   A successful adoption leaves existing privileges in place.
 - Only the migrator should modify `__gco_objects`, `__gco_unmanaged_indexes`,
-  `__gco_seeds`, `__gco_migrations` or `__gco_schema_pushes`. Metadata and
+  `__gco_seeds`, `__gco_migrations` or `__gco_schema_pushes`. PostgreSQL
+  reserves all five names. MySQL and SQLite reserve the last two. Metadata and
   OID checks help detect replaced objects. Anyone able to rewrite these
   records can change the tool's ownership or history decisions.
 - The PostgreSQL advisory lock serializes cooperating GCORM operations.

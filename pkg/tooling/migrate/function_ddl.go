@@ -8,13 +8,14 @@ import (
 	"strings"
 
 	"github.com/arsfy/gcorm/internal/pgsql"
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
 
 // ObjectRegistry records explicit ownership in the project's default schema.
 // It contains no executable source or connection credentials.
-const ObjectRegistry = "__gco_objects"
+const ObjectRegistry = sqlname.ObjectRegistry
 
 func (g DDLGenerator) registryName() string { return g.metadataTable(ObjectRegistry) }
 

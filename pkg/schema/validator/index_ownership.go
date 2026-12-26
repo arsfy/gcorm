@@ -33,6 +33,10 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 	}
 	pg := v.provider == "" || v.provider == "postgresql"
 	register := func(pos ast.Position, name string, external bool) {
+		if (pg || v.provider == "sqlite") && sqlname.IsInternalTable(v.provider, name) {
+			v.addError(pos, fmt.Sprintf("index on %s conflicts with reserved GCORM internal table %q", m.Name, name))
+			return
+		}
 		key := indexKey{scope, name}
 		if !pg {
 			key.name = strings.ToLower(name)

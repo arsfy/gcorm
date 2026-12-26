@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
 
-const indexRegistry = "__gco_unmanaged_indexes"
+const indexRegistry = sqlname.IndexRegistry
 
 // Remember the last successful handoff so removing a model cannot silently
 // drop its protected indexes. Scope updates to tables in this push only.

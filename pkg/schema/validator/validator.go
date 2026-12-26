@@ -9,6 +9,7 @@ import (
 
 	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/internal/sqlitelex"
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 )
 
@@ -920,8 +921,10 @@ func (v *validator) validateModelAttribute(a ast.Attribute, m ast.ModelDecl, fie
 	case "map":
 		if len(a.Args) != 1 {
 			v.addError(a.Span.Start, "@@map requires exactly one argument")
-		} else if _, ok := a.Args[0].Value.(ast.StringLiteral); !ok {
+		} else if name, ok := a.Args[0].Value.(ast.StringLiteral); !ok {
 			v.addError(a.Span.Start, "@@map argument must be a string")
+		} else if sqlname.IsInternalTable(v.provider, name.Value) {
+			v.addError(a.Span.Start, fmt.Sprintf("model %s maps to reserved GCORM internal table %q", m.Name, name.Value))
 		}
 	case "schema":
 		if len(a.Args) != 1 {
@@ -1256,8 +1259,10 @@ func (v *validator) validateEnum(e ast.EnumDecl) {
 		}
 		if len(a.Args) != 1 {
 			v.addError(a.Span.Start, "@@map requires exactly one argument")
-		} else if _, ok := a.Args[0].Value.(ast.StringLiteral); !ok {
+		} else if name, ok := a.Args[0].Value.(ast.StringLiteral); !ok {
 			v.addError(a.Span.Start, "@@map argument must be a string")
+		} else if (v.provider == "" || v.provider == "postgresql") && sqlname.IsInternalTable(v.provider, name.Value) {
+			v.addError(a.Span.Start, fmt.Sprintf("enum %s conflicts with reserved GCORM internal table %q", e.Name, name.Value))
 		}
 	}
 	for _, val := range e.Values {

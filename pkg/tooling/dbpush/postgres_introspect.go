@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/arsfy/gcorm/internal/pgsql"
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/triggerddl"
@@ -290,7 +291,7 @@ ORDER BY n.nspname, c.relname`, postgresTextArray(schemas), catalog.defaultSchem
 		if t.name == indexRegistry && t.schema == catalog.defaultSchema {
 			catalog.hasIndexRegistry = true
 		}
-		if isPostgresInternalTable(t.name) {
+		if sqlname.IsInternalTable("postgresql", t.name) {
 			continue
 		}
 		tables = append(tables, t)

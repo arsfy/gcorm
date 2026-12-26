@@ -5,11 +5,12 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
 const (
-	SeedTable        = "__gco_seeds"
+	SeedTable        = sqlname.SeedTable
 	PostgresPushLock = "SELECT pg_catalog.pg_advisory_xact_lock(2824262875)"
 )
 

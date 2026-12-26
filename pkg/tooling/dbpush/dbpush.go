@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/arsfy/gcorm/internal/sqlitelex"
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/buildinfo"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/dbflags"
@@ -24,8 +25,8 @@ import (
 )
 
 const (
-	schemaPushesTable = "__gco_schema_pushes"
-	migrationsTable   = "__gco_migrations"
+	schemaPushesTable = sqlname.PushesTable
+	migrationsTable   = sqlname.MigrationsTable
 )
 
 type sqlRunner interface {
@@ -1355,34 +1356,13 @@ func insertSchemaPushRecord(ctx context.Context, runner sqlRunner, provider, sch
 	return nil
 }
 
-func isInternalTable(tableName string) bool {
-	switch tableName {
-	case schemaPushesTable, migrationsTable:
-		return true
-	default:
-		return false
-	}
-}
-
-func isPostgresInternalTable(tableName string) bool {
-	switch tableName {
-	case indexRegistry, migrate.ObjectRegistry, migrate.SeedTable:
-		return true
-	default:
-		return isInternalTable(tableName)
-	}
-}
-
 func validateNoInternalTableConflict(schema *ir.Schema) error {
 	if schema == nil {
 		return nil
 	}
-	reserved := isInternalTable
-	if provider, _ := detectProvider(schema); provider == "postgresql" {
-		reserved = isPostgresInternalTable
-	}
+	provider, _ := detectProvider(schema)
 	for _, model := range schema.Models {
-		if reserved(model.TableName()) {
+		if sqlname.IsInternalTable(provider, model.TableName()) {
 			return fmt.Errorf("db push: model %s maps to reserved GCORM internal table %q", model.Name, model.TableName())
 		}
 	}
@@ -1550,7 +1530,7 @@ ORDER BY table_name`)
 		if err := rows.Scan(&tableName); err != nil {
 			return nil, err
 		}
-		if isInternalTable(tableName) {
+		if sqlname.IsInternalTable("mysql", tableName) {
 			continue
 		}
 		models[tableName] = &ir.Model{Name: tableName, DBName: tableName}
@@ -1886,7 +1866,7 @@ ORDER BY name`)
 		if err := rows.Scan(&tableName); err != nil {
 			return nil, err
 		}
-		if isInternalTable(tableName) {
+		if sqlname.IsInternalTable("sqlite", tableName) {
 			continue
 		}
 		models[tableName] = &ir.Model{Name: tableName, DBName: tableName}
