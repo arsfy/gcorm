@@ -103,3 +103,50 @@ func TestPostgresPushPreservesUnsupportedIndexes(t *testing.T) {
 	}
 	p.check("5", "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('extra','custom','descending','prefixed','collated')")
 }
+
+func TestPostgresPushProtectsNativeKeyAttributes(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const keep = `model Clock { id Int @id }`
+	const base = keep + `
+model Entry {
+ id Int @id
+ token Int? @unique
+ data Int
+ included Int
+ @@unique([data], name:"manual")
+ @@map("entry")
+}`
+	p.exec(`CREATE TABLE entry (
+ id int NOT NULL, token int, data int NOT NULL, included int NOT NULL,
+ CONSTRAINT delayed PRIMARY KEY(id) DEFERRABLE,
+ CONSTRAINT single_null UNIQUE NULLS NOT DISTINCT(token),
+ CONSTRAINT manual UNIQUE(data) INCLUDE(included)
+)`)
+	p.exec("INSERT INTO entry VALUES (1, NULL, 20, 30)")
+	result := p.push(base, false)
+	if len(result.Warnings) != 3 || result.ChangeCount != 1 {
+		t.Fatalf("expected only Clock creation and three key warnings: %+v", result)
+	}
+	extended := strings.Replace(base, "included Int", "included Int\n note Int?", 1)
+	if result := p.push(extended, false); result.ChangeCount != 1 {
+		t.Fatalf("expected a single additive change: %+v", result)
+	}
+	p.requireNoop(extended)
+	for _, test := range []struct{ from, to, reason string }{
+		{"id Int @id\n token", "id Int\n token", "DEFERRABLE"},
+		{"token Int? @unique", "token Int?", "NULLS NOT DISTINCT"},
+		{"included Int", "", "INCLUDE columns"},
+		{`name:"manual"`, `name:"renamed"`, "INCLUDE columns"},
+		{extended, keep, "entry."},
+	} {
+		target := strings.Replace(extended, test.from, test.to, 1)
+		_, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(p.content(target)), DatabaseURL: p.dsn, AllowDestructive: true})
+		if err == nil || !strings.Contains(err.Error(), test.reason) || !strings.Contains(err.Error(), "entry.") {
+			t.Fatalf("%s: %v", test.from, err)
+		}
+	}
+	p.check("true", "SELECT condeferrable::text FROM pg_constraint WHERE conrelid='entry'::regclass AND conname='delayed'")
+	p.check("30", "SELECT included FROM entry")
+	_, err := p.db.Exec("INSERT INTO entry VALUES (2,NULL,21,31)")
+	requirePGError(t, err, "23505", "single_null")
+}

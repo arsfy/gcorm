@@ -148,6 +148,7 @@ containing the migration directory alone should pass an explicit URL.
 | `protected index` | Inspect the table and column dependencies before releasing protection |
 | `requires explicit adoption` | Compare the signature, function attributes, trigger events and arguments with the live objects |
 | `ownership or object attributes changed` | Check the registered OID, extension membership and custom settings before retrying |
+| `cannot export key` | Check for `DEFERRABLE`, `INCLUDE` or `NULLS NOT DISTINCT` on a primary or unique constraint. Preserve the full definition in a manual migration |
 | `NOT VALID` or inherited check | Review and resolve the unsupported state with a manual migration |
 | `sqlFile` | Resolve the literal from the declaring file, verify UTF-8 and include the SQL in your embed pattern |
 | `Once seed … checksum changed` | Keep the applied file immutable and give new initialization work a fresh ID |

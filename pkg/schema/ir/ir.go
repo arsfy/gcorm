@@ -46,14 +46,23 @@ type Model struct {
 	Fields           []*Field
 	Relations        []*Relation
 	Indexes          []*Index
-	Checks           []*Check `json:",omitempty"`
-	UnmanagedIndexes []string `json:",omitempty"`
-	PrimaryKeyName   string   `json:"-"` // Catalog name, including custom names.
+	Checks           []*Check     `json:",omitempty"`
+	UnmanagedIndexes []string     `json:",omitempty"`
+	PrimaryKeyName   string       `json:"-"` // Catalog name, including custom names.
+	UnsupportedKeys  []CatalogKey `json:"-"`
 
 	Triggers          []*Trigger `json:",omitempty"`
 	PrimaryKey        *PrimaryKey
 	UniqueConstraints []*UniqueConstraint
 	Span              ast.Span
+}
+
+// CatalogKey describes a live primary or unique constraint with attributes
+// that the schema cannot express. The column list includes INCLUDE columns.
+type CatalogKey struct {
+	Name    string
+	Reason  string
+	Columns []string
 }
 
 // Check is a named PostgreSQL table constraint. Expressions use physical column names.

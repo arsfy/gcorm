@@ -139,6 +139,16 @@ func Run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("introspect database: %w", err)
 	}
+	for _, model := range schema.Models {
+		if len(model.UnsupportedKeys) > 0 {
+			key := model.UnsupportedKeys[0]
+			ns := model.Schema
+			if ns == "" {
+				ns = schema.Datasource.Schema
+			}
+			return fmt.Errorf("cannot export key %s.%s.%s with %s without losing constraint attributes", ns, model.TableName(), key.Name, key.Reason)
+		}
+	}
 	if provider == "postgresql" && target == nil {
 		fmt.Fprintln(os.Stderr, "warning: standalone indexes without ownership metadata are exported as managed; use --schema to retain external declarations")
 	}

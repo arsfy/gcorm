@@ -98,6 +98,17 @@ CREATE TRIGGER native_watch BEFORE UPDATE OF likes ON comment FOR EACH ROW EXECU
 	if err != nil || len(standalone.Schema.Seeds) != 0 {
 		t.Fatal(standalone, err)
 	}
+	// A key constraint cannot be represented by @@unmanagedIndex. Refuse
+	// to overwrite the existing export with a weaker constraint.
+	if _, err := db.Exec("ALTER TABLE comment ADD CONSTRAINT manual UNIQUE NULLS NOT DISTINCT (content)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(args); err == nil || !strings.Contains(err.Error(), "comment.manual") || !strings.Contains(err.Error(), "NULLS NOT DISTINCT") {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(filepath.Join(output, "schema.gcorm")); err != nil || !bytes.Equal(data, after) {
+		t.Fatal("existing export was modified", err)
+	}
 }
 
 func TestIntrospectPreservesSQLSources(t *testing.T) {

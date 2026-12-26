@@ -117,6 +117,14 @@ transfer responsibility first. Offline snapshots have no external index
 definition, so a migration can conservatively block a column drop. Check
 the live dependencies on a restored database.
 
+PostgreSQL primary and unique constraints can have additional attributes
+such as `DEFERRABLE`, `NULLS NOT DISTINCT` or `INCLUDE` columns. Push
+warns when it encounters these keys. It permits unrelated changes, but
+blocks plans that would drop or replace the key, its columns or the table.
+The introspection CLI stops before writing a weaker declaration. Preserve
+the full constraint in a reviewed SQL migration. `@@unmanagedIndex` applies
+only to standalone indexes.
+
 Treat a missing-index warning as a deployment prerequisite if the application
 depends on that index. A successful Push cannot guarantee the uniqueness of
 an index another tool is responsible for creating.

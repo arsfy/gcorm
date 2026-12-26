@@ -129,6 +129,7 @@ func Diff(old, new *ir.Schema) *Changeset {
 	var createdTables []string
 
 	for _, name := range allNames {
+		start := len(cs.Changes)
 		oldM, inOld := oldModels[name]
 		newM, inNew := newModels[name]
 
@@ -152,6 +153,9 @@ func Diff(old, new *ir.Schema) *Changeset {
 			cs.add(Change{Type: DropTable, Model: oldM.TableName(), Schema: oldM.Schema})
 		default:
 			compareModels(cs, old, new, oldM, newM)
+		}
+		if oldM != nil && len(oldM.UnsupportedKeys) > 0 {
+			cs.guardCatalogKeys(oldM, cs.Changes[start:])
 		}
 		compareTriggers(cs, oldM, newM)
 	}

@@ -571,11 +571,17 @@ func postgresNativeTypeMatches(formatted string, native *ir.NativeType, isList b
 // pg_constraint in column order.
 func loadPostgresKeyConstraints(ctx context.Context, db sqlRunner, schemas []string, catalog *postgresCatalog) error {
 	rows, err := db.QueryContext(ctx, `
-SELECT n.nspname, c.relname, con.conname, con.contype::text, a.attname
+SELECT n.nspname, c.relname, con.conname, con.contype::text, a.attname,
+       keys.ord <= ix.indnkeyatts,
+       CASE WHEN con.condeferrable THEN 'DEFERRABLE'
+            WHEN ix.indnatts <> ix.indnkeyatts THEN 'INCLUDE columns'
+            WHEN COALESCE((to_jsonb(ix)->>'indnullsnotdistinct')::boolean,false) THEN 'NULLS NOT DISTINCT'
+            ELSE '' END
 FROM pg_catalog.pg_constraint con
+JOIN pg_catalog.pg_index ix ON ix.indexrelid = con.conindid
 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS keys(attnum, ord) ON true
+JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS keys(attnum, ord) ON true
 JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = keys.attnum
 WHERE n.nspname = ANY($1::text[]) AND con.contype IN ('p', 'u')
   AND c.relkind IN ('r', 'p') AND NOT c.relispartition
@@ -586,32 +592,42 @@ ORDER BY n.nspname, c.relname, con.conname, keys.ord`, postgresTextArray(schemas
 	defer rows.Close()
 
 	type constraint struct {
-		model   *ir.Model
-		name    string
-		kind    string
-		columns []string
+		model    *ir.Model
+		name     string
+		kind     string
+		reason   string
+		columns  []string
+		keyCount int
 	}
 	var constraints []*constraint
 	for rows.Next() {
-		var schemaName, tableName, name, kind, column string
-		if err := rows.Scan(&schemaName, &tableName, &name, &kind, &column); err != nil {
+		var schemaName, tableName, name, kind, column, reason string
+		var key bool
+		if err := rows.Scan(&schemaName, &tableName, &name, &kind, &column, &key, &reason); err != nil {
 			return err
 		}
 		model := catalog.model(schemaName, tableName)
 		if model == nil {
 			continue
 		}
-		if n := len(constraints); n > 0 && constraints[n-1].model == model && constraints[n-1].name == name {
-			constraints[n-1].columns = append(constraints[n-1].columns, column)
-			continue
+		if n := len(constraints); n == 0 || constraints[n-1].model != model || constraints[n-1].name != name {
+			constraints = append(constraints, &constraint{model: model, name: name, kind: kind, reason: reason})
 		}
-		constraints = append(constraints, &constraint{model: model, name: name, kind: kind, columns: []string{column}})
+		c := constraints[len(constraints)-1]
+		c.columns = append(c.columns, column)
+		if key {
+			c.keyCount++
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 
 	for _, c := range constraints {
+		if c.reason != "" {
+			c.model.UnsupportedKeys = append(c.model.UnsupportedKeys, ir.CatalogKey{Name: c.name, Reason: c.reason, Columns: c.columns})
+		}
+		c.columns = c.columns[:c.keyCount]
 		if c.kind == "p" {
 			c.model.PrimaryKeyName = c.name
 			c.model.PrimaryKey = &ir.PrimaryKey{Fields: c.columns, IsComposite: len(c.columns) > 1}

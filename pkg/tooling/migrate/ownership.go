@@ -56,6 +56,25 @@ func (cs *Changeset) recordIndexOwnership(old, target *ir.Model) {
 	cs.OwnershipChanged = len(cs.IndexOwnership) > 0
 }
 
+// Key constraints cannot be delegated as standalone indexes. Preserve their
+// storage and enforcement attributes even under destructive-change approval.
+func (cs *Changeset) guardCatalogKeys(model *ir.Model, changes []Change) {
+	for _, key := range model.UnsupportedKeys {
+		name := qualifiedModel(model) + "." + key.Name
+		cs.Warnings = append(cs.Warnings, fmt.Sprintf("preserving key %s: %s", name, key.Reason))
+		for _, c := range changes {
+			if c.Type == DropTable ||
+				c.Type == DropColumn && slices.Contains(key.Columns, c.Field) ||
+				c.Type == ChangePK && key.Name == model.PrimaryKeyName ||
+				c.Type == DropUnique && key.Name == c.OldValue ||
+				(c.Type == AddIndex || c.Type == AddUnique) && key.Name == c.NewValue {
+				cs.Err = fmt.Errorf("cannot apply %s to key %s with %s; migrate it explicitly", c.Type, name, key.Reason)
+				return
+			}
+		}
+	}
+}
+
 // checkIndexOwnership runs before index comparison, while both live indexes
 // and the target's declaration of ownership are still available.
 func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
