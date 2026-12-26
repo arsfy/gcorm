@@ -9,21 +9,19 @@ import (
 
 func (v *validator) validateSeeds(ds *ast.DocumentSet) {
 	names := map[string]bool{}
-	dependencies := map[string]bool{}
+	functions := map[string]bool{}
 	for _, doc := range ds.Documents {
-		for _, m := range doc.Models {
-			dependencies[m.Name] = true
-		}
 		for _, f := range doc.Functions {
-			dependencies[f.Name] = true
+			functions[f.Name] = true
 		}
 	}
+	dependency := func(name string) bool { return v.typeKinds[name] == "model" || functions[name] }
 	for _, doc := range ds.Documents {
 		for _, d := range doc.Seeds {
 			if v.provider != "" && v.provider != "postgresql" {
 				v.addError(d.Span.Start, "seed is only supported by postgresql")
 			}
-			if names[d.Name] || dependencies[d.Name] {
+			if names[d.Name] || dependency(d.Name) {
 				v.addError(d.Span.Start, "duplicate seed logical name "+d.Name)
 			}
 			names[d.Name] = true
@@ -57,7 +55,7 @@ func (v *validator) validateSeeds(ds *ast.DocumentSet) {
 				v.addError(d.Span.Start, "seed requires mode and source")
 			}
 			v.validateDependencies(d, func(id ast.Identifier) {
-				if !dependencies[id.Name] {
+				if !dependency(id.Name) {
 					v.addError(id.Span.Start, "unknown seed dependency "+id.Name)
 				}
 			})

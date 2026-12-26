@@ -20,6 +20,7 @@ type indexOwner struct {
 // validateIndexOwnership uses physical identifiers because migrations compare
 // indexes by name. Distinct predicates on the same columns must stay distinct.
 func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
+	fields := v.modelFields[m.Name]
 	table := mappedName(m.Attributes, "map", m.Name)
 	scope := mappedName(m.Attributes, "schema", v.datasourceSchema)
 	if scope == "" && len(v.datasourceSchemas) == 1 {
@@ -104,11 +105,8 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 				cols := make([]string, 0, len(arr.Elements))
 				for _, elem := range arr.Elements {
 					if id, ok := elem.(ast.Identifier); ok {
-						for _, f := range m.Fields {
-							if id.Name == f.Name {
-								cols = append(cols, mappedName(f.Attributes, "map", sqlname.SnakeCase(f.Name)))
-								break
-							}
+						if f := fields[id.Name]; f != nil {
+							cols = append(cols, mappedName(f.Attributes, "map", sqlname.SnakeCase(f.Name)))
 						}
 					}
 				}

@@ -208,11 +208,10 @@ var validProviders = map[string]bool{
 }
 
 type validator struct {
-	result     *ValidationResult
-	modelNames map[string]ast.Position
-	enumNames  map[string]ast.Position
-	enumValues map[string]map[string]bool
-	typeKinds  map[string]string
+	result      *ValidationResult
+	modelFields map[string]map[string]*ast.FieldDecl
+	enumValues  map[string]map[string]bool
+	typeKinds   map[string]string
 	// provider is the datasource provider, or "" when the schema has no
 	// datasource (provider-specific checks are then skipped).
 	provider string
@@ -224,12 +223,11 @@ type validator struct {
 
 func newValidator() *validator {
 	return &validator{
-		result:     &ValidationResult{},
-		modelNames: make(map[string]ast.Position),
-		enumNames:  make(map[string]ast.Position),
-		enumValues: make(map[string]map[string]bool),
-		typeKinds:  make(map[string]string),
-		indexNames: make(map[indexKey]indexOwner),
+		result:      &ValidationResult{},
+		modelFields: make(map[string]map[string]*ast.FieldDecl),
+		enumValues:  make(map[string]map[string]bool),
+		typeKinds:   make(map[string]string),
+		indexNames:  make(map[indexKey]indexOwner),
 	}
 }
 
@@ -278,11 +276,9 @@ func (v *validator) collectDatasourceSettings(ds *ast.DocumentSet) {
 func (v *validator) collectTypes(doc *ast.Document) {
 	for _, m := range doc.Models {
 		v.registerTypeName(m.Name, "model", m.Span.Start)
-		v.modelNames[m.Name] = m.Span.Start
 	}
 	for _, e := range doc.Enums {
 		v.registerTypeName(e.Name, "enum", e.Span.Start)
-		v.enumNames[e.Name] = e.Span.Start
 		vals := make(map[string]bool, len(e.Values))
 		for _, ev := range e.Values {
 			vals[ev.Name] = true
@@ -303,16 +299,7 @@ func (v *validator) registerTypeName(name, kind string, pos ast.Position) {
 }
 
 func (v *validator) isKnownType(name string) bool {
-	if scalarTypes[name] {
-		return true
-	}
-	if _, ok := v.modelNames[name]; ok {
-		return true
-	}
-	if _, ok := v.enumNames[name]; ok {
-		return true
-	}
-	return false
+	return scalarTypes[name] || v.typeKinds[name] != ""
 }
 
 // ---------------------------------------------------------------------------
@@ -452,14 +439,16 @@ func (v *validator) validateModel(m ast.ModelDecl) {
 		v.addError(m.Span.Start, "model "+m.Name+" has no fields")
 	}
 
-	fieldNames := make(map[string]bool)
+	fields := make(map[string]*ast.FieldDecl, len(m.Fields))
+	v.modelFields[m.Name] = fields
 	idCount := 0
 
-	for _, f := range m.Fields {
-		if fieldNames[f.Name] {
+	for i := range m.Fields {
+		f := &m.Fields[i]
+		if fields[f.Name] != nil {
 			v.addError(f.Span.Start, fmt.Sprintf("duplicate field name %q in model %q", f.Name, m.Name))
 		}
-		fieldNames[f.Name] = true
+		fields[f.Name] = f
 
 		if len(f.Name) > 0 {
 			first, _ := utf8.DecodeRuneInString(f.Name)
@@ -473,7 +462,7 @@ func (v *validator) validateModel(m ast.ModelDecl) {
 		}
 
 		for _, a := range f.Attributes {
-			v.validateFieldAttribute(a, f, m)
+			v.validateFieldAttribute(a, *f, m)
 			if a.Name == "id" {
 				idCount++
 			}
@@ -491,7 +480,7 @@ func (v *validator) validateModel(m ast.ModelDecl) {
 			v.validateCheck(a, checks)
 			continue
 		}
-		v.validateModelAttribute(a, m, fieldNames)
+		v.validateModelAttribute(a, m)
 	}
 
 	if idCount > 1 {
@@ -882,16 +871,16 @@ func (v *validator) validateRelation(a ast.Attribute, f ast.FieldDecl, m ast.Mod
 	}
 }
 
-func (v *validator) validateModelAttribute(a ast.Attribute, m ast.ModelDecl, fieldNames map[string]bool) {
+func (v *validator) validateModelAttribute(a ast.Attribute, m ast.ModelDecl) {
 	switch a.Name {
 	case "unmanagedIndex":
 		// Validated alongside managed names.
 	case "trigger":
 		// Validated across the document set because name scope depends on the provider.
 	case "id":
-		v.validateConstraintFields(a, m, fieldNames, "@@id")
+		v.validateConstraintFields(a, m, "@@id")
 	case "unique":
-		v.validateConstraintFields(a, m, fieldNames, "@@unique")
+		v.validateConstraintFields(a, m, "@@unique")
 		if fieldArg, ok := indexFieldsArg(a); ok {
 			if arr, ok := fieldArg.Value.(ast.ArrayLiteral); ok {
 				v.validateIndexExpressions(a, len(arr.Elements), "@@unique")
@@ -905,7 +894,7 @@ func (v *validator) validateModelAttribute(a ast.Attribute, m ast.ModelDecl, fie
 		} else if arr, ok := fieldArg.Value.(ast.ArrayLiteral); ok {
 			for _, elem := range arr.Elements {
 				if id, ok := elem.(ast.Identifier); ok {
-					if !fieldNames[id.Name] {
+					if v.modelFields[m.Name][id.Name] == nil {
 						v.addError(id.Span.Start, fmt.Sprintf(
 							"@@index references unknown field %q in model %q", id.Name, m.Name))
 					}
@@ -941,7 +930,7 @@ func (v *validator) validateModelAttribute(a ast.Attribute, m ast.ModelDecl, fie
 	}
 }
 
-func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, fieldNames map[string]bool, label string) {
+func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, label string) {
 	fieldArg, ok := indexFieldsArg(a)
 	if !ok {
 		v.addError(a.Span.Start, label+" requires a fields array")
@@ -999,10 +988,7 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 			}
 		}
 	}
-	fieldsByName := make(map[string]ast.FieldDecl, len(m.Fields))
-	for _, mf := range m.Fields {
-		fieldsByName[mf.Name] = mf
-	}
+	fields := v.modelFields[m.Name]
 	expressions := attributeIndexExpressions(a, len(arr.Elements))
 	for i, elem := range arr.Elements {
 		id, ok := elem.(ast.Identifier)
@@ -1010,9 +996,9 @@ func (v *validator) validateConstraintFields(a ast.Attribute, m ast.ModelDecl, f
 			v.addError(elem.ExprSpan().Start, label+" fields must be identifiers")
 			continue
 		}
-		if !fieldNames[id.Name] {
+		if mf := fields[id.Name]; mf == nil {
 			v.addError(id.Span.Start, fmt.Sprintf("%s references unknown field %q in model %q", label, id.Name, m.Name))
-		} else if mf, exists := fieldsByName[id.Name]; exists {
+		} else {
 			if v.typeKinds[mf.Type.Name] == "model" {
 				v.addError(id.Span.Start, fmt.Sprintf("%s cannot reference relation field %q", label, id.Name))
 			} else if label == "@@id" {
@@ -1293,15 +1279,10 @@ func (v *validator) validateEnum(e ast.EnumDecl) {
 // ---------------------------------------------------------------------------
 
 func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
-	modelFields := make(map[string]map[string]*ast.FieldDecl, 8)
+	modelFields := v.modelFields
 	modelUnique := make(map[string]map[string]bool, 8)
 	for _, doc := range ds.Documents {
 		for _, m := range doc.Models {
-			fields := make(map[string]*ast.FieldDecl, len(m.Fields))
-			for i := range m.Fields {
-				fields[m.Fields[i].Name] = &m.Fields[i]
-			}
-			modelFields[m.Name] = fields
 			unique := make(map[string]bool, 4)
 			for _, f := range m.Fields {
 				for _, a := range f.Attributes {

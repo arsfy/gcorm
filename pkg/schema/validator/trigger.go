@@ -12,7 +12,6 @@ import (
 func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 	provider := datasourceProvider(ds)
 	triggerFunctions := map[string]bool{}
-	modelNames := make(map[string]bool)
 	for _, doc := range ds.Documents {
 		for _, d := range doc.Functions {
 			for _, e := range d.Entries {
@@ -22,9 +21,6 @@ func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 					}
 				}
 			}
-		}
-		for _, model := range doc.Models {
-			modelNames[model.Name] = true
 		}
 	}
 	databaseNames := make(map[string]bool)
@@ -38,7 +34,7 @@ func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 				if attr.Name != "trigger" {
 					continue
 				}
-				name := v.validateTrigger(attr, provider, model, modelNames, triggerFunctions)
+				name := v.validateTrigger(attr, provider, model, triggerFunctions)
 				if name == "" {
 					continue
 				}
@@ -60,7 +56,7 @@ func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 	}
 }
 
-func (v *validator) validateTrigger(attr ast.Attribute, provider string, model ast.ModelDecl, modelNames, triggerFunctions map[string]bool) string {
+func (v *validator) validateTrigger(attr ast.Attribute, provider string, model ast.ModelDecl, triggerFunctions map[string]bool) string {
 	seen := make(map[string]bool)
 	var name string
 	events := map[string]bool{}
@@ -135,7 +131,7 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 			}
 		case "columns":
 			columnsPos = pos
-			v.validateTriggerColumns(arg, model, modelNames)
+			v.validateTriggerColumns(arg, model)
 		case "body":
 			literal, ok := arg.Value.(ast.StringLiteral)
 			if literal.Source != "" && provider != "postgresql" {
@@ -182,16 +178,13 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 
 // validateTriggerColumns checks the UPDATE OF column list: a non-empty array
 // of distinct scalar fields of the trigger's model.
-func (v *validator) validateTriggerColumns(arg ast.AttributeArg, model ast.ModelDecl, modelNames map[string]bool) {
+func (v *validator) validateTriggerColumns(arg ast.AttributeArg, model ast.ModelDecl) {
 	arr, ok := arg.Value.(ast.ArrayLiteral)
 	if !ok || len(arr.Elements) == 0 {
 		v.addError(arg.Span.Start, "@@trigger columns must be a non-empty array of fields")
 		return
 	}
-	fields := make(map[string]ast.FieldDecl, len(model.Fields))
-	for _, field := range model.Fields {
-		fields[field.Name] = field
-	}
+	fields := v.modelFields[model.Name]
 	seen := make(map[string]bool, len(arr.Elements))
 	for _, elem := range arr.Elements {
 		id, ok := elem.(ast.Identifier)
@@ -203,7 +196,7 @@ func (v *validator) validateTriggerColumns(arg ast.AttributeArg, model ast.Model
 		switch {
 		case !ok:
 			v.addError(id.Span.Start, fmt.Sprintf("@@trigger columns references unknown field %q in model %q", id.Name, model.Name))
-		case modelNames[field.Type.Name]:
+		case v.typeKinds[field.Type.Name] == "model":
 			v.addError(id.Span.Start, fmt.Sprintf("@@trigger columns cannot reference relation field %q", id.Name))
 		case seen[id.Name]:
 			v.addError(id.Span.Start, fmt.Sprintf("@@trigger columns repeats field %q", id.Name))
