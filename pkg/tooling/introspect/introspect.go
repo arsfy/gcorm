@@ -260,7 +260,7 @@ func DetectProvider(dsn string) string {
 	switch {
 	case strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://"):
 		return "postgresql"
-	case strings.HasPrefix(lower, "mysql://") || strings.Contains(lower, "@tcp("):
+	case strings.HasPrefix(lower, "mysql://") || strings.Contains(lower, "@tcp(") || strings.Contains(lower, "@unix("):
 		return "mysql"
 	case strings.HasPrefix(lower, "sqlite://") || strings.HasPrefix(lower, "file:") ||
 		strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".sqlite"):

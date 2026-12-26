@@ -24,6 +24,7 @@ func TestDetectProvider(t *testing.T) {
 		{"postgres://user:pass@host/db", "postgresql"},
 		{"mysql://user:pass@tcp(host)/db", "mysql"},
 		{"user:pass@tcp(host:3306)/db", "mysql"},
+		{"user:pass@unix(/tmp/mysql.sock)/db", "mysql"},
 		{"sqlite:///path/to/db.sqlite", "sqlite"},
 		{"file:test.db", "sqlite"},
 		{"/path/to/data.db", "sqlite"},
