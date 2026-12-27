@@ -29,7 +29,7 @@ Supported databases: **PostgreSQL**, **MySQL**, and **SQLite** (see the
 **Operations & Reference**
 11. [CLI Reference](CLI-Reference.md) — Every `gco` command and flag
 12. [Security](Security.md) — SQL injection boundaries and DDL trust model
-13. [Performance](Performance.md) — Runtime tips and reproducible benchmarks
+13. [Performance](Performance.md) — Workload numbers, tuning guidance, and [detailed ORM benchmarks](ORM-Benchmarks.md)
 14. [Troubleshooting](Troubleshooting.md) — Common errors and PostgreSQL diagnostics
 15. [Release and Upgrade](Release-and-Upgrade.md) — Upgrading projects and CLI binaries
 

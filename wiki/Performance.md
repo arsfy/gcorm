@@ -1,168 +1,180 @@
 # Performance
 
-Generated CRUD paths build SQL strings, append parameter slices, and scan rows
-directly into structs with **no reflection**, staying close to handwritten
-`database/sql`.
+Generated clients execute parameterized SQL and scan rows into typed structs
+with **no reflection** on normal CRUD paths. On an Apple M1 Pro with local
+databases, primary-key reads take **~629 ns** of client overhead, and mixed
+8-worker workloads sustain **~9.8k–39.1k ops/s** depending on the engine.
 
-## Generated Client Fast Paths
+[Database Workloads](#database-workloads) · [Client Overhead](#client-overhead) · [Tuning & Fast Paths](#tuning--fast-paths) · [Running Benchmarks](#running-benchmarks) · [Tooling Benchmarks](#tooling-benchmarks) · [Methodology](#methodology--raw-data)
 
-- **Precomputed SQL literals:** table names (including PostgreSQL `@@schema`),
-  `SELECT ... FROM` headers, and PostgreSQL/MySQL `INSERT INTO ... VALUES `
-  prefixes are generated as constants.
-- **Single-row writes:** `UpdateOne` and `DeleteOne` constrain mutations using
-  precomputed SQL fragments—PostgreSQL locks one matching row with
-  `LIMIT 1 FOR UPDATE`, MySQL appends `LIMIT 1`, and SQLite emits direct
-  equality on single integer primary keys (or a `LIMIT 1` subquery otherwise).
-- **Streaming bulk inserts:** `BulkCreate` reuses a single `strings.Builder`
-  and argument slice across batches. On SQLite, consecutive rows with identical
-  provided columns are grouped using a 64-bit bitmask (falling back to a
-  buffered path above 64 writable columns).
-- **Automatic `@updatedAt` timestamps:** ordinary `@updatedAt` columns share
-  one timestamp across a `BulkCreate` call. When an `@updatedAt` column
-  participates in a primary key or unique index, each row receives a distinct
-  value—waiting for the next column-precision tick if needed (e.g., ~1 ms/row
-  on MySQL `DATETIME(3)`). Pass explicit values for high-volume imports, and
-  use a dedicated ID when uniqueness across concurrent writers matters.
-- **Low-allocation scanning:** `FindMany` and `BulkCreate.DoReturning` hoist
-  scan destinations outside `rows.Next()` and grow result slices lazily on
-  multi-row reads (avoiding wasted capacity on 0/1-row `.Take(N)` queries).
-  `FindFirst` without `Include` scans directly via `QueryRowContext`.
-- **Zero-reflection codecs & typed includes:** `DateTime` columns scan through
-  single-pointer direct-interface wrappers (0 wrapper heap allocations); common
-  scalar lists (`[]string`, `[]int*`, `[]float64`, `[]bool`) encode and decode
-  without reflection or per-element closures, with bounded initial capacity on
-  quoted or escaped PostgreSQL arrays; `Include` grouping uses typed maps of
-  non-null keys.
+## Database Workloads
 
-## Runtime Guidance
+Eight concurrent workers ran an **80% primary-key read** (`FindUnique`) /
+**20% write** (`UpsertOne`) workload against local databases over an
+8-connection pool. Throughput counts completed ORM calls across all workers;
+latency includes driver and database round trips.
 
-- **Generated CRUD vs Raw SQL:** use generated builders on hot paths; reserve
-  `client.Raw[T]` (which uses reflection for custom projection structs) for
-  complex reporting SQL.
-- **Unique lookups & mutations:** prefer indexed `@id` or `@unique` equality
-  predicates to identify the intended row, and inspect query plans on hot
-  updates.
-- **Bulk inserts:** use `BulkCreate` with `BatchSize(500)`–`BatchSize(1000)`
-  as a starting point. Batches are automatically clamped to each dialect's
-  bind-parameter limit (65,535 on PostgreSQL/MySQL; 32,766 on SQLite).
-- **Pagination:** avoid deep `Skip(offset)` scans; prefer keyset pagination
-  with an indexed cursor:
+| Database | Ops/run | Ops/s | P50 (ms) | P95 (ms) | P99 (ms) | Bulk 20k (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL 17 | 8,000 | ~9,800 | 0.42 | 2.37 | 3.23 | 154 |
+| MySQL 8.4 | 8,000 | ~3,800 | 0.71 | 8.58 | 10.22 | 334 |
+| SQLite 3.54 (WAL) | 8,000 | ~39,100 | 0.011 | 0.11 | 2.21 | 59 |
+| PostgreSQL 17 (longer) | 40,000 | ~11,100 | 0.39 | 2.26 | 2.93 | 114 |
 
-  ```go
-  users, err := c.User.Query().
-  	Where(query.User.CreatedAt.Lt(cursorTime)).
-  	OrderBy(query.User.CreatedAt.Desc()).
-  	Take(50).
-  	Do(ctx)
-  ```
+`Bulk 20k` times an initial `BulkCreate` of 20,000 rows (three integers and a
+UTF-8 string each) before the mixed workload starts. Values are rounded medians
+across six runs; see [Methodology](#methodology--raw-data) and the
+[raw CSV](https://github.com/arsfy/gcorm/blob/main/wiki/benchmarks/databases.csv).
 
-- **Indexes & query plans:** declare `@@index` / `@@unique` for frequent
-  filters and sorts, keep transactions short, and verify plans with `EXPLAIN`.
+## Client Overhead
 
-## Builder Concurrency & Raw Scanning
+Mock-driver benchmarks isolate query building, row scanning, and `database/sql`
+overhead without server or network latency:
 
-- **Locking reads:** `ForUpdate` appends a SQL locking suffix without an extra
-  version lookup; a select followed by a claim update still executes two
-  statements.
-- **Conditional upserts:** on PostgreSQL and SQLite, a skipped `UpsertOneIf`
-  issues no follow-up `SELECT`; on MySQL, an existing row failing the guard
-  executes only the locking read inside the transaction.
-- **Custom projections:** benchmark `RawScan` (direct `rows.Scan`) against
-  `Raw[T]` (reflection) and plain `database/sql` using identical projections.
+| Operation | Dialect | Time/op | B/op | Allocs/op |
+| --- | --- | ---: | ---: | ---: |
+| `FindUnique` (PK) | PostgreSQL | 629 ns | 712 | 13 |
+| `CreateOne` | PostgreSQL | 1.23 µs | 1,608 | 24 |
+| `UpdateOne` (PK) | PostgreSQL | 934 ns | 1,264 | 18 |
+| `UpsertOne` | PostgreSQL | 1.23 µs | 1,800 | 23 |
+| `FindMany` (100 rows) | PostgreSQL | 21.2 µs | 19,680 | 215 |
+| `FindMany` (100 rows) | MySQL | 22.5 µs | 22,080 | 315 |
+| `Raw[T]` (100 rows) | PostgreSQL | 17.5 µs | 33,248 | 17 |
+| `BulkCreate` (1,000 rows) | PostgreSQL | 122 µs | 316,660 | 2,756 |
 
-Run the live concurrency matrix against **disposable** PostgreSQL and MySQL
-instances via `GCO_TEST_POSTGRES_URL` and `GCO_TEST_MYSQL_DSN` (SQLite uses a
-temporary file). The matrix tests 1/8/32 consumers, batches of 1/32/128, and
-0/50/100% conflict loads, and verifies SQLite rejects unsupported locks:
+For the full suite—including MySQL text timestamps, `IN` lists, `GroupBy`,
+[raw scanning](ORM-Benchmarks.md#raw-projections),
+[in-memory SQLite](ORM-Benchmarks.md#in-memory-sqlite), and
+[JSON list decoding](ORM-Benchmarks.md#json-lists)—see
+[ORM Benchmarks](ORM-Benchmarks.md).
 
-```sh
-GCO_RUN_LIVE=builder go test -count=1 -v -run '^TestLiveGeneratedClient$' ./pkg/tooling/dbpush
+## Tuning & Fast Paths
+
+### Runtime Guidance
+
+- **Use indexed keys for point queries.** Prefer `@id` or `@unique` equalities
+  and check plans with `EXPLAIN` on representative data.
+- **Start with `BatchSize(500)`–`BatchSize(1000)`.** Batches are automatically
+  clamped to each dialect's bind-parameter limit (65,535 on PostgreSQL/MySQL;
+  32,766 on SQLite); tune against your actual row width.
+- **Use cursor pagination for deep offsets.** Filter by an indexed unique
+  column; when sorting by a non-unique timestamp, include a unique tie-breaker
+  in both `Where` and `OrderBy`.
+- **Stream one-pass raw reads.** `RawScan` avoids materializing an intermediate
+  slice when you only need to process each row once.
+- **Keep transactions short and size pools with real contention.** For
+  `FOR UPDATE SKIP LOCKED` job queues, test multiple batch sizes before
+  enlarging the pool—on PostgreSQL, batch 32 outperformed batch 128 under high
+  worker contention. Similarly, conditional upserts (`UpsertOneIf`) skip the
+  follow-up read on PostgreSQL/SQLite when a guard fails, while MySQL checks
+  the guard inside the locking read. See [locking reads](Querying.md#locking-reads)
+  and [conditional upserts](Querying.md#conditional-upsert).
+
+```go
+users, err := c.User.Query().
+	Where(query.User.Id.Gt(lastID)).
+	OrderBy(query.User.Id.Asc()).
+	Take(50).
+	Do(ctx)
 ```
+
+### Generated Client Fast Paths
+
+- **Precomputed SQL constants:** quoted identifiers, select lists, and common
+  primary-key queries are generated as constants. `FindFirst` without includes
+  scans directly via `QueryRowContext`.
+- **Single-row writes:** `UpdateOne` and `DeleteOne` constrain mutations to one
+  row—PostgreSQL locks one candidate, MySQL appends `LIMIT 1`, and SQLite
+  targets single integer primary keys directly.
+- **Streaming `BulkCreate`:** argument storage is reused across batches. SQLite
+  groups consecutive rows with identical provided columns via a 64-bit bitmask
+  (falling back to a buffered path above 64 writable columns).
+- **Typed codecs & maps:** common scalar lists avoid reflection (falling back
+  to `encoding/json` on escapes or invalid UTF-8), and `Include` grouping uses
+  typed maps for non-null keys.
+- **`@updatedAt` keys:** ordinary `@updatedAt` columns share one timestamp per
+  bulk call. When `@updatedAt` is part of a primary or unique key, the client
+  may wait for the next precision tick per row (~1 ms for `DATETIME(3)`). Use a
+  dedicated ID when uniqueness across writers matters.
 
 ## Running Benchmarks
 
+Run from the repository root. Use **disposable databases** for live tests and
+verify all three providers executed (missing DSNs skip that provider).
+
 ```sh
+# Generated client mock + in-memory SQLite benchmarks
+GCO_RUN_GENERATED_BENCH=1 go test -v -count=1 ./pkg/codegen/golang \
+  -run '^TestGeneratedClientThroughputBenchmarks$'
+
+# Mixed workload against live PostgreSQL, MySQL, and SQLite
+GCO_TEST_POSTGRES_URL=... GCO_TEST_MYSQL_DSN=... \
+GCO_RUN_LIVE=load go test -count=6 -v -run '^TestLiveGeneratedClient$' ./pkg/tooling/dbpush
+
 # Runtime SQL builder
 go test -run '^$' -bench=. -benchmem ./pkg/runtime/sqlbuilder
 
-# Generated client CRUD throughput (mock driver + real in-memory SQLite)
-GCO_RUN_GENERATED_BENCH=1 go test -v -count=1 ./pkg/codegen/golang \
-  -run '^(TestGeneratedClientThroughputBenchmarks|TestGeneratedClientBulkCreateAndRawRuntime)$'
-
-# Compiler & Go codegen (4-model fixture + 100-column indexed model)
+# Compiler & Go codegen
 go test -run '^$' -bench '^Benchmark(Compile|Codegen)' -benchmem \
   -cpu=1 -benchtime=1s -count=3 ./pkg/schema/compiler ./pkg/codegen/golang
 
-# Multi-schema fixture (10 models, 2 PG schemas, checks, partial indexes, 3 functions, 3 shared triggers, 1 seed)
-# Set GCO_TEST_POSTGRES_URL to also run BenchmarkPostgresMultiSchemaPush against a live PostgreSQL.
+# Multi-schema tooling (set GCO_TEST_POSTGRES_URL to include live pushes)
 go test -run '^$' -bench '^(BenchmarkMultiSchema|BenchmarkPostgresMultiSchemaPush)$' \
   -benchmem -benchtime=1s -count=3 ./pkg/tooling/dbpush
 ```
 
-## Reference Measurements
+## Tooling Benchmarks
 
-Sample results on Apple M1 Pro (`darwin/arm64`, Go 1.27.5).
-
-### Generated client CRUD throughput
-
-Medians of three 200 ms runs per case. Mock-driver cases measure pure
-generated-client and `database/sql` overhead using schema-qualified `Account`
-and `Item` models (without timestamp keys); the last three cases run end-to-end
-against in-memory `modernc.org/sqlite`:
-
-| Operation | Time/op | Bytes/op | Allocs/op |
-| --- | ---: | ---: | ---: |
-| `FindUnique` (by PK) | 727 ns | 856 | 14 |
-| `FindFirst` (by unique email) | 777 ns | 888 | 15 |
-| `FindMany` (100 rows, `[]string`, `DateTime`) | 23.4 µs | 19,904 | 216 |
-| `CreateOne` (`cuid()`, `[]string`, `@updatedAt`) | 1.43 µs | 1,912 | 26 |
-| `UpdateOne` (PostgreSQL, PK) | 974 ns | 1,296 | 19 |
-| `UpdateOne` (PostgreSQL, non-unique predicate) | 988 ns | 1,296 | 19 |
-| `UpdateMany` | 482 ns | 536 | 9 |
-| `DeleteOne` (PostgreSQL, PK) | 790 ns | 1,000 | 15 |
-| `UpsertOne` (PostgreSQL `ON CONFLICT DO UPDATE`) | 1.41 µs | 2,296 | 27 |
-| `BulkCreate` (1,000 rows, PostgreSQL, batch 500) | 160.0 µs | 347,195 | 3,503 |
-| `BulkCreate` (1,000 rows, SQLite, `[]string`, `@updatedAt`) | 234.0 µs | 538,039 | 6,016 |
-| SQLite (in-memory): `UpdateOne` by PK | 8.76 µs | 1,087 | 27 |
-| SQLite (in-memory): `FindMany` (100 rows) | 33.9 µs | 7,648 | 226 |
-| SQLite (in-memory): `BulkCreate` (500 rows) | 551 µs | 218,242 | 1,516 |
+These numbers measure schema compilation, client generation, and `db push`—work
+that runs separately from application queries.
 
 ### Compiler & codegen
 
-| Workload | Time/op | Bytes/op | Allocs/op |
+| Workload | Time/op | B/op | Allocs/op |
 | --- | ---: | ---: | ---: |
-| Compile 4-model schema (`testdata/full_schema.gcorm`) | ~40 µs | ~42 KB | ~240 |
+| Compile 4-model schema (`full_schema.gcorm`) | ~40 µs | ~42 KB | ~240 |
 | Generate Go client (4-model schema) | ~135 µs | ~322 KB | ~768 |
 | Compile wide indexed model (100 cols, 40 unique indexes) | ~148 µs | ~237 KB | ~1,035 |
-| Previous 10-model baseline, compile `MapFS` | ~107 µs | ~134 KB | ~847 |
-| Previous 10-model baseline, diff unchanged schemas | ~34 µs | ~26 KB | ~489 |
-| Previous 10-model baseline, plan and render initial DDL | ~57 µs | ~83 KB | ~945 |
-| Previous local PG 17 baseline, dry-run / no-op push (warm pool) | ~20–26 ms | — | — |
 
 ### Multi-schema benchmarks
 
-The current fixture in `testdata/multischema` keeps the same model and schema
-counts. It exercises a cross-schema foreign key, a partial unique index,
-identity columns, checks, shared audit triggers and an idempotent seed.
-The table shows medians of three runs on Apple M1 Pro with Go 1.27.5.
-The live cases include compilation and use a warm pool against local
-PostgreSQL 17.12 in Docker.
+Ten models across two PostgreSQL schemas, including cross-schema foreign keys,
+a partial unique index, identity columns, checks, shared triggers, and an
+idempotent seed (medians of three runs, local PostgreSQL 17.12 over a warm
+pool):
 
-| Workload | Time/op | Bytes/op | Allocs/op |
+| Workload | Time/op | B/op | Allocs/op |
 | --- | ---: | ---: | ---: |
-| Compile schema and SQL files (`CompileMapFS`) | 115.9 µs | 135,822 | 861 |
-| Diff identical schemas (`DiffUnchanged`) | 35.3 µs | 27,000 | 515 |
-| Plan and render initial DDL (`InitialDDL`) | 62.0 µs | 83,789 | 943 |
-| Preview a push (`DryRun`) | 20.4 ms | 456,731 | 5,007 |
-| Push without a seed (`NoSeed`) | 26.7 ms | 473,225 | 5,082 |
-| Push with an idempotent seed (`Idempotent`) | 24.2 ms | 474,310 | 5,152 |
+| Compile schema & SQL files (`CompileMapFS`) | ~116 µs | ~133 KB | 861 |
+| Diff identical schemas (`DiffUnchanged`) | ~35 µs | ~26 KB | 515 |
+| Plan & render initial DDL (`InitialDDL`) | ~62 µs | ~82 KB | 943 |
+| Preview push (`DryRun`) | ~20.4 ms | ~446 KB | 5,007 |
+| Push without seed (`NoSeed`) | ~26.7 ms | ~462 KB | 5,082 |
+| Push with idempotent seed (`Idempotent`) | ~24.2 ms | ~463 KB | 5,152 |
 
-**Tooling performance notes:**
-- In live PostgreSQL pushes, catalog round trips, advisory lock acquisition,
-  and savepoint expression probes dominate latency (not Go-side compilation or
-  diffing).
-- `db push` batches check and index catalog probes per table and skips
-  probing when text normalization already proves equivalence.
-- Run `db push` from one explicit migrator job to avoid lock contention, and
-  benchmark index builds, check validation, and SQLite rebuilds on a
-  production-sized restore.
+In live PostgreSQL pushes, catalog round trips, advisory locks, and savepoint
+expression probes dominate latency. `db push` batches check and index probes
+per table and skips probing when text normalization already proves equivalence.
+Run `db push` from a single migrator job to avoid lock contention, and test
+large index builds or SQLite rebuilds on a production-sized restore.
+
+## Methodology & Raw Data
+
+- **Environment:** Apple M1 Pro, macOS arm64, Go 1.27.5. PostgreSQL 17.12 and
+  MySQL 8.4.13 ran in local Docker containers; SQLite 3.54.1 used
+  `modernc.org/sqlite` with a temporary file, WAL, and immediate transactions.
+- **Database workload:** Each worker cycled through 401 distinct keys of its
+  own; returned rows and final database state were verified after timing.
+  Medians smooth out occasional tail spikes—in the 8,000-op runs, PostgreSQL
+  had two requests over 100 ms and SQLite had three (see `max_ms` in the CSV).
+  Remote latency, larger working sets, and shared-key contention will produce
+  different results.
+- **Display rounding:** Tables round timings and KiB values for readability.
+  Exact per-run observations are recorded in
+  [databases.csv](https://github.com/arsfy/gcorm/blob/main/wiki/benchmarks/databases.csv)
+  and
+  [orm.csv](https://github.com/arsfy/gcorm/blob/main/wiki/benchmarks/orm.csv).
+- **Concurrency notes:** Row-claim (`FOR UPDATE SKIP LOCKED`) and `UpsertOneIf`
+  observations were originally exercised with `-race` enabled, so those
+  qualitative tuning takeaways are summarized above without mixing instrumented
+  throughput numbers into the main tables.
