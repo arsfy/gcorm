@@ -1,223 +1,74 @@
 # Generated Client
 
-GCORM generates Go code from `.gcorm` files. The generated code is intended to
-be imported by your application and used with `database/sql`.
+`gco generate` emits three Go packages under your generator `output` directory
+(default `./gen`):
 
-## Package Layout
+- `gen/client`: top-level client, per-model CRUD clients, transactions, raw SQL.
+- `gen/query`: type-safe predicates, setters, ordering, and input structs.
+- `gen/model`: Go structs and enum constants.
 
-The default generator output is usually:
+## Setup & Lifetime
 
-```text
-gen/client
-gen/query
-gen/model
-```
-
-Package roles:
-
-- `client`: top-level database client, model clients, raw SQL helpers, and
-  transaction entry points.
-- `query`: type-safe predicates, setters, ordering helpers, and input structs.
-- `model`: generated Go structs and enum types.
-
-## Client Setup
-
-PostgreSQL:
+Import the matching `database/sql` driver (see [Installation](Installation.md#database-drivers))
+and pass `client.WithDialect(...)` (`"postgresql"`, `"mysql"`, or `"sqlite"`):
 
 ```go
-import (
-	"database/sql"
-
-	_ "github.com/jackc/pgx/v5/stdlib"
-
-	"example.com/app/gen/client"
-)
-
 db, err := sql.Open("pgx", dsn)
 if err != nil {
 	return err
 }
+defer db.Close()
 
 c := client.New(db, client.WithDialect("postgresql"))
 defer c.Close()
 ```
 
-MySQL:
+PostgreSQL is the default dialect; `client.WithDialect(...)` is required for
+MySQL and SQLite. Always close both `c` and `db` explicitly, and pass
+request-scoped or timeout `context.Context` values to execution methods.
 
-```go
-import _ "github.com/go-sql-driver/mysql"
+## Generated Types & Semantics
 
-db, err := sql.Open("mysql", dsn)
-c := client.New(db, client.WithDialect("mysql"))
-```
+- **Model structs (`model`):** nullable schema fields (`String?`) become Go
+  pointers (`*string`).
+- **Enums:** Go constants keep the schema member name and hold the database
+  value (`@map` label when set, otherwise the member name).
+- **Scalar lists (`String[]`, `Int[]`, enum lists):** generated as Go slices.
+  PostgreSQL encodes/scans native 1D array literals; MySQL and SQLite use JSON
+  arrays. `NULL` columns scan as `nil`, `NULL` array elements scan as zero
+  values, and `nil` slices write as empty lists. `client.Raw[T]` supports the
+  same slice scanning.
+- **Generated (computed) columns:** read-only—included on structs and usable in
+  `Where`/`OrderBy`, excluded from `CreateInput` and `Set`/`SetNull`, and
+  rejected on writes.
+- **`@@schema`:** on PostgreSQL, models with `@@schema("audit")` emit
+  `"audit"."<table>"` in every statement; models without `@@schema` resolve via
+  `search_path`. MySQL and SQLite always use bare table names.
 
-SQLite:
+### Identity & Partial Uniqueness Guarantees
 
-```go
-import _ "modernc.org/sqlite"
+- **`@identity(Always)`:** readable and filterable, but omitted from normal
+  writes and rejected if explicitly assigned (prevents PostgreSQL `428C9`). Use
+  `@identity(ByDefault)` when clients must supply explicit IDs.
+- **Partial & expression unique indexes:** only `@id`, `@unique`, and
+  unconditional `@@unique` generate global unique selectors (`WhereUnique`) and
+  `UpsertOne` conflict targets. Because a partial index allows duplicates
+  outside its predicate, `UpsertOne` rejects those columns unless an independent
+  global unique key also covers them. Use parameterized raw SQL with the
+  matching `WHERE` clause (see
+  [Conditional uniqueness](Schema-Guide.md#conditional-uniqueness)).
 
-db, err := sql.Open("sqlite", dsn)
-c := client.New(db, client.WithDialect("sqlite"))
-```
-
-PostgreSQL is the default dialect, but passing `client.WithDialect(...)` makes
-the intent clear and is required for MySQL and SQLite.
-
-## Model Structs
-
-A schema model like:
-
-```gcorm
-model User {
-  id    String  @id @default(uuid())
-  email String  @unique
-  name  String?
-}
-```
-
-generates a Go model struct in the `model` package. Nullable fields are
-represented with pointer types.
-
-```go
-var u model.User
-_ = u.Email
-if u.Name != nil {
-	_ = *u.Name
-}
-```
-
-### Enums
-
-Enum constants keep the schema member name in Go and hold the database value:
-the member's `@map` name when present, otherwise the member name.
-
-```gcorm
-enum Role {
-  ADMIN @map("admin")
-  USER
-}
-```
-
-```go
-model.RoleADMIN // == "admin"
-model.RoleUSER  // == "USER"
-```
-
-### Scalar Lists
-
-List fields (`String[]`, `Int[]`, enum lists, ...) are Go slices. The client
-encodes and scans them per dialect without extra dependencies: PostgreSQL uses
-one-dimensional array literals (quotes, backslash escapes, `NULL`), MySQL and
-SQLite store lists as JSON arrays (`JSON`/`TEXT` columns). A `NULL` column scans
-as a nil slice, a `NULL` array element as the element's zero value, and a nil
-slice is written as an empty list. `client.Raw[T]` scans slice fields the same
-way.
-
-### Generated Columns
-
-Database-generated (computed) columns are read-only: they are part of the model
-struct and can be filtered and ordered, but they have no `Set`/`SetNull`
-helpers, are absent from `CreateInput`, and the client rejects writes to them.
-
-### Identity and partial uniqueness
-
-PostgreSQL `@identity(Always)` fields are readable. The generated client
-omits them from normal writes and rejects explicit assignments. Use
-`@identity(ByDefault)` when the client should also accept supplied values.
-An explicit high value can leave sequence state behind the imported rows.
-
-`@id`, `@unique` and unconditional unique constraints can provide unique
-selectors. A partial or expression index alone cannot. For example,
-`@@unique([uid, bid], name: "open", where: "read_at IS NULL")` allows
-multiple rows with the same keys outside the predicate. Use a filtered
-query for those rows. `UpsertOne` rejects the columns of a partial or
-expression index as an ordinary conflict target unless the same columns
-also form an independent global key.
-See [the predicate-aware SQL example](Schema-Guide.md#conditional-uniqueness)
-and bind application values as parameters.
-
-## Table References and `@@schema`
-
-On PostgreSQL a model with `@@schema("audit")` is addressed as
-`"audit"."<table>"` in every generated statement. Without `@@schema` the bare
-table name is used and resolved through the connection's `search_path`. MySQL
-and SQLite always use the bare table name.
-
-## Query Helpers
-
-The `query` package exposes model-specific helpers:
-
-```go
-query.User.Email.Equals("ada@example.com")
-query.User.Email.Contains("@example.com")
-query.User.CreatedAt.Desc()
-query.User.Name.Set("Ada")
-```
-
-These helpers build structured predicates and updates. Normal values are passed
-as SQL parameters.
-
-## Client Lifetime
-
-The generated client wraps a `*sql.DB`. Closing the GCORM client should not be a
-substitute for managing the database handle in your application. Prefer to close
-both explicitly when your application shuts down:
-
-```go
-defer c.Close()
-defer db.Close()
-```
-
-## Context
-
-All execution methods accept `context.Context`:
-
-```go
-users, err := c.User.Query().Take(20).Do(ctx)
-```
-
-Use timeouts and request-scoped contexts in services:
-
-```go
-ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-defer cancel()
-```
-
-## Transactions
-
-Generated clients include transaction support through the runtime transaction
-APIs. Use transactions when multiple writes must commit or roll back together.
-
-```go
-err := c.Tx(ctx, func(tx *client.Client) error {
-	_, err := tx.User.Create().
-		Set(query.User.Email.Set("ada@example.com")).
-		Do(ctx)
-	if err != nil {
-		return err
-	}
-
-	_, err = tx.AuditLog.Create().
-		Set(query.AuditLog.Message.Set("created user")).
-		Do(ctx)
-	return err
-})
-```
-
-Calling `Tx` on a transaction client opens a `SAVEPOINT` inside the enclosing
-transaction instead of a new transaction. If the nested function returns an
-error (or panics) the client issues `ROLLBACK TO SAVEPOINT`, so only the nested
-work is undone and, on PostgreSQL, the outer transaction stays usable after a
-failed statement; on success it issues `RELEASE SAVEPOINT`.
+## Transactions & Nested Savepoints
 
 ```go
 err := c.Tx(ctx, func(tx *client.Client) error {
 	if _, err := tx.User.Create().Set(query.User.Email.Set("ada@example.com")).Do(ctx); err != nil {
 		return err
 	}
-	// Only the audit insert is rolled back if it fails.
+	// Nested Tx uses SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT.
+	// On PostgreSQL, the outer transaction stays usable if the inner block fails.
 	_ = tx.Tx(ctx, func(inner *client.Client) error {
-		_, err := inner.AuditLog.Create().Set(query.AuditLog.Message.Set("created user")).Do(ctx)
+		_, err := inner.AuditLog.Create().Set(query.AuditLog.Message.Set("created")).Do(ctx)
 		return err
 	})
 	return nil
@@ -226,13 +77,10 @@ err := c.Tx(ctx, func(tx *client.Client) error {
 
 ## Error Handling
 
-Every database error returned by the client (query, exec, scan, and
-transaction errors) can be passed through a hook with `client.WithErrorHandler`.
-The hook's result is wrapped with `%w`, so `errors.Is`/`errors.As` work on the
-error the hook returns. The driver error stays reachable only if the hook's
-error wraps it (the runtime `DBError` returned by `ClassifyError` does, via
-`Unwrap`). Returning `nil` (or a typed nil pointer) keeps the original error. Validation errors such as an
-unknown where field are not database errors and do not reach the hook.
+Attach `client.WithErrorHandler` to classify or wrap all database errors
+(query, exec, scan, transaction). Validation errors (e.g. unknown fields) do
+not pass through the hook. Returning `nil` keeps the original error; returning
+a wrapping error preserves `errors.Is`/`errors.As`.
 
 ```go
 import "github.com/arsfy/gcorm/pkg/runtime/dialect"
@@ -248,16 +96,13 @@ c := client.New(db,
 )
 ```
 
+See [Classifying Database Errors](Troubleshooting.md#classifying-database-errors)
+for mapped PostgreSQL SQLSTATE codes.
+
 ## Regeneration
 
-Regenerate after changing schema files:
+After editing `.gcorm` files, re-validate and regenerate:
 
 ```sh
-gco validate
-gco generate
+gco validate && gco generate
 ```
-
-Commit generated code if your project expects consumers to build without
-running the generator. Otherwise, add the output directory to your normal build
-workflow.
-

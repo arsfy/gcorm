@@ -1,6 +1,6 @@
 # GCORM
 
-![Golang](https://img.shields.io/badge/-Golang%201.27-00acd7?style=flat-square&logo=go&logoColor=white)
+![Golang](https://img.shields.io/badge/-Golang%201.26-00acd7?style=flat-square&logo=go&logoColor=white)
 
 GCORM is a schema-first ORM toolkit for Go. It provides a Prisma-like schema
 language, a Go code generator, type-safe query builders, migration planning, and
@@ -32,7 +32,7 @@ For full documentation, examples, and guides, visit the [GCORM Wiki](https://git
 
 ## Requirements
 
-- Go 1.27 or newer, matching this repository's `go.mod`
+- Go 1.26 or newer, matching this repository's `go.mod`
 - A SQL driver for your database in your application, for example `pgx`,
   `go-sql-driver/mysql`, or `modernc.org/sqlite`
 

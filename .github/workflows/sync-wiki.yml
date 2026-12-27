@@ -1,0 +1,116 @@
+name: Sync Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'wiki/**'
+      - '.github/workflows/sync-wiki.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-wiki
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync wiki pages
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout wiki repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}.wiki
+          path: _wiki
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Transform and copy wiki pages
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          src_dir = pathlib.Path("wiki")
+          dst_dir = pathlib.Path("_wiki")
+
+          wiki_pages = {p.name for p in src_dir.glob("*.md")}
+
+          # Match markdown links while skipping inline code spans.
+          token_re = re.compile(
+              r'(`+[^`]*?`+)|(\[[^\]]*\]\(([^)\s]+)\))'
+          )
+
+          def rewrite_line(line: str) -> str:
+              def repl(m: re.Match) -> str:
+                  if m.group(1) is not None:
+                      return m.group(1)
+                  full, target = m.group(2), m.group(3)
+                  if "://" in target or target.startswith(("mailto:", "#")):
+                      return full
+                  file_part, sep, anchor = target.partition("#")
+                  page = file_part[2:] if file_part.startswith("./") else file_part
+                  if "/" in page or not page.endswith(".md") or page not in wiki_pages:
+                      return full
+                  new_target = page[:-3] + (sep + anchor if sep else "")
+                  return full[:-len(target) - 1] + new_target + ")"
+              return token_re.sub(repl, line)
+
+          def transform(text: str) -> str:
+              lines = text.splitlines(keepends=True)
+              # Drop leading top-level H1 heading (GitHub Wiki renders the page title).
+              i = 0
+              while i < len(lines) and lines[i].strip() == "":
+                  i += 1
+              if i < len(lines) and lines[i].startswith("# "):
+                  i += 1
+                  while i < len(lines) and lines[i].strip() == "":
+                      i += 1
+                  lines = lines[i:]
+
+              out = []
+              fence = None
+              for line in lines:
+                  stripped = line.lstrip()
+                  if fence is None:
+                      m = re.match(r'^(`{3,}|~{3,})', stripped)
+                      if m:
+                          fence = m.group(1)[0]
+                          out.append(line)
+                          continue
+                      out.append(rewrite_line(line))
+                  else:
+                      out.append(line)
+                      if stripped.startswith(fence * 3) and stripped.strip(fence + " \t\r\n") == "":
+                          fence = None
+              return "".join(out)
+
+          for src in sorted(src_dir.glob("*.md")):
+              (dst_dir / src.name).write_text(transform(src.read_text("utf-8")), "utf-8")
+
+          # Remove pages deleted from wiki/ while preserving GitHub special files (_Sidebar.md, _Footer.md, ...).
+          for existing in dst_dir.glob("*.md"):
+              if existing.name.startswith("_"):
+                  continue
+              if existing.name not in wiki_pages:
+                  existing.unlink()
+          PY
+
+      - name: Commit and push wiki changes
+        run: |
+          cd _wiki
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Wiki is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "docs(wiki): sync from ${{ github.sha }}"
+          git push

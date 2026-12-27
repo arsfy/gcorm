@@ -2,123 +2,45 @@
 
 ## Requirements
 
-- Go 1.26 or newer.
-- A database supported by GCORM: PostgreSQL, MySQL, or SQLite.
-- A `database/sql` driver in your application.
+- **Go 1.26** or newer
+- **Database:** PostgreSQL, MySQL, or SQLite
+- A Go `database/sql` driver imported by your application
 
-The CLI is named `gco`.
+## Install the `gco` CLI
 
-## Install With Go
-
-The recommended install method is:
+**Recommended (`go install`):**
 
 ```sh
 go install github.com/arsfy/gcorm/cmd/gco@latest
 ```
 
-Make sure your Go binary directory is on `PATH`:
-
-```sh
-go env GOPATH
-```
-
-The installed binary is usually under:
-
-```text
-$(go env GOPATH)/bin/gco
-```
-
-Verify the install:
+Ensure `$(go env GOPATH)/bin` is on your `PATH`, then verify:
 
 ```sh
 gco version
 gco help
 ```
 
-## Install From Source
+**Other options:**
+- **Release archives:** download a prebuilt binary from GitHub Releases and
+  place it on `PATH` (update manually; `gco upgrade` only upgrades `go install`
+  installations).
+- **From source:** `go run ./cmd/gco help` or `go build ./cmd/gco`.
 
-From a local checkout:
+## Database Drivers
 
-```sh
-go run ./cmd/gco help
-go build ./cmd/gco
-```
+Import the driver matching your datasource in your Go application:
 
-Source builds are useful for development, but normal users should prefer
-`go install` or release archives.
+| Provider | Install | Import |
+| --- | --- | --- |
+| PostgreSQL | `go get github.com/jackc/pgx/v5/stdlib` | `_ "github.com/jackc/pgx/v5/stdlib"` |
+| MySQL | `go get github.com/go-sql-driver/mysql` | `_ "github.com/go-sql-driver/mysql"` |
+| SQLite | `go get modernc.org/sqlite` | `_ "modernc.org/sqlite"` |
 
-## Release Archives
+## Connection URL Formats
 
-If you download a prebuilt binary from GitHub Releases, place it on your `PATH`
-and run:
-
-```sh
-gco version
-```
-
-Manual release binaries must be updated manually. The `gco upgrade` command is
-reserved for binaries installed with:
-
-```sh
-go install github.com/arsfy/gcorm/cmd/gco@version
-```
-
-## Database Drivers For Your Application
-
-GCORM generates code that uses `database/sql`. Your application must import a
-driver for the database you connect to.
-
-PostgreSQL:
-
-```sh
-go get github.com/jackc/pgx/v5/stdlib
-```
-
-```go
-import _ "github.com/jackc/pgx/v5/stdlib"
-```
-
-MySQL:
-
-```sh
-go get github.com/go-sql-driver/mysql
-```
-
-```go
-import _ "github.com/go-sql-driver/mysql"
-```
-
-SQLite:
-
-```sh
-go get modernc.org/sqlite
-```
-
-```go
-import _ "modernc.org/sqlite"
-```
-
-## Connection URL Examples
-
-PostgreSQL:
-
-```text
-postgresql://user:password@localhost:5432/app?sslmode=disable
-postgres://user:password@localhost:5432/app?sslmode=disable
-```
-
-MySQL:
-
-```text
-user:password@tcp(localhost:3306)/app?parseTime=true
-mysql://user:password@localhost:3306/app?parseTime=true
-```
-
-SQLite:
-
-```text
-file:./data/app.db?cache=shared&mode=rwc
-sqlite://./data/app.db
-./data/app.db
-```
-
+| Provider | Examples |
+| --- | --- |
+| PostgreSQL | `postgresql://user:pass@localhost:5432/app?sslmode=disable`<br>`postgres://user:pass@localhost:5432/app?search_path=app` |
+| MySQL | `user:pass@tcp(localhost:3306)/app?parseTime=true`<br>`mysql://user:pass@localhost:3306/app?parseTime=true`<br>`unix(/tmp/mysql.sock)/app?parseTime=true` |
+| SQLite | `file:./data/app.db?cache=shared&mode=rwc`<br>`sqlite://./data/app.db`<br>`./data/app.db` |

@@ -1,216 +1,86 @@
 # Troubleshooting
 
-## No Schema Files Found
+## Schema Discovery & Environment
 
-Error:
-
-```text
-no .gcorm schema files found
-```
-
-Fixes:
-
-- Pass `--schema schema`.
-- Create `schema/schema.gcorm`.
-- Set `schemaRoots` in `gco.config.yaml`.
-- Check that files use the `.gcorm` extension.
-
-## Multiple Schema Directories Found
-
-If both `schema/` and `prisma/` exist, GCORM does not guess.
-
-Fix:
-
-```sh
-gco validate --schema schema
-```
-
-or:
-
-```yaml
-schemaRoots:
-  - schema
-```
-
-## Environment Variable Is Missing
-
-Error:
-
-```text
-datasource url uses env("DATABASE_URL"), but DATABASE_URL is not set
-```
-
-Fix:
-
-```sh
-export DATABASE_URL='postgresql://postgres:postgres@localhost:5432/app?sslmode=disable'
-```
-
-or pass:
-
-```sh
-gco db push --url "$DATABASE_URL"
-```
-
-## Driver Is Missing
-
-If your application fails to open a database driver, import the driver package.
-
-PostgreSQL:
-
-```go
-import _ "github.com/jackc/pgx/v5/stdlib"
-```
-
-MySQL:
-
-```go
-import _ "github.com/go-sql-driver/mysql"
-```
-
-SQLite:
-
-```go
-import _ "modernc.org/sqlite"
-```
-
-## Wrong Dialect
-
-PostgreSQL is the default generated client dialect. For MySQL and SQLite, pass
-the dialect explicitly:
-
-```go
-c := client.New(db, client.WithDialect("mysql"))
-c := client.New(db, client.WithDialect("sqlite"))
-```
-
-## MySQL DateTime Scanning Issues
-
-Use `parseTime=true` in MySQL DSNs:
-
-```text
-user:password@tcp(localhost:3306)/app?parseTime=true
-```
-
-## PostgreSQL Local SSL Errors
-
-Local PostgreSQL often needs:
-
-```text
-sslmode=disable
-```
-
-Example:
-
-```text
-postgresql://postgres:postgres@localhost:5432/app?sslmode=disable
-```
-
-## SQLite File Does Not Exist
-
-Use a file URL that allows creation:
-
-```text
-file:./data/app.db?cache=shared&mode=rwc
-```
-
-Ensure the parent directory exists.
-
-## Destructive DB Push Refused
-
-`gco db push` refuses destructive changes unless `--force` is used.
-
-Fix:
-
-1. Review the schema change.
-2. Back up important data.
-3. Inspect the SQL on a recent restore before applying it.
-
-```sh
-gco db push --dry-run --force
-```
-
-## Migrate Dev Or Deploy Did Not Apply SQL
-
-Check whether the command had a connection. `dev` generates files and
-`deploy` lists local migrations when no URL is available. With a connection
-both can write to the database. Use `gco migrate status --dir migrations`
-with the same `--url` and provider as Deploy. Confirm the migration
-directory, namespace, checksums and any failed history entries. A release
-containing the migration directory alone should pass an explicit URL.
-
-## PostgreSQL declaration diagnostics
-
-| Diagnostic | What to check |
+| Symptom / Error | Cause & Fix |
 | --- | --- |
-| `@@index does not accept unique` | Use a named `@@unique` and verify existing duplicates against the predicate |
-| `external index … is missing` | Confirm the DBA-created index or switch responsibility explicitly |
-| `protected index` | Inspect the table and column dependencies before releasing protection |
-| `requires explicit adoption` | Compare the signature, function attributes, trigger events and arguments with the live objects |
-| `ownership or object attributes changed` | Check the registered OID, extension membership and custom settings before retrying |
-| `cannot export key` | Check for `DEFERRABLE`, `INCLUDE` or `NULLS NOT DISTINCT` on a primary or unique constraint. Preserve the full definition in a manual migration |
-| `NOT VALID` or inherited check | Review and resolve the unsupported state with a manual migration |
-| `sqlFile` | Resolve the literal from the declaring file, verify UTF-8 and include the SQL in your embed pattern |
-| `Once seed … checksum changed` | Keep the applied file immutable and give new initialization work a fresh ID |
-| `enum changes were already committed` | Inspect the committed labels before repairing the failed final transaction |
+| `no .gcorm schema files found` | Pass `--schema schema`, create `schema/schema.gcorm`, or set `schemaRoots` in `gco.config.yaml`. |
+| Both `schema/` and `prisma/` exist | GCORM refuses to guess. Pass `--schema <dir>` or configure `schemaRoots`. |
+| `datasource url uses env("DATABASE_URL"), but DATABASE_URL is not set` | Export the env var or pass `--url "$DATABASE_URL"`. |
+| `@db.*` or `@@schema` rejected | Check provider/type compatibility in [Native Types](Schema-Guide.md#native-types). `@@schema` is PostgreSQL-only and must appear in `datasource.schemas` if set. |
+| Generated code is stale / import errors | Run `gco validate && gco generate && go test ./...` and verify `generator.output`. |
 
-See [PostgreSQL adoption](DB-Push.md#adopting-an-existing-postgresql-project)
-for the complete review procedure.
+## Drivers, Dialects & Connections
 
-## Introspect Did Not Generate A Full Schema
+- **Missing driver:** import the `database/sql` driver in your binary
+  (`pgx/v5/stdlib`, `go-sql-driver/mysql`, or `modernc.org/sqlite`; see
+  [Installation](Installation.md#database-drivers)).
+- **Wrong dialect:** PostgreSQL is the default; pass
+  `client.WithDialect("mysql")` or `client.WithDialect("sqlite")` explicitly.
+- **MySQL `DateTime` scan errors:** append `?parseTime=true` to the DSN.
+- **PostgreSQL local SSL errors:** append `?sslmode=disable` for local dev.
+- **SQLite file does not exist:** use `file:./data/app.db?cache=shared&mode=rwc`
+  and ensure the parent directory exists.
 
-`gco introspect` reads the live catalog through the same introspection used by
-`gco db push`. Review the generated file for:
+## DB Push & Migrations
 
-- `// ... is a read-only generated column` comments: the column is computed by
-  the database. Its `@default(dbgenerated("expr"))` documents the expression;
-  never write the field from application code. `db push` leaves generated
-  columns alone, but the schema language cannot declare them, so
-  `migrate init-sql`/`migrate diff` would create a plain `DEFAULT` instead
-  (PostgreSQL rejects defaults that reference other columns). Create such
-  columns with custom SQL in migrations.
-- `// WARNING: ... nullable array column`: schema lists are always `NOT NULL`,
-  so `db push` would add `NOT NULL` to that column. Backfill `NULL` rows first
-  or keep the column out of pushes.
-- `schema = "..."` in the datasource: the tables were read from that
-  non-`public` PostgreSQL schema, so later pushes keep targeting it.
-- Named `@@unique(where: ...)` declarations for partial unique indexes.
-  Review `@@unmanagedIndex` declarations and warnings about unrepresentable
-  options. A bare database cannot reconstruct a seed. Use `--schema` to
-  retain the prior project's explicit ownership and referenced SQL files.
-- Enum values or names with `@map`/`@@map`: the database label was not a valid
-  schema identifier and was renamed in the schema only.
+- **Destructive `db push` refused:** inspect the SQL first with
+  `gco db push --dry-run --force`, back up data, then apply with `--force`.
+- **`migrate dev` or `deploy` did not apply SQL:** without a connection URL,
+  `dev` only generates files and `deploy` only lists local migrations. Pass
+  `--url` (and `--provider` if needed), and run `gco migrate status --dir migrations --url "$DATABASE_URL"`
+  to check checksums, namespaces, or failed entries.
 
-## Native Type Or @@schema Rejected
+## PostgreSQL Diagnostics
 
-Validation rejects `@db.*` annotations that the provider's DDL cannot create
-(for example `@db.TinyInt` or `@db.Blob` on PostgreSQL) or that do not match
-the field type (for example `@db.Uuid` on an `Int`). See the native type table
-in the [Schema Guide](Schema-Guide.md#native-types).
+| Diagnostic | What to Check |
+| --- | --- |
+| `@@index does not accept unique` | Replace with named `@@unique(..., name: "...", where: "...")` and check existing duplicates against the predicate. |
+| `external index … is missing` | Ensure the external owner created it, or switch to a managed declaration. |
+| `protected index` | Inspect table/column dependencies before removing `@@unmanagedIndex`. |
+| `requires explicit adoption` | Verify live signature, function attributes, trigger events, and `args`, then pass `--adopt-function` / `--adopt-trigger`. |
+| `ownership or object attributes changed` | Inspect registered OID, extension membership, or out-of-band `CREATE OR REPLACE` changes before retrying. |
+| `cannot export key` | Table has a primary/unique key with `DEFERRABLE`, `INCLUDE`, or `NULLS NOT DISTINCT`. Manage it via manual SQL migration. |
+| `NOT VALID` or inherited check | Resolve or validate the constraint manually in SQL. |
+| `sqlFile` error | Verify literal relative path from the declaring `.gcorm` file, valid UTF-8, no symlinks, and matching `//go:embed` pattern. |
+| `Once seed … checksum changed` | Never edit an applied `Once` seed file; assign a new logical ID for new initialization DML. |
+| `enum changes were already committed` | `ALTER TYPE ... ADD VALUE` committed before the final transaction failed; inspect committed enum labels before repairing/retrying. |
 
-`@@schema("name")` is PostgreSQL-only. If the datasource sets `schemas`, add the
-name to that list.
+See [Adopting an existing PostgreSQL project](DB-Push.md#adopting-an-existing-postgresql-project)
+for the complete handoff checklist.
+
+## Introspect Caveats
+
+Review generated `schema.gcorm` comments after running `gco introspect`:
+
+- **Generated columns (`// ... is a read-only generated column`):** emitted as
+  `@default(dbgenerated("expr"))` for documentation. `db push` ignores them,
+  but `migrate init-sql`/`diff` cannot emit `GENERATED ALWAYS AS`—create them
+  in custom SQL migrations.
+- **Nullable PostgreSQL arrays (`// WARNING: ... nullable array column`):**
+  schema lists are non-null, so `db push` would add `NOT NULL`. Backfill
+  `NULL` rows first or manage the column manually.
+- **Seeds & external ownership:** a bare catalog cannot infer seeds. Pass
+  `--schema` to preserve prior `@@unmanagedIndex`, `sqlFile()`, and `seed`
+  declarations.
 
 ## Classifying Database Errors
 
-`dialect.PostgreSQL{}.ClassifyError` uses the driver's SQLSTATE (pgx
-`*pgconn.PgError`, lib/pq `*pq.Error`, or a `(SQLSTATE XXXXX)` suffix) and puts
-`sqlstate`, `constraint`, `table` and `column` in `DBError.Meta` when known.
-Mapped codes: `23505` unique, `23503` foreign key, `23502` not null, `23514`
-check, `23P01` exclusion, `22001` truncation, `22003` numeric out of range,
-`22P02` invalid text representation, `40001` serialization, `40P01` deadlock,
-`57014` query canceled, `08xxx` and `53300` connection. Message text is only
-inspected when no code is available, and never inside quoted identifiers.
+`(dialect.PostgreSQL{}).ClassifyError` inspects SQLSTATE from `pgx`
+(`*pgconn.PgError`), `lib/pq` (`*pq.Error`), or a `(SQLSTATE XXXXX)` suffix,
+populating `DBError.Meta` with `sqlstate`, `constraint`, `table`, and `column`:
 
-## Generated Code Is Stale
+| SQLSTATE | Classification |
+| --- | --- |
+| `23505` | Unique violation |
+| `23503` | Foreign key violation |
+| `23502` | Not-null violation |
+| `23514` | Check constraint violation |
+| `23P01` | Exclusion constraint violation |
+| `22001`, `22003`, `22P02` | Truncation / numeric overflow / invalid text representation |
+| `40001`, `40P01` | Serialization failure / deadlock |
+| `57014` | Query canceled |
+| `08xxx`, `53300` | Connection error |
 
-After changing `.gcorm` files:
-
-```sh
-gco validate
-gco generate
-go test ./...
-```
-
-If imports fail, check the generator `output` path and Go module import path.
-
+Message text is inspected only when no SQLSTATE is available, and never inside
+quoted identifiers.

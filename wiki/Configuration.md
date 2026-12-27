@@ -1,30 +1,22 @@
 # Configuration
 
-GCORM can run with only `.gcorm` files, but a config file is useful for larger
-projects.
+GCORM works with `.gcorm` files alone, or with an optional YAML config file
+(`gco.config.yaml` / `gco.config.yml`).
 
-## Config Files
+## Discovery Order
 
-GCORM looks for:
+1. Explicit `--config <path>` (not supported by `gco fmt` or `gco introspect`)
+2. `gco.config.yaml` or `gco.config.yml` in the current directory
+3. Parent directories (up to 5 levels up)
+4. `GCO_CONFIG` environment variable
+5. Built-in defaults
 
-```text
-gco.config.yaml
-gco.config.yml
-```
-
-Discovery order:
-
-1. Explicit `--config <path>`.
-2. `gco.config.yaml` or `gco.config.yml` in the current directory.
-3. Parent directory search, up to five levels.
-4. `GCO_CONFIG` environment variable.
-5. Built-in defaults.
-
-## Example
+## Example & Fields
 
 ```yaml
 schemaRoots:
   - schema
+  - modules/billing/schema
 migrationDir: migrations
 shadowDatabaseURL: ""
 generators:
@@ -33,79 +25,21 @@ format:
   indentWidth: 2
 ```
 
-## Fields
-
-`schemaRoots`:
-
-```yaml
-schemaRoots:
-  - schema
-  - modules/billing/schema
-```
-
-Directories or files searched for `.gcorm` files. Relative paths are resolved
-from the current working directory.
-
-`migrationDir`:
-
-```yaml
-migrationDir: migrations
-```
-
-Directory used by migration commands. Defaults to `migrations`.
-
-`shadowDatabaseURL`:
-
-```yaml
-shadowDatabaseURL: postgresql://localhost/shadow?sslmode=disable
-```
-
-Reserved for workflows that need a separate comparison database.
-
-`generators`:
-
-```yaml
-generators:
-  client: gco-go
-```
-
-Named generator settings. Current Go generation is primarily driven by the
-`generator` block in the schema.
-
-`format.indentWidth`:
-
-```yaml
-format:
-  indentWidth: 2
-```
-
-Indent width used by schema formatting.
+| Field | Default | Description |
+| --- | --- | --- |
+| `schemaRoots` | auto-discovered | Directories or `.gcorm` files (relative to working directory) |
+| `migrationDir` | `migrations` | Directory used by `gco migrate` commands |
+| `shadowDatabaseURL` | `""` | Reserved for comparison-database workflows |
+| `generators` | — | Named generator settings (Go codegen primarily reads the schema `generator` block) |
+| `format.indentWidth` | `2` | Indentation width for `gco fmt` |
 
 ## Schema Discovery Without Config
 
-When `schemaRoots` is not set, GCORM searches:
-
-1. `schema/`
-2. `prisma/`
-3. The current directory
-
-If both `schema/` and `prisma/` exist, GCORM asks you to pass `--schema` or set
-`schemaRoots` to avoid ambiguity.
+When neither `--schema` nor `schemaRoots` is provided, GCORM checks `schema/`,
+then `prisma/`, then the current directory. If both `schema/` and `prisma/`
+exist, GCORM errors and asks you to pass `--schema` or configure `schemaRoots`.
 
 ## Environment Variables
 
-`GCO_CONFIG` points to a config file:
-
-```sh
-export GCO_CONFIG=/path/to/gco.config.yaml
-```
-
-Datasource URLs can also come from schema `env()` calls:
-
-```gcorm
-datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
-}
-```
-
+- `GCO_CONFIG`: path to `gco.config.yaml`.
+- Datasource variables referenced via `url = env("DATABASE_URL")` in `.gcorm`.

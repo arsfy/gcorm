@@ -1,11 +1,11 @@
 module github.com/arsfy/gcorm
 
-go 1.27.4
+go 1.26.0
 
 require (
 	github.com/go-sql-driver/mysql v1.11.0
-	github.com/jackc/pgx/v5 v5.13.0
-	golang.org/x/text v0.44.0
+	github.com/jackc/pgx/v5 v5.14.1
+	golang.org/x/text v0.45.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0
 )

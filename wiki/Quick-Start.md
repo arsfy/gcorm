@@ -1,45 +1,23 @@
 # Quick Start
 
-This guide creates a small project with one `User` model, generates a Go client,
-and runs a query.
+Create a Go module, define a `User` model, push the schema, and run your first
+type-safe query.
 
-## 1. Create Or Enter A Go Module
+## 1. Create a Module & Install `gco`
 
 ```sh
-mkdir gcorm-demo
-cd gcorm-demo
+mkdir gcorm-demo && cd gcorm-demo
 go mod init example.com/gcorm-demo
-```
-
-Install the CLI if it is not already installed:
-
-```sh
 go install github.com/arsfy/gcorm/cmd/gco@latest
 ```
 
-## 2. Initialize A Schema
-
-Interactive mode:
-
-```sh
-gco init
-```
-
-Non-interactive PostgreSQL example:
+## 2. Initialize & Edit the Schema
 
 ```sh
 gco init --yes --provider postgresql --schema-file schema/schema.gcorm --env DATABASE_URL --output ./gen --package db
 ```
 
-Supported providers are:
-
-- `postgresql`
-- `mysql`
-- `sqlite`
-
-## 3. Edit The Schema
-
-Example `schema/schema.gcorm`:
+Edit `schema/schema.gcorm`:
 
 ```gcorm
 datasource db {
@@ -63,7 +41,7 @@ model User {
 }
 ```
 
-## 4. Validate, Format, And Generate
+## 3. Validate, Format & Generate
 
 ```sh
 gco validate --schema schema
@@ -71,41 +49,17 @@ gco fmt --schema schema
 gco generate --schema schema
 ```
 
-Generated code is written to the configured generator output directory. The
-usual package layout is:
+This creates `gen/client`, `gen/query`, and `gen/model`.
 
-```text
-gen/client
-gen/query
-gen/model
-```
-
-## 5. Add A Database Driver
-
-PostgreSQL example:
+## 4. Install Driver & Push Schema
 
 ```sh
 go get github.com/jackc/pgx/v5/stdlib
-```
-
-## 6. Push The Schema In Development
-
-Set the connection string:
-
-```sh
 export DATABASE_URL='postgresql://postgres:postgres@localhost:5432/app?sslmode=disable'
-```
-
-Apply the schema directly:
-
-```sh
 gco db push --schema schema
 ```
 
-For destructive changes, `db push` refuses to continue unless you pass
-`--force`.
-
-## 7. Use The Generated Client
+## 5. Query the Database
 
 ```go
 package main
@@ -133,7 +87,7 @@ func main() {
 	c := client.New(db, client.WithDialect("postgresql"))
 	defer c.Close()
 
-	user, err := c.User.Create().
+	_, err = c.User.Create().
 		Set(
 			query.User.Email.Set("ada@example.com"),
 			query.User.Name.Set("Ada"),
@@ -152,14 +106,13 @@ func main() {
 		panic(err)
 	}
 
-	_, _ = user, users
+	_ = users
 }
 ```
 
 ## Next Steps
 
-- Use [Schema Guide](Schema-Guide.md) for model syntax.
-- Use [Querying](Querying.md) for generated query helpers.
-- Use [DB Push](DB-Push.md) for direct schema sync.
-- Use [Migrations](Migrations.md) for migration file generation.
-
+- [Schema Guide](Schema-Guide.md) — Indexes, checks, identity modes, functions, seeds
+- [Querying](Querying.md) — Upsert, bulk inserts, aggregates, raw SQL
+- [DB Push](DB-Push.md) / [Embedded DB Push](Embedded-DB-Push.md) — Direct sync workflows
+- [Migrations](Migrations.md) — Versioned SQL migrations

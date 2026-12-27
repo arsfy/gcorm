@@ -1,86 +1,46 @@
-# Release And Upgrade
+# Release and Upgrade
 
-This page explains how GCORM CLI versions are built, checked, and upgraded.
+## Upgrading from v0.2.9
 
-## Upgrading a v0.2.9 project
+1. **Upgrade CLI, runtime, and generated clients together** before using new
+   PostgreSQL declarations (`@@unique(where:)`, `@@unmanagedIndex`, `@@check`,
+   `@identity`, `function`, `seed`, `sqlFile()`). Update `//go:embed` patterns
+   to include `.sql` files and rebuild migrator binaries. Older binaries cannot
+   manage the new tracking tables safely.
+2. **Validate existing schemas:** run `gco validate`. Replace any previously
+   ignored `@@index(..., unique: true)` with a named `@@unique(..., where: ...)`
+   after checking live data for duplicates. Legacy `@default(autoincrement())`
+   remains compatible with both PostgreSQL identity modes.
+3. **Adopt live databases safely:** follow
+   [Adopting an existing PostgreSQL project](DB-Push.md#adopting-an-existing-postgresql-project)
+   on a restored backup before retiring legacy startup DDL scripts.
 
-Install a CLI and Go module build containing the new syntax before adopting
-it. Regenerate the client, update embedded file patterns and rebuild the
-migrator. Keep SQL sources and generated migration artifacts together in
-review. Older binaries cannot safely manage the new declarations or their
-tracking tables.
+## CLI Version & Upgrades
 
-First validate existing schemas. Replace any ignored `@@index(unique: true)`
-with a reviewed `@@unique` declaration and check for existing duplicates.
-Legacy `@default(autoincrement())` can stay in place. Test the release
-against a restore, declare external indexes, approve matching functions
-and trigger bindings explicitly, then verify a second preview. Coordinate
-the switchover with any startup DDL scripts. Follow the
-[existing project checklist](DB-Push.md#adopting-an-existing-postgresql-project)
-before retiring those scripts.
-
-## Version Output
+Check the installed CLI version:
 
 ```sh
 gco version
 ```
 
-The command prints the local CLI version. It does not upgrade the binary.
-
-## Upgrade Command
+Upgrade a binary installed via `go install`:
 
 ```sh
 gco upgrade
 ```
 
-`gco upgrade` checks the latest available release and upgrades the CLI only when
-the current binary was installed with:
+- `gco upgrade` resolves the latest GitHub release tag and runs
+  `go install github.com/arsfy/gcorm/cmd/gco@vX.Y.Z`.
+- Normal commands never perform background update checks.
+- **Release archives:** manual binary installs are not updated by `gco upgrade`;
+  download the new archive from GitHub Releases and replace `gco` on `PATH`.
 
-```sh
-go install github.com/arsfy/gcorm/cmd/gco@version
-```
-
-The upgrade path uses the concrete latest GitHub release tag:
-
-```sh
-go install github.com/arsfy/gcorm/cmd/gco@va.b.c
-```
-
-## Manual Binary Installs
-
-If you installed `gco` from a release archive, update manually:
-
-1. Download the new archive from GitHub Releases.
-2. Replace the old `gco` binary.
-3. Run `gco version`.
-
-Manual binaries are not replaced by `gco upgrade`.
-
-## Source Builds
-
-For local development:
+## Building From Source
 
 ```sh
 go build ./cmd/gco
+go build -ldflags "-X main.Version=v0.3.0" ./cmd/gco
 ```
 
-Release builds can inject a version with linker flags:
-
-```sh
-go build -ldflags "-X main.Version=v0.1.0" ./cmd/gco
-```
-
-When installed through `go install`, Go build metadata can also provide module
-version information.
-
-## Update Checks
-
-GCORM does not need to check for updates on every normal command. The intended
-update workflow is explicit:
-
-```sh
-gco upgrade
-```
-
-This keeps normal CLI commands predictable and avoids unexpected network checks
-during validation, generation, or database workflows.
+Binaries installed with `go install` pick up version metadata from Go build info
+automatically.

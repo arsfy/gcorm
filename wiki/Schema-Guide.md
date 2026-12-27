@@ -1,67 +1,44 @@
 # Schema Guide
 
-GCORM schema files use the `.gcorm` extension. They are the source of truth for
-generated Go models, query builders, and database DDL.
+`.gcorm` files are the single source of truth for generated Go code and
+database DDL. Multiple `.gcorm` files under your schema roots are discovered
+and merged in deterministic path order.
 
-## File Structure
+## Top-Level Blocks
 
-A schema can contain:
-
-```text
-datasource  Database provider and URL
-generator   Code generation settings
-model       Database table model
-enum        Enumeration type
-function    PostgreSQL function and its dependencies
-seed        PostgreSQL initialization DML
-```
-
-GCORM supports multiple `.gcorm` files. Files are discovered from the configured
-schema roots and merged in deterministic path order.
+| Block | Purpose |
+| --- | --- |
+| `datasource` | Database provider, connection URL, and PostgreSQL schema scope |
+| `generator` | Go code generation output and package settings |
+| `model` | Table definition, columns, keys, indexes, checks, triggers |
+| `enum` | Enumeration type |
+| `function` | Standalone PostgreSQL function and explicit dependencies |
+| `seed` | PostgreSQL initialization DML |
 
 ### Support by provider
 
 | Declaration | PostgreSQL 17 | SQLite | MySQL 8.4 |
 | --- | --- | --- | --- |
 | `@@index(where: ...)` and named `@@unique(where: ...)` on columns | Yes | Yes | Rejected |
-| Index expressions, including a partial unique expression | Yes | Rejected | Rejected |
+| Index expressions (including partial unique expressions) | Yes | Rejected | Rejected |
 | `@@unmanagedIndex`, `@@check`, `@identity` | Yes | Rejected | Rejected |
-| Single-event `@@trigger` with an inline body | Yes | Yes | Yes |
-| `columns` for an update event | Yes | Yes | Rejected |
-| `events`, shared trigger functions, `args`, `sqlFile`, `function` and `seed` | Yes | Rejected | Rejected |
+| Single-event `@@trigger` with inline `body` | Yes | Yes | Yes |
+| `@@trigger(..., columns: [...])` (`UPDATE OF`) | Yes | Yes | Rejected |
+| `events`, shared trigger functions, `args`, `sqlFile`, `function`, `seed` | Yes | Rejected | Rejected |
 
-The table describes GCORM schema support. Existing unconditional keys and
-`@default(autoincrement())` continue to work on all three providers.
+Standard models, unconditional keys, relations, enums, and
+`@default(autoincrement())` work on all three providers.
 
-## Datasource
+## Datasource & Generator
 
 ```gcorm
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
-  schema   = "public"
+  schema   = "public"           // optional PostgreSQL default schema
+  schemas  = ["public", "inbox"] // optional PostgreSQL multi-schema allowlist
 }
-```
 
-Fields:
-
-- `provider`: required. One of `postgresql`, `mysql`, or `sqlite`.
-- `url`: required for commands that connect to a database. Use a literal string
-  or `env("NAME")`.
-- `schema`: optional PostgreSQL schema or namespace.
-
-Examples:
-
-```gcorm
-url = env("DATABASE_URL")
-url = "postgresql://localhost/app?sslmode=disable"
-```
-
-Avoid committing production credentials in schema files. Prefer `env()`.
-
-## Generator
-
-```gcorm
 generator client {
   provider = "gco-go"
   output   = "./gen"
@@ -69,13 +46,14 @@ generator client {
 }
 ```
 
-Fields:
+- **`provider`** *(required)*: `postgresql`, `mysql`, or `sqlite`.
+- **`url`**: literal string or `env("NAME")`. Prefer `env()` so credentials are
+  never committed.
+- **`schema` / `schemas`** *(PostgreSQL only)*: default namespace and managed
+  schema allowlist. When `schemas` is set, every model `@@schema` and function
+  `schema` must appear in the list.
 
-- `provider`: use `gco-go`.
-- `output`: output directory for generated Go code.
-- `package`: generated package base name.
-
-## Models
+## Models & Scalar Types
 
 ```gcorm
 model Post {
@@ -83,7 +61,7 @@ model Post {
   title     String
   content   String?
   published Boolean  @default(false)
-  authorId  String
+  authorId  String   @map("author_id")
   author    User     @relation(fields: [authorId], references: [id])
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -93,83 +71,48 @@ model Post {
 }
 ```
 
-A model maps to a table. A scalar field maps to a column. Relation fields
-describe relationships and are not always stored as standalone columns.
-
-## Scalar Types
-
-| Schema type | Go type | Common SQL mapping |
+| Schema Type | Go Type | Default SQL Mapping (PG / MySQL / SQLite) |
 | --- | --- | --- |
-| `String` | `string` | `TEXT` |
+| `String` | `string` | `TEXT` / `VARCHAR` / `TEXT` |
 | `Int` | `int32` | `INTEGER` |
-| `SmallInt` | `int16` | `SMALLINT` / `INTEGER` |
-| `BigInt` | `int64` | `BIGINT` |
-| `Float` | `float64` | `DOUBLE` / `REAL` |
+| `SmallInt` | `int16` | `SMALLINT` / `SMALLINT` / `INTEGER` |
+| `BigInt` | `int64` | `BIGINT` / `BIGINT` / `INTEGER` |
+| `Float` | `float64` | `DOUBLE PRECISION` / `DOUBLE` / `REAL` |
 | `Decimal` | `float64` | `DECIMAL` |
-| `Boolean` | `bool` | `BOOLEAN` / `TINYINT(1)` |
-| `DateTime` | `time.Time` | `TIMESTAMP` / `DATETIME` |
-| `Bytes` | `[]byte` | `BYTEA` / `BLOB` |
+| `Boolean` | `bool` | `BOOLEAN` / `TINYINT(1)` / `INTEGER` |
+| `DateTime` | `time.Time` | `TIMESTAMP` / `DATETIME` / `DATETIME` |
+| `Bytes` | `[]byte` | `BYTEA` / `BLOB` / `BLOB` |
 | `Json` | `json.RawMessage` | `JSONB` / `JSON` / `TEXT` |
 | `UUID` | `string` | `UUID` / `VARCHAR(36)` / `TEXT` |
 
-## Type Modifiers
+**Modifiers:** `?` marks a nullable field (Go pointer); `[]` marks a list
+(relation list or non-null scalar array).
 
-```gcorm
-name  String?
-posts Post[]
-```
+## Field Attributes & Defaults
 
-- `?` marks a nullable field.
-- `[]` marks a list, usually used for relation fields.
+| Attribute | Meaning |
+| --- | --- |
+| `@id` | Single-column primary key |
+| `@unique` | Single-column unique constraint |
+| `@default(...)` | Database or client default value |
+| `@identity(Always\|ByDefault)` | Explicit PostgreSQL identity column |
+| `@updatedAt` | Update timestamp populated by generated client |
+| `@map("col")` | Override physical database column name |
+| `@relation(...)` | Foreign key / relation mapping |
+| `@db.*` | Provider-specific native column type |
 
-## Field Attributes
+### Default Semantics
 
-```gcorm
-id        String   @id @default(uuid())
-email     String   @unique
-createdAt DateTime @default(now())
-updatedAt DateTime @updatedAt
-name      String   @map("display_name")
-author    User     @relation(fields: [authorId], references: [id])
-```
+- **Client-generated:** `@default(cuid())` emits no SQL `DEFAULT`; generated
+  writes fill it when omitted.
+- **Database-generated:** `autoincrement()`, `uuid()`, `now()`, literals
+  (`0`, `0.0`, `""`, `false`, enum values), and `dbgenerated("expr")` emit SQL
+  `DEFAULT` clauses.
+- **`dbgenerated("expr")`:** emitted verbatim as SQL (MySQL and SQLite usually
+  require parentheses around function calls).
+- **Enum defaults:** store the member's `@map` value when present.
 
-Common attributes:
-
-- `@id`: primary key field.
-- `@unique`: unique constraint.
-- `@default(value)`: database or application default.
-- `@updatedAt`: update timestamp managed by generated code.
-- `@map("column_name")`: map field to a database column name.
-- `@relation(...)`: relationship definition.
-- `@db.*`: native type annotation, such as `@db.VarChar(255)` or `@db.Text`.
-
-Supported default examples:
-
-```gcorm
-@default(uuid())
-@default(cuid())
-@default(now())
-@default(autoincrement())
-@default(dbgenerated("gen_random_uuid()::text"))
-@default(0)
-@default(0.0)
-@default("")
-@default(false)
-@default(USER)
-```
-
-Default semantics:
-
-- `cuid()` is generated by the client. The database column gets no `DEFAULT`
-  on any provider; the generated client fills the value when you omit it.
-- `dbgenerated("expr")` takes exactly one non-empty string. `expr` is emitted
-  verbatim as the column `DEFAULT`, so it must be valid SQL for your provider
-  (MySQL and SQLite usually need parentheses around function expressions).
-- Every other default (`autoincrement()`, `uuid()`, `now()`, literals,
-  `dbgenerated`) is filled by the database when the value is omitted.
-- Enum defaults store the enum value's `@map` name when it has one.
-
-### PostgreSQL identity columns
+### PostgreSQL Identity Columns
 
 ```gcorm
 model Outbox {
@@ -181,90 +124,75 @@ model Outbox {
 }
 ```
 
-Use `@identity(Always)` to let the database supply every ordinary insert ID.
-The generated client can read and filter on it. Normal writes omit the field
-and reject explicit assignments. A controlled SQL import can use
-`OVERRIDING SYSTEM VALUE`. Use `@identity(ByDefault)` to allow explicit
-values as well. Check the sequence after importing explicit values.
-
-Both modes require a non-null scalar `SmallInt`, `Int` or `BigInt`. Do not
-combine them with `@default`. PostgreSQL introspection records the actual
-identity mode. A legacy `@default(autoincrement())` creates a `BY DEFAULT`
-identity and accepts either existing mode. An ordinary `nextval(...)`
-default needs a reviewed conversion before adopting an explicit mode.
-See [identity changes](Migrations.md#identity-mode-changes).
+- `@identity(Always)` emits `GENERATED ALWAYS AS IDENTITY`. Generated clients
+  treat the field as read-only on normal writes (use `OVERRIDING SYSTEM VALUE`
+  in raw SQL for controlled imports).
+- `@identity(ByDefault)` emits `GENERATED BY DEFAULT AS IDENTITY` and allows
+  explicit values (re-sync the sequence after importing high IDs).
+- Requires a non-null scalar `SmallInt`, `Int`, or `BigInt`; cannot be combined
+  with `@default`.
+- Legacy `@default(autoincrement())` creates `BY DEFAULT` and matches either
+  existing mode on live PostgreSQL databases. Ordinary `nextval(...)` defaults
+  require a reviewed migration before switching to `@identity`. See
+  [Identity mode changes](Migrations.md#identity-mode-changes).
 
 ### Native Types
 
-`@db.*` annotations are checked against the datasource provider and the field
-type. Arguments must be integers.
+`@db.*` annotations are validated against both provider and field type; size
+and precision arguments must be integers.
 
-| Annotation | Field types | Providers | Max args |
+| Annotation | Field Types | Providers | Max Args |
 | --- | --- | --- | --- |
 | `@db.VarChar(n)` | `String` | all (MySQL requires `n`) | 1 |
 | `@db.Char(n)` | `String` | all | 1 |
 | `@db.Text` | `String` | all | 0 |
-| `@db.Float`, `@db.Double` | `Float` | mysql | 0 |
 | `@db.TinyText`, `@db.MediumText`, `@db.LongText` | `String` | mysql | 0 |
-| `@db.TinyBlob`, `@db.MediumBlob`, `@db.LongBlob` | `Bytes` | mysql | 0 |
-| `@db.DateTime(p)` | `DateTime` | mysql | 1 |
-| `@db.MediumInt`, `@db.UnsignedTinyInt`, `@db.UnsignedSmallInt`, `@db.UnsignedMediumInt` | `Int`, `SmallInt`, `BigInt` | mysql | 0 |
+| `@db.Float`, `@db.Double` | `Float` | mysql | 0 |
 | `@db.Float4`, `@db.Float8` | `Float` | postgresql | 0 |
 | `@db.Decimal(p, s)` | `Decimal` | all | 2 |
+| `@db.SmallInt`, `@db.Int`, `@db.BigInt` | `Int`, `SmallInt`, `BigInt` | all | 0 |
+| `@db.MediumInt`, `@db.UnsignedTinyInt`, `@db.UnsignedSmallInt`, `@db.UnsignedMediumInt` | `Int`, `SmallInt`, `BigInt` | mysql | 0 |
+| `@db.TinyInt(n)` | `Int`, `SmallInt`, `BigInt`, `Boolean` | mysql, sqlite | 1 |
+| `@db.UnsignedInt` | `Int`, `SmallInt`, `BigInt` | mysql, sqlite | 0 |
+| `@db.UnsignedBigInt` | `BigInt` | mysql, sqlite | 0 |
 | `@db.Json` | `Json` | all | 0 |
 | `@db.JsonB` | `Json` | postgresql, sqlite | 0 |
 | `@db.Uuid` | `String`, `UUID` | postgresql, sqlite | 0 |
 | `@db.Timestamp(p)` | `DateTime` | all | 1 |
 | `@db.Timestamptz(p)` | `DateTime` | postgresql, sqlite | 1 |
+| `@db.DateTime(p)` | `DateTime` | mysql | 1 |
 | `@db.Date` | `DateTime` | all | 0 |
 | `@db.Time(p)` | `DateTime` | all | 1 |
-| `@db.SmallInt`, `@db.Int`, `@db.BigInt` | `Int`, `SmallInt`, `BigInt` | all | 0 |
-| `@db.TinyInt(n)` | `Int`, `SmallInt`, `BigInt`, `Boolean` | mysql, sqlite | 1 |
-| `@db.UnsignedInt` | `Int`, `SmallInt`, `BigInt` | mysql, sqlite | 0 |
-| `@db.UnsignedBigInt` | `BigInt` | mysql, sqlite | 0 |
+| `@db.TinyBlob`, `@db.MediumBlob`, `@db.LongBlob` | `Bytes` | mysql | 0 |
 | `@db.Blob` | `Bytes` | mysql, sqlite | 0 |
 | `@db.Bytes` | `Bytes` | sqlite | 0 |
 
-For example `@db.TinyInt`, `@db.Blob` or `@db.Bytes` on a PostgreSQL datasource
-fail validation; use the default `Bytes` mapping (`BYTEA`) instead.
-
 ## Model Attributes
 
-```gcorm
-@@id([tenantId, id])
-@@unique([email])
-@@unique([tenantId, slug])
-@@index([createdAt])
-@@map("users")
-@@schema("public")
-```
+- `@@id([a, b])`: composite primary key.
+- `@@unique([a, b], ...)`: unique constraint or conditional/expression unique index.
+- `@@index([a, b], ...)`: secondary index.
+- `@@unmanagedIndex("name")`: preserve an externally managed PostgreSQL index.
+- `@@check(name: "...", expression: "...")`: named PostgreSQL `CHECK` constraint.
+- `@@trigger(...)`: row-level trigger (see [Database Triggers](Triggers.md)).
+- `@@map("table_name")`: physical table name.
+- `@@schema("ns")`: PostgreSQL schema (must be listed in `datasource.schemas` if set).
 
-Common model attributes:
+## Indexes & Conditional Uniqueness
 
-- `@@id([...])`: composite primary key.
-- `@@unique([...])`: composite unique constraint.
-- `@@index([...])`: index.
-- `@@map("table_name")`: map model to a database table name.
-- `@@schema("name")`: PostgreSQL schema name. Only valid when the datasource
-  provider is `postgresql`. When the datasource sets `schemas = [...]`, the
-  name must be one of the listed schemas. Tables without `@@schema` are
-  resolved through the connection's `search_path`.
-- `@@trigger(...)` declares a row-level database trigger. See [Database Triggers](Triggers.md).
-
-## Advanced Indexes
-
-`@@index` supports partial indexes, PostgreSQL expressions, and per-column
-index options. `@@unique` also supports PostgreSQL expressions:
+`@@index` supports partial predicates, PostgreSQL expressions, and per-column
+options. `@@unique` supports `where` (PostgreSQL, SQLite) and `expression` /
+`expressions` (PostgreSQL).
 
 ```gcorm
 model Announcement {
   id          Int
   status      Int
-  publishedAt DateTime?
+  publishedAt DateTime? @map("published_at")
 
   @@index(
     [status, publishedAt],
-    name: "idx_announcements_user",
+    name: "idx_announcements_active",
     where: "status = 1 AND published_at IS NOT NULL",
     sort: [Desc, Asc],
     nulls: [Last, Last],
@@ -272,32 +200,23 @@ model Announcement {
     collate: ["pg_catalog.default", "pg_catalog.default"]
   )
 }
-
-model User {
-  id    Int
-  email String
-
-  @@unique([email], name: "uq_users_email_ci", expression: "lower(email)")
-}
 ```
 
-Index arguments:
+| Option | Purpose |
+| --- | --- |
+| `name` | Explicit physical index name (required for `where` on `@@unique` and all expression indexes; max 63 bytes on PostgreSQL) |
+| `where` | Raw SQL predicate using physical column names |
+| `sort` / `order` | `Asc` or `Desc` (single value or per-field list) |
+| `nulls` | `First` or `Last` (single value or per-field list; PostgreSQL/SQLite) |
+| `opclass` / `opclasses` / `ops` | PostgreSQL operator class names |
+| `collate` / `collation` | Collation names |
+| `expression` / `expressions` | PostgreSQL expressions replacing the field at the same position (use `""` to keep an ordinary column) |
 
-- `name`: explicit database index name.
-- `where`: raw SQL predicate for a partial or filtered index.
-- `sort` or `order`: `Asc` or `Desc`, either one value or one value per field.
-- `nulls`: `First` or `Last`, either one value or one value per field.
-- `opclass`, `opclasses`, or `ops`: PostgreSQL operator class names.
-- `collate` or `collation`: collation names, such as `pg_catalog.default`.
-- `expression` or `expressions`: raw PostgreSQL index expressions. An
-  expression replaces the field at the same position in the generated index.
+Always write **schema field names** in the field list (`@map` is resolved there)
+and **physical database column names** inside raw SQL `where` / `expression`
+strings.
 
-Indexes and unique keys that use `expression` or `expressions` must provide an
-explicit, non-empty `name`. This keeps multiple expressions over the same field
-unambiguous during schema diffing.
-
-For a composite expression index, provide one expression entry per field. Use
-an empty string for positions that should remain ordinary columns:
+Composite expression example (`tenant_id, lower(email)`):
 
 ```gcorm
 @@unique(
@@ -306,20 +225,6 @@ an empty string for positions that should remain ordinary columns:
   expressions: ["", "lower(email)"]
 )
 ```
-
-This generates a PostgreSQL unique index on `tenantId, lower(email)`. PostgreSQL
-implements expression uniqueness with `CREATE UNIQUE INDEX`, rather than a
-table-level `UNIQUE` constraint.
-
-Single-column example:
-
-```gcorm
-@@index([clickhouseRecordedAt], name: "idx_ihce_retry", where: "clickhouse_recorded_at IS NULL")
-```
-
-Use physical database column names inside SQL expressions and predicates.
-Write the corresponding schema field names in the field list. GCORM resolves
-`@map` there and preserves SQL text as written.
 
 ### Conditional uniqueness
 
@@ -337,15 +242,15 @@ model Notification {
 }
 ```
 
-For each non-null `(uid, bid)` this permits one unread comic update and any
-number of read updates. Null keys keep the database's usual null semantics.
-Each predicate needs a distinct, explicit name. Use `@@unique` for this
-rule. `@@index(unique: true)` is a compile error. Removing `where` from a
-plain column key changes the index into a table-wide unique constraint.
-
-A partial or expression index cannot establish a relation target or a global
-unique selector for the generated client. To use the partial index as a
-PostgreSQL conflict target, include its predicate in reviewed SQL.
+- Enforces uniqueness only on rows matching `where`; `NULL` keys keep standard
+  SQL `NULL` semantics.
+- Always declare with `@@unique(..., name: "...", where: "...")`—`@@index(unique: true)`
+  is a compile error.
+- Removing `where` from a plain-column `@@unique` converts the index into a
+  table-wide unique constraint.
+- Partial and expression unique indexes do **not** generate global unique
+  selectors or `UpsertOne` conflict targets in the Go client. Use reviewed raw
+  SQL with the matching `WHERE` clause when upserting against a partial index:
 
 ```sql
 INSERT INTO notification AS n (uid, bid, kind)
@@ -355,21 +260,18 @@ DO UPDATE SET total = n.total + 1
 RETURNING total;
 ```
 
-PostgreSQL also accepts `expression` or `expressions` together with `where`.
-SQLite supports column keys. SQLite introspection stops on expression keys
-and on partial unique keys with custom collation or descending order, since
-export or table rebuild could otherwise change their meaning.
+- On SQLite, introspection rejects expression indexes and partial unique
+  indexes with custom collation or descending sort so export/rebuild never
+  weakens semantics.
 
 ### External indexes
 
-Use `@@unmanagedIndex("one_open_book")` on the model when another tool owns
-that PostgreSQL index. Remove the managed declaration for the same name.
-GCORM preserves the index and warns if it is missing. This declaration
-provides no uniqueness guarantee on a new database. It cannot protect a
-primary key or unique constraint. Review [ownership transfers](DB-Push.md#external-index-ownership)
-before removing a declaration.
+Add `@@unmanagedIndex("by_total")` on a PostgreSQL model to tell GCORM another
+tool owns that standalone index. GCORM preserves it, warns if it is missing,
+and blocks dropping its table or dependent columns. It cannot protect primary
+keys or unique constraints. See [External index ownership](DB-Push.md#external-index-ownership).
 
-## PostgreSQL checks
+## PostgreSQL Checks
 
 ```gcorm
 model Broadcast {
@@ -383,18 +285,16 @@ model Broadcast {
 }
 ```
 
-Give each check a distinct name on the table. A check rejects a row when
-its expression is false. An unknown result from a null operand can pass.
-Use required fields or explicit null tests where needed. Write a single
-trusted expression without comments or a statement terminator. GCORM
-manages validated local checks. It warns about unsupported states such
-as `NOT VALID` and blocks replacing those checks or dropping their table
-or referenced columns, even with `--force`. See [migration review](Migrations.md#postgresql-objects-and-ordering).
+- Every `@@check` needs a unique name on its table (cannot collide with primary
+  or unique constraint names) and a single trusted SQL expression without
+  comments or `;`.
+- SQL `CHECK` rejects only `FALSE`; `NULL` evaluates to unknown and passes.
+  Keep required columns non-nullable or test `IS NOT NULL` explicitly.
+- GCORM manages validated local checks. Unsupported catalog states (`NOT VALID`,
+  inherited, `NO INHERIT`) are preserved with a warning and block replacing the
+  check or dropping its table/columns even with `--force`.
 
-## PostgreSQL functions and SQL files
-
-Keep the following declaration next to a `functions` directory and the
-`Outbox` model shown above.
+## PostgreSQL Functions & `sqlFile()`
 
 ```gcorm
 function InboxChapter {
@@ -408,8 +308,8 @@ function InboxChapter {
 }
 ```
 
-Put only the body in `functions/chapter.sql`. GCORM generates the
-`CREATE FUNCTION` statement and chooses a dollar quote delimiter.
+`functions/chapter.sql` stores only the function body (GCORM emits
+`CREATE [OR REPLACE] FUNCTION` and selects a safe dollar-quote delimiter):
 
 ```sql
 BEGIN
@@ -418,38 +318,33 @@ BEGIN
 END;
 ```
 
-- `InboxChapter` is the logical name used by other declarations. PostgreSQL
-  identity uses the physical schema, function name and ordered input types.
-  `int8` and `bigint` identify the same argument type. Overloads need
-  different logical names.
-- Specify `schema`, `name`, `parameters`, `returns`, `language` and `body`.
-  The body can also be a string literal. Use `sql` or `plpgsql`.
-  Named inputs accept integer, floating point, numeric, boolean, text,
-  varchar, date, time, timestamp, timestamptz, interval, uuid, bytea, json
-  and jsonb types. Returns can also be `void` or `trigger`. OUT, VARIADIC,
-  default arguments, custom types and set returns are unsupported.
-- List model and function logical names in `dependsOn`. GCORM checks names
-  and cycles, then orders functions by these dependencies. It does not infer
-  calls from SQL bodies. Use schema-qualified references and grant the
-  caller the necessary access. Functions execute with invoker rights.
-- [Shared trigger functions](Triggers.md#shared-postgresql-functions) use
-  `parameters = []`, `returns = "trigger"` and `language = "plpgsql"`.
+**Function rules:**
 
-`sqlFile` takes a literal path relative to the declaring `.gcorm` file.
-Use `/` separators and regular, nonempty UTF-8 files without NUL bytes.
-Absolute paths, URLs, backslashes, `.` and `..` components and symbolic
-links in SQL paths are rejected by the project loaders. Reference only
-trusted files. The SQL remains executable code.
+- **Identity:** logical name (`InboxChapter`) is used in `.gcorm` references;
+  PostgreSQL identity is `(schema, name, normalized_input_types)` (e.g., `int8`
+  and `bigint` are identical). Overloads need distinct logical names.
+- **Supported signature:** `language` must be `sql` or `plpgsql`. Named
+  parameters accept standard scalar types (integer, float, numeric, boolean,
+  text, varchar, date, time, timestamp, timestamptz, interval, uuid, bytea,
+  json, jsonb). `returns` also accepts `void` or `trigger`. `OUT`, `VARIADIC`,
+  defaults, custom types, and `SETOF` are unsupported.
+- **Execution & dependencies:** functions run with invoker rights; schema-qualify
+  table references inside bodies. List referenced models/functions in
+  `dependsOn`—GCORM validates names, rejects cycles, and orders DDL accordingly.
+- **Trigger functions:** use `parameters = []`, `returns = "trigger"`,
+  `language = "plpgsql"` (see [Shared PostgreSQL functions](Triggers.md#shared-postgresql-functions)).
 
-CLI validation, generation, migrations and embedded Push load the same
-sources. Formatting preserves the reference and leaves SQL files alone.
-Only referenced SQL paths and bytes affect the schema hash. Projects with
-external SQL use root-relative names for all inputs. Other projects retain
-the previous hash scheme. In-memory compiler callers can pass a confined
-resolver to `compiler.CompileWithSQL`. `CompileFile` never searches the
-working directory for SQL.
+**`sqlFile("relative/path.sql")` rules:**
 
-## PostgreSQL initialization data
+- Literal relative path from the declaring `.gcorm` file using `/` separators.
+- Rejects absolute paths, URLs, backslashes, `.` / `..`, symlinks, empty files,
+  invalid UTF-8, and NUL bytes.
+- Only referenced SQL files contribute to the schema hash. `gco fmt` leaves
+  referenced SQL files untouched.
+- In-memory callers use `compiler.CompileWithSQL` with a confined resolver
+  (`CompileFile` never reads the working directory).
+
+## PostgreSQL Seeds
 
 ```gcorm
 model Clock {
@@ -468,44 +363,32 @@ seed InboxClock {
 }
 ```
 
-In `seeds/clock.sql`, preserve an existing revision with a conflict clause.
-
 ```sql
+-- seeds/clock.sql
 INSERT INTO inbox.clock(singleton, revision)
 VALUES (true, 0) ON CONFLICT (singleton) DO NOTHING;
 ```
 
-Use `Idempotent` to run after each real Push. The author must make repeats
-safe. Use `Once` for a stable logical ID that must run only once per
-metadata namespace. Changing the contents of an applied `Once` file
-requires a new logical ID. A seed may depend on models and functions.
-Use trusted initialization DML only. Keep transaction control, backfills
-and external side effects out of seeds. See [Push results](Embedded-DB-Push.md#results-and-initialization)
-and [migration behavior](Migrations.md#seed-migrations).
+| Mode | When It Runs | Content Changes |
+| --- | --- | --- |
+| `Idempotent` | Every real Push (after structural DDL) and new migrations | Runs updated SQL; author ensures idempotency |
+| `Once` | Once per metadata namespace (tracked in `__gco_seeds`) | Checksum mismatch is rejected; assign a new logical ID |
 
-## Relations
+Seeds accept trusted `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statements
+(including leading `WITH` CTEs). Transaction control is forbidden. See
+[Push results](Embedded-DB-Push.md#results-and-initialization) and
+[Seed migrations](Migrations.md#seed-migrations).
 
-One-to-many:
+## Relations, Enums & Mapping
 
-```gcorm
-model User {
-  id    String @id @default(uuid())
-  posts Post[]
-}
-
-model Post {
-  id       String @id @default(uuid())
-  authorId String
-  author   User   @relation(fields: [authorId], references: [id])
-}
-```
-
-One-to-one:
+**One-to-many / One-to-one:**
 
 ```gcorm
 model User {
   id      String   @id @default(uuid())
+  role    Role     @default(USER)
   profile Profile?
+  posts   Post[]
 }
 
 model Profile {
@@ -515,62 +398,17 @@ model Profile {
 }
 ```
 
-Many-to-many is represented by list relations on both sides:
+**Many-to-many:** list relations on both sides work, though an explicit join
+model (`@@id([postId, tagId])`) is usually easier to index and migrate.
 
-```gcorm
-model Post {
-  id   String @id @default(uuid())
-  tags Tag[]
-}
-
-model Tag {
-  id    String @id @default(uuid())
-  posts Post[]
-}
-```
-
-For production systems, an explicit join model is often easier to migrate,
-index, and extend:
-
-```gcorm
-model PostTag {
-  postId String
-  tagId  String
-
-  @@id([postId, tagId])
-  @@index([tagId])
-}
-```
-
-## Enums
+**Enums:**
 
 ```gcorm
 enum Role {
+  ADMIN @map("admin")
   USER
-  ADMIN
-  MODERATOR
 }
 ```
 
-Enums generate Go string types and constants. They can be used as field types:
-
-```gcorm
-model User {
-  id   String @id @default(uuid())
-  role Role   @default(USER)
-}
-```
-
-## Naming And Mapping
-
-Use clear model and field names for generated Go APIs. Use `@map` and `@@map`
-when the database name differs from the Go-facing schema name.
-
-```gcorm
-model User {
-  id        String @id @default(uuid())
-  createdAt DateTime @map("created_at")
-
-  @@map("users")
-}
-```
+Use `@map` / `@@map` whenever physical column, enum label, or table names
+differ from idiomatic Go names.
