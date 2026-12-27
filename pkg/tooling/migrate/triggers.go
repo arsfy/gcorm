@@ -122,6 +122,45 @@ func (g DDLGenerator) TriggerAdoptionSteps(m *ir.Model, t *ir.Trigger, oid int64
 	return []DDLStep{g.registryDDL(), g.recordObject(o)}
 }
 
+// CREATE OR REPLACE TRIGGER can preserve the trigger OID. The registry
+// digest detects drift seen during live planning, while the catalog check
+// also protects a script generated before a binding was changed.
+func (g DDLGenerator) guardTrigger(o registeredObject, t *ir.Trigger) DDLStep {
+	flags := 1 // FOR EACH ROW
+	if t.Timing == "BEFORE" {
+		flags |= 2
+	}
+	for _, event := range triggerEvents(t) {
+		switch event {
+		case "INSERT":
+			flags |= 4
+		case "DELETE":
+			flags |= 8
+		case "UPDATE":
+			flags |= 16
+		}
+	}
+	var args strings.Builder
+	for _, arg := range t.Args {
+		args.WriteString(arg)
+		args.WriteByte(0)
+	}
+	var columns []string
+	for _, col := range t.Columns {
+		columns = append(columns, quotePostgresString(col))
+	}
+	fn := g.qualifiedName(t.FunctionSchema, t.FunctionName) + "()"
+	extra := fmt.Sprintf(` AND digest=%s AND EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+    WHERE t.oid=object_oid AND t.tgparentid=0 AND t.tgfoid=pg_catalog.to_regprocedure(%s)
+      AND t.tgtype=%d AND t.tgnargs=%d AND t.tgargs=pg_catalog.decode('%x','hex')
+      AND t.tgqual IS NULL AND t.tgconstraint=0 AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
+      AND ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(t.tgattr::int2[]) WITH ORDINALITY u(num, pos)
+                JOIN pg_catalog.pg_attribute a ON a.attrelid=t.tgrelid AND a.attnum=u.num
+                ORDER BY u.pos) = ARRAY[%s]::text[])`, quotePostgresString(o.digest), quotePostgresString(fn), flags, len(t.Args), args.String(), strings.Join(columns, ", "))
+	return g.guardObject(o, extra)
+}
+
 func (g DDLGenerator) dropTriggerSteps(c Change) []DDLStep {
 	if c.Trigger == nil || c.Trigger.Function == "" {
 		drop := DDLStep{SQL: g.dropTriggerSQL(c.Schema, c.Model, c.Field)}
@@ -132,7 +171,7 @@ func (g DDLGenerator) dropTriggerSteps(c Change) []DDLStep {
 	}
 	o := g.triggerObject(c.Schema, c.Model, c.Trigger)
 	sql := "DROP TRIGGER " + g.quoteID(c.Field) + " ON " + g.tableRef(c.Schema, c.Model) + ";"
-	return []DDLStep{g.guardObject(o, ""), {SQL: sql, SingleStatement: true}, g.forgetObject(o)}
+	return []DDLStep{g.guardTrigger(o, c.Trigger), {SQL: sql, SingleStatement: true}, g.forgetObject(o)}
 }
 
 func (g DDLGenerator) dropTriggerSQL(schemaName, table, name string) string {

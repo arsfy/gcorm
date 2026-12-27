@@ -981,3 +981,14 @@ func TestProjectReservesSQLNamesAndFiltersSeedDependencies(t *testing.T) {
 		}
 	}
 }
+
+func TestGoExportsRefuseLossyKeyDefinitions(t *testing.T) {
+	m := &ir.Model{Name: "Item", Fields: []*ir.Field{{Name: "id", ScalarType: "Int", IsID: true}},
+		UnsupportedKeys: []ir.CatalogKey{{Name: "delayed", Reason: "DEFERRABLE", Columns: []string{"id"}}}}
+	s := &ir.Schema{Models: []*ir.Model{m}}
+	for _, src := range []string{GenerateProject("postgresql", "app", s, nil), GenerateSchemaForDatasource("postgresql", "app", tablesFromIR(s), nil)} {
+		if !strings.Contains(src, "cannot export key") || !strings.Contains(src, "delayed") || !strings.Contains(src, "DEFERRABLE") || strings.Contains(src, "model Item") {
+			t.Fatal(src)
+		}
+	}
+}

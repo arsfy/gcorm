@@ -75,7 +75,7 @@ SELECT n.nspname,p.proname,p.oid::bigint,l.lanname,pg_catalog.format_type(p.pror
            FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY a(t,i)), '[]')::text,
  `+pgsql.FunctionIssue+`,
  EXISTS(SELECT 1 FROM pg_catalog.pg_depend d WHERE d.refclassid='pg_catalog.pg_proc'::regclass AND d.refobjid=p.oid AND d.classid<>'pg_catalog.pg_trigger'::regclass),
- ARRAY(SELECT t.oid::text FROM pg_catalog.pg_trigger t WHERE t.tgfoid=p.oid AND NOT t.tgisinternal)::text
+ ARRAY(SELECT t.oid::text FROM pg_catalog.pg_trigger t WHERE t.tgfoid=p.oid AND NOT t.tgisinternal AND t.tgparentid=0)::text
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
 JOIN pg_catalog.pg_language l ON l.oid=p.prolang
@@ -107,17 +107,17 @@ ORDER BY n.nspname,p.proname,p.oid`, postgresTextArray(schemas), postgresTextArr
 			}
 		}
 		f.Returns = pgsql.ReturnType(f.Returns)
-		if f.Returns == "" {
+		if f.Returns == "" && f.Unsupported == "" {
 			f.Unsupported = "unsupported return type"
 		}
 		for i := range f.Parameters {
 			p := &f.Parameters[i]
 			if t := pgsql.ScalarType(p.Type); t != "" {
 				p.Type = t
-			} else {
+			} else if f.Unsupported == "" {
 				f.Unsupported = "unsupported input type"
 			}
-			if p.Name == "" {
+			if p.Name == "" && f.Unsupported == "" {
 				f.Unsupported = "unnamed function parameter"
 			}
 		}

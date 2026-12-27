@@ -98,7 +98,7 @@ type Changeset struct {
 // classifyRollback returns the safety classification for a change type.
 func classifyRollback(ct ChangeType) RollbackSafety {
 	switch ct {
-	case CreateTable, AddColumn, AddIndex, AddUnique, AddFK, CreateEnum, AddTrigger:
+	case CreateTable, AddColumn, AddIndex, AddFK, CreateEnum, AddTrigger:
 		return SafeRollback
 	case DropTable, DropColumn, DropIndex, DropUnique, DropFK, DropCheck:
 		return DestructiveRollback
@@ -371,7 +371,7 @@ func enumSignature(e *ir.Enum) string {
 func (cs *Changeset) add(c Change) {
 	if c.Rollback == "" {
 		c.Rollback = classifyRollback(c.Type)
-		if c.Type == AddIndex && c.Details["unique"] == "true" && c.Details["where"] != "" {
+		if c.Type == AddIndex && c.Details["unique"] == "true" {
 			c.Rollback = ReviewRequired
 		}
 	}
@@ -562,9 +562,7 @@ func compareIndexes(cs *Changeset, model string, oldSchema, newSchema *ir.Schema
 		if newM.ProtectsIndex(k) || oi != nil && oi.Unsupported != "" {
 			continue
 		}
-		if !inOld && !oldSchema.Live && oldM.ProtectsIndex(k) {
-			// Offline snapshots cannot prove equivalence to an external definition.
-			cs.Warnings = append(cs.Warnings, "verify external index "+model+"."+k+" with db push before adoption")
+		if !inOld && cs.deferIndexAdoption(oldM, k) {
 			continue
 		}
 
@@ -1248,6 +1246,15 @@ func compareUniques(cs *Changeset, model string, oldM, newM *ir.Model) {
 	for _, k := range allKeys {
 		ou, inOld := oldMap[k]
 		nu, inNew := newMap[k]
+		if inNew && (!inOld || nu.Name != "" && ou.Name != nu.Name) {
+			name := nu.Name
+			if name == "" {
+				name = DefaultUniqueName(model, nu.Fields)
+			}
+			if cs.deferIndexAdoption(oldM, name) || nu.Name == "" && cs.deferIndexAdoption(oldM, PostgresUniqueKeyName(model, nu.Fields)) {
+				continue
+			}
+		}
 
 		switch {
 		case inNew && !inOld:

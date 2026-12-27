@@ -2,19 +2,39 @@ package dbpush
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
 
 const (
-	postgresIndexProbeTable     = "gco_push_index_probe"
 	postgresIndexProbeSavepoint = "gco_push_index_probe"
 	postgresIndexProbeOne       = "gco_push_index_probe_one"
 )
+
+// A pooled connection can already own temporary tables. Use a fresh name
+// for each probe and surface setup errors instead of planning a rebuild.
+func createProbeTable(ctx context.Context, tx *sql.Tx, source string) (string, error) {
+	name := "gco_probe_" + strings.ToLower(rand.Text())
+	stmt := "CREATE TEMP TABLE " + quotePostgresIdent(name) + " (LIKE " + source + ")"
+	if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		return "", fmt.Errorf("create temporary probe table for %s: %w", source, err)
+	}
+	return name, nil
+}
+
+// A candidate can refer to columns not added yet. Permission and read-only
+// failures, however, say nothing about the candidate definition.
+func probeAccessError(err error) bool {
+	var state interface{ SQLState() string }
+	return errors.As(err, &state) && (state.SQLState() == "42501" || state.SQLState() == "25006")
+}
 
 // postgresIndexRebuild is a DropIndex immediately followed by an AddIndex of
 // the same index, which the planner emits when the textual definitions differ.
@@ -91,8 +111,9 @@ func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLG
 	}
 	// LIKE copies column names, types, and collations; an empty copy makes
 	// index creation instant regardless of the live table's size.
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("CREATE TEMP TABLE %s (LIKE %s)", quotePostgresIdent(postgresIndexProbeTable), source)); err != nil {
-		return nil // Leave the rebuilds in place; the push surfaces real errors.
+	probeTable, err := createProbeTable(ctx, tx, source)
+	if err != nil {
+		return err
 	}
 
 	for n, r := range group {
@@ -104,10 +125,10 @@ func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLG
 			continue
 		}
 
-		probeName := fmt.Sprintf("%s_%d", postgresIndexProbeTable, n)
+		probeName := fmt.Sprintf("%s_%d", probeTable, n)
 		probe := cs.Changes[r.add]
 		probe.Schema = "pg_temp"
-		probe.Model = postgresIndexProbeTable
+		probe.Model = probeTable
 		probe.NewValue = probeName
 		createSQL := gen.AddIndexSQL(probe)
 
@@ -115,6 +136,9 @@ func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLG
 			return fmt.Errorf("index probe: %w", err)
 		}
 		_, createErr := tx.ExecContext(ctx, createSQL)
+		if probeAccessError(createErr) {
+			return fmt.Errorf("probe index on %s: %w", source, createErr)
+		}
 		var probed string
 		var probedOK bool
 		if createErr == nil {
@@ -150,15 +174,20 @@ WHERE ix.indexrelid = pg_catalog.to_regclass($1)`, qualifiedName).Scan(&unique, 
 	if err != nil {
 		return "", false, fmt.Errorf("index probe: read %s: %w", qualifiedName, err)
 	}
-	on := strings.Index(def, " ON ")
-	if on < 0 {
-		return "", false, nil
+	// A quoted table or index name may itself contain ON or USING.
+	using := -1
+	if err := pgsql.Scan(def, func(t pgsql.Token) error {
+		if using < 0 && t.Text == "USING" {
+			using = t.Start
+		}
+		return nil
+	}); err != nil {
+		return "", false, fmt.Errorf("parse index %s: %w", qualifiedName, err)
 	}
-	using := strings.Index(def[on:], " USING ")
 	if using < 0 {
 		return "", false, nil
 	}
-	return fmt.Sprintf("unique=%t%s", unique, def[on+using:]), true, nil
+	return fmt.Sprintf("unique=%t %s", unique, def[using:]), true, nil
 }
 
 // postgresIndexRebuildCandidates finds DropIndex/AddIndex pairs for the same

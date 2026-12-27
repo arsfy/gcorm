@@ -1565,7 +1565,7 @@ func TestRecordNoopPush(t *testing.T) {
 func TestPlanWithoutIntrospectionEdgeCases(t *testing.T) {
 	t.Run("empty schema is noop", func(t *testing.T) {
 		target := &ir.Schema{Datasource: &ir.Datasource{Provider: "sqlite"}}
-		result, err := planWithoutIntrospection(target, "hash")
+		result, err := planWithoutIntrospection(target, "hash", "")
 		if err != nil {
 			t.Fatalf("planWithoutIntrospection() error = %v", err)
 		}
@@ -1576,7 +1576,7 @@ func TestPlanWithoutIntrospectionEdgeCases(t *testing.T) {
 
 	t.Run("unsupported provider", func(t *testing.T) {
 		target := &ir.Schema{Datasource: &ir.Datasource{Provider: "sqlserver"}}
-		_, err := planWithoutIntrospection(target, "hash")
+		_, err := planWithoutIntrospection(target, "hash", "")
 		if err == nil || !strings.Contains(err.Error(), "db push supports postgresql, mysql, and sqlite") {
 			t.Fatalf("planWithoutIntrospection() error = %v", err)
 		}
@@ -1587,7 +1587,7 @@ func TestPlanWithoutIntrospectionEdgeCases(t *testing.T) {
 			Datasource: &ir.Datasource{Provider: "sqlite"},
 			Models:     []*ir.Model{{Name: "Migration", DBName: migrationsTable}},
 		}
-		_, err := planWithoutIntrospection(target, "hash")
+		_, err := planWithoutIntrospection(target, "hash", "")
 		if err == nil || !strings.Contains(err.Error(), "reserved GCORM internal table") {
 			t.Fatalf("planWithoutIntrospection() error = %v", err)
 		}

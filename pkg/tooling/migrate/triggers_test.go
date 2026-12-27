@@ -222,3 +222,43 @@ func TestTriggerDownUsesExactDroppedTable(t *testing.T) {
 		t.Fatal(down)
 	}
 }
+
+func TestPostgresMigrationRefusesReboundTrigger(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	if p.query("SELECT current_setting('server_version_num')::int >= 140000") != "true" {
+		t.Skip("CREATE OR REPLACE TRIGGER requires PostgreSQL 14")
+	}
+	const source = `function Watch {
+ schema="{{b}}"
+ name="watch"
+ parameters=[]
+ returns="trigger"
+ language="plpgsql"
+ body="BEGIN RETURN NEW; END;"
+}
+model Entry {
+ id Int @id
+ @@map("entry")
+ @@trigger(name:"watch", timing:Before, event:Insert, function:Watch, args:["old"])
+}`
+	before := p.schema(source)
+	after := p.schema(strings.Replace(source, `@@trigger(name:"watch", timing:Before, event:Insert, function:Watch, args:["old"])`, "", 1))
+	p.migrate(nil, before)
+	script := DDLGenerator{Dialect: "postgresql", Schema: after}.GenerateUp(Diff(before, after))
+	p.exec("CREATE FUNCTION other() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;'")
+	const oid = "SELECT oid FROM pg_trigger WHERE tgrelid='entry'::regclass AND tgname='watch'"
+	original := p.query(oid)
+	for _, binding := range []string{"other('old')", "watch('new')"} {
+		p.exec("CREATE OR REPLACE TRIGGER watch BEFORE INSERT ON entry FOR EACH ROW EXECUTE FUNCTION " + binding)
+		p.check(original, oid)
+		err := applyMigrationSQL(t.Context(), p.db, "postgresql", script)
+		if err == nil || !strings.Contains(err.Error(), "ownership") {
+			t.Fatalf("%s: %v", binding, err)
+		}
+		p.check(original, oid)
+	}
+	p.exec("CREATE OR REPLACE TRIGGER watch BEFORE INSERT ON entry FOR EACH ROW EXECUTE FUNCTION watch('old')")
+	if err := applyMigrationSQL(t.Context(), p.db, "postgresql", script); err != nil {
+		t.Fatal(err)
+	}
+}

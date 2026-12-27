@@ -35,6 +35,7 @@ type TableInfo struct {
 	Triggers         []*ir.Trigger
 	Checks           []*ir.Check
 	UnmanagedIndexes []string
+	UnsupportedKeys  []ir.CatalogKey
 }
 
 // ColumnInfo describes a single database column.
@@ -183,7 +184,7 @@ func tablesFromIR(schema *ir.Schema) []TableInfo {
 	}
 	out := make([]TableInfo, 0, len(schema.Models))
 	for _, model := range schema.Models {
-		t := TableInfo{Name: model.Name, DBName: model.TableName(), Schema: model.Schema, Triggers: model.Triggers, Checks: model.Checks, UnmanagedIndexes: append([]string(nil), model.UnmanagedIndexes...)}
+		t := TableInfo{Name: model.Name, DBName: model.TableName(), Schema: model.Schema, Triggers: model.Triggers, Checks: model.Checks, UnmanagedIndexes: append([]string(nil), model.UnmanagedIndexes...), UnsupportedKeys: model.UnsupportedKeys}
 		if t.Name == "" || !schema.Live {
 			t.Name = t.DBName
 		}
@@ -288,10 +289,33 @@ func writeExternalIndex(b *strings.Builder, provider, name, warning string) {
 	}
 }
 
+// Return only a diagnostic for a lossy export. A plain @id or @@unique
+// declaration would silently discard the original constraint attributes.
+func keyDiagnostic(dbSchema string, tables []TableInfo) string {
+	var b strings.Builder
+	for _, t := range tables {
+		for _, key := range t.UnsupportedKeys {
+			ns, table := t.Schema, t.DBName
+			if ns == "" {
+				ns = dbSchema
+			}
+			if table == "" {
+				table = t.Name
+			}
+			fmt.Fprintf(&b, "// ERROR: cannot export key %q.%q.%q without losing constraint attributes (%q)\n", ns, table, key.Name, key.Reason)
+		}
+	}
+	return b.String()
+}
+
 // GenerateSchemaForDatasource is GenerateSchemaWithEnums with the database
 // schema the tables were read from. A PostgreSQL schema other than public is
 // written to the datasource block so the generated schema keeps targeting it.
+// Tables with UnsupportedKeys cause the entire export to return only // ERROR comments.
 func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, enums []EnumInfo) string {
+	if diagnostic := keyDiagnostic(dbSchema, tables); diagnostic != "" {
+		return diagnostic
+	}
 	return renderSchema(provider, dbSchema, tables, enums, newSchemaNames(tables, enums))
 }
 

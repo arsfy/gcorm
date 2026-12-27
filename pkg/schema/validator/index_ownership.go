@@ -19,7 +19,8 @@ type indexOwner struct {
 
 // validateIndexOwnership uses physical identifiers because migrations compare
 // indexes by name. Distinct predicates on the same columns must stay distinct.
-func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
+func (v *validator) validateIndexOwnership(m ast.ModelDecl) map[string]bool {
+	keys := make(map[string]bool)
 	fields := v.modelFields[m.Name]
 	table := mappedName(m.Attributes, "map", m.Name)
 	scope := mappedName(m.Attributes, "schema", v.datasourceSchema)
@@ -60,11 +61,14 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 	}
 	for _, f := range m.Fields {
 		if pg && fieldHasAttr(f, "id") {
+			keys[sqlname.PrimaryKey(table)] = true
 			register(f.Span.Start, sqlname.PrimaryKey(table), false)
 		}
 		if v.provider != "sqlite" && fieldHasAttr(f, "unique") && !hasModelUnique(m, f.Name) {
 			col := mappedName(f.Attributes, "map", sqlname.SnakeCase(f.Name))
-			register(f.Span.Start, sqlname.Index(v.provider, table, []string{col}, true), false)
+			name := sqlname.Index(v.provider, table, []string{col}, true)
+			keys[name] = true
+			register(f.Span.Start, name, false)
 		}
 	}
 	for _, a := range m.Attributes {
@@ -87,6 +91,7 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 			register(a.Span.Start, name, true)
 		case "id":
 			if pg {
+				keys[sqlname.PrimaryKey(table)] = true
 				register(a.Span.Start, sqlname.PrimaryKey(table), false)
 			}
 		case "unique", "index":
@@ -99,6 +104,11 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 				if arg.Name == "name" {
 					if lit, ok := arg.Value.(ast.StringLiteral); ok {
 						name = lit.Value
+						if pg && !validDatabaseName(name, "postgresql") {
+							v.addError(arg.Span.Start, "@@"+a.Name+" name must be a valid PostgreSQL identifier of at most 63 bytes")
+							// Also report collisions using the physical truncated name.
+							name = sqlname.ClipUTF8(name, sqlname.MaxIdentifierBytes)
+						}
 					}
 				}
 			}
@@ -115,9 +125,13 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 				}
 				name = sqlname.Index(v.provider, table, cols, a.Name == "unique")
 			}
+			if a.Name == "unique" && !hasArgument(a, "where") && !attributeHasIndexExpression(a) {
+				keys[name] = true
+			}
 			register(a.Span.Start, name, false)
 		}
 	}
+	return keys
 }
 
 // Older introspection output uses both @unique and a named @@unique for

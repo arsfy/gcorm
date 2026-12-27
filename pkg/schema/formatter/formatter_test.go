@@ -496,3 +496,18 @@ func indexOf(s, substr string) int {
 	}
 	return -1
 }
+
+func TestTrailingDocumentCommentsStayAtEnd(t *testing.T) {
+	format := func(src string) string {
+		t.Helper()
+		doc, err := parser.Parse("schema.gcorm", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Format(doc)
+	}
+	first := format("model Z { id Int @id }\nmodel A { id Int @id }\n// final note\n/// trailing\n")
+	if second := format(first); first != second || !strings.HasSuffix(first, "// final note\n/// trailing\n") {
+		t.Fatalf("first %q second %q", first, second)
+	}
+}

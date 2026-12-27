@@ -101,6 +101,9 @@ func (v *validator) validateFunction(d ast.SQLDecl) string {
 			}
 			if e.Key == "schema" {
 				schema = s.Value
+				if len(v.datasourceSchemas) > 0 && !containsString(v.datasourceSchemas, schema) {
+					v.addError(pos, fmt.Sprintf("function schema %q is not listed in datasource schemas", schema))
+				}
 			} else {
 				name = s.Value
 			}

@@ -13,8 +13,12 @@ import (
 // GenerateProject renders live managed objects. A prior declaration supplies
 // logical names, unchanged SQL source references, and explicit seeds.
 // The database alone cannot identify initialization DML or its mode.
+// If any key cannot be represented, the result contains only // ERROR comments.
 func GenerateProject(provider, dbSchema string, schema, prior *ir.Schema) string {
 	tables := tablesFromIR(schema)
+	if diagnostic := keyDiagnostic(dbSchema, tables); diagnostic != "" {
+		return diagnostic
+	}
 	original := make(map[string]*ir.Function)
 	if prior != nil {
 		for _, f := range prior.Functions {

@@ -150,3 +150,22 @@ model Entry {
 	_, err := p.db.Exec("INSERT INTO entry VALUES (2,NULL,21,31)")
 	requirePGError(t, err, "23505", "single_null")
 }
+
+func TestOfflineIndexOwnershipNamespace(t *testing.T) {
+	const prefix = `datasource db {provider="postgresql" url=env("GCO_TEST_OFFLINE_DSN")}
+model Item {
+ id Int @id
+ @@unmanagedIndex("external")
+}`
+	for _, tc := range []struct{ url, env, want string }{
+		{"postgres://localhost/db?schema=first", "postgres://localhost/db?schema=other", "first"},
+		{"", "postgres://localhost/db?search_path=second,public", "second"},
+		{"", "", "public"},
+	} {
+		t.Setenv("GCO_TEST_OFFLINE_DSN", tc.env)
+		r, err := Push(t.Context(), nil, Options{DryRun: true, SkipIntrospection: true, DatabaseURL: tc.url, SchemaFS: triggerFS(prefix)})
+		if err != nil || len(r.PlannedIndexOwnership) != 1 || r.PlannedIndexOwnership[0].Schema != tc.want {
+			t.Fatal(r, err)
+		}
+	}
+}

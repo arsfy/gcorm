@@ -57,6 +57,16 @@ func (cs *Changeset) recordIndexOwnership(old, target *ir.Model) {
 	cs.OwnershipChanged = len(cs.IndexOwnership) > 0
 }
 
+// Offline snapshots cannot establish equivalence to an external index,
+// including one now declared as a unique constraint.
+func (cs *Changeset) deferIndexAdoption(old *ir.Model, name string) bool {
+	if !old.ProtectsIndex(name) || cs.Old != nil && cs.Old.Live {
+		return false
+	}
+	cs.Warnings = append(cs.Warnings, "verify external index "+qualifiedModel(old)+"."+name+" with db push before adoption")
+	return true
+}
+
 // Key constraints cannot be delegated as standalone indexes. Preserve their
 // storage and enforcement attributes even under destructive-change approval.
 func (cs *Changeset) guardCatalogKeys(model *ir.Model, changes []Change) {
@@ -102,9 +112,13 @@ func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
 			for _, declared := range target.Indexes {
 				if effectiveIndexName("postgresql", target, declared) == idx.Name {
 					cs.Err = fmt.Errorf("cannot replace index %s.%s: %s", table, idx.Name, idx.Unsupported)
+					return
 				}
 			}
 			cs.guardIndexColumns(old, target, idx.Name, idx)
+			if cs.Err != nil {
+				return
+			}
 		}
 	}
 	for _, name := range target.UnmanagedIndexes {
@@ -117,7 +131,7 @@ func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
 				return
 			}
 			for _, uc := range mapUniqueConstraints(m) {
-				if uc.Name == name || uc.Name == "" && DefaultUniqueName(m.TableName(), uc.Fields) == name {
+				if uc.Name == name || uc.Name == "" && (DefaultUniqueName(m.TableName(), uc.Fields) == name || PostgresUniqueKeyName(m.TableName(), uc.Fields) == name) {
 					cs.Err = fmt.Errorf("%s.%s is a unique constraint, not a standalone index", table, name)
 					return
 				}
@@ -165,6 +179,10 @@ func (cs *Changeset) guardIndexColumns(old, target *ir.Model, name string, idx *
 			} else if !indexHasExpressions(idx) && strings.TrimSpace(idx.Where) == "" && !slices.Contains(normalizeFieldNames(old, idx.Fields), column) {
 				continue
 			}
+		}
+		if idx != nil && idx.Unsupported != "" && !target.ProtectsIndex(name) {
+			cs.Err = fmt.Errorf("cannot drop column %s.%s with unrepresentable index %q: %s", qualifiedModel(target), column, name, idx.Unsupported)
+			return
 		}
 		cs.Err = fmt.Errorf("cannot drop column %s.%s with protected index %q; release protection first", qualifiedModel(target), column, name)
 		return

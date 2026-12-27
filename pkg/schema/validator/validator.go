@@ -469,7 +469,7 @@ func (v *validator) validateModel(m ast.ModelDecl) {
 		}
 	}
 
-	v.validateIndexOwnership(m)
+	keyNames := v.validateIndexOwnership(m)
 	checks := map[string]bool{}
 	hasModelID := false
 	for _, a := range m.Attributes {
@@ -477,7 +477,7 @@ func (v *validator) validateModel(m ast.ModelDecl) {
 			hasModelID = true
 		}
 		if a.Name == "check" {
-			v.validateCheck(a, checks)
+			v.validateCheck(a, checks, keyNames)
 			continue
 		}
 		v.validateModelAttribute(a, m)

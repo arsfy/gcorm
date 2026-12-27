@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // IndexPredicate finds WHERE after the indexed columns. Quoted names,
@@ -26,11 +27,21 @@ func IndexPredicate(ddl string) string {
 				return ""
 			}
 			i += end + 4
-		case keysEnd && !unicode.IsSpace(rune(ddl[i])):
-			if len(ddl[i:]) > len("WHERE") && strings.EqualFold(ddl[i:i+len("WHERE")], "WHERE") {
-				return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(ddl[i+len("WHERE"):]), ";"))
+		case keysEnd:
+			r, size := utf8.DecodeRuneInString(ddl[i:])
+			if unicode.IsSpace(r) {
+				i += size
+				continue
 			}
-			return ""
+			if len(ddl[i:]) <= len("WHERE") || !strings.EqualFold(ddl[i:i+len("WHERE")], "WHERE") {
+				return ""
+			}
+			tail := ddl[i+len("WHERE"):]
+			r, _ = utf8.DecodeRuneInString(tail)
+			if r == '_' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r) || r >= utf8.RuneSelf && !unicode.IsSpace(r) {
+				return ""
+			}
+			return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(tail), ";"))
 		case ddl[i] == '\'' || ddl[i] == '"' || ddl[i] == '`' || ddl[i] == '[':
 			end, ok := quotedEnd(ddl, i)
 			if !ok {
@@ -73,6 +84,9 @@ func quotedEnd(sql string, start int) (int, bool) {
 // identifiers or operators. SQLite does not recognize PostgreSQL dollar
 // quotes or backslash escapes in single-quoted strings.
 func CheckPredicate(src string) error {
+	if strings.IndexByte(src, 0) >= 0 {
+		return fmt.Errorf("SQLite predicate contains NUL")
+	}
 	depth := 0
 	for i := 0; i < len(src); i++ {
 		switch src[i] {
@@ -89,8 +103,8 @@ func CheckPredicate(src string) error {
 			if depth < 0 {
 				return fmt.Errorf("unmatched closing parenthesis")
 			}
-		case ';', 0:
-			return fmt.Errorf("SQLite predicate contains a statement delimiter or NUL")
+		case ';':
+			return fmt.Errorf("SQLite predicate contains a statement delimiter")
 		case '-', '/':
 			if strings.HasPrefix(src[i:], "--") || strings.HasPrefix(src[i:], "/*") {
 				return fmt.Errorf("SQLite predicate must not contain comments")

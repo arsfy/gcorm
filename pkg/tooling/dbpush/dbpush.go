@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -145,27 +146,29 @@ func Push(ctx context.Context, db *sql.DB, opts Options) (*Result, error) {
 		if !opts.DryRun {
 			return nil, fmt.Errorf("db push: SkipIntrospection requires DryRun")
 		}
-		result, err := planWithoutIntrospection(loaded.Schema, loaded.Hash)
-		if err != nil {
-			return nil, err
-		}
 		var q sqlRunner
 		if db != nil {
 			q = db
 		}
-		// Resolve the same namespace as an actual Push, including a URL
-		// supplied through the datasource environment variable.
+		// Offline previews can run without credentials. Use a supplied URL or
+		// populated datasource for the same namespace as a connected push.
 		var dsn string
-		for _, s := range loaded.Schema.Seeds {
-			if s.Mode == "Once" && db != nil {
-				dsn, _, err = resolveURL(opts.DatabaseURL, loaded.Schema)
-				if err != nil {
-					return nil, err
-				}
-				break
+		ds := loaded.Schema.Datasource
+		needHistory := db != nil && slices.ContainsFunc(loaded.Schema.Seeds, func(seed *ir.Seed) bool { return seed.Mode == "Once" })
+		hasURL := ds != nil && ds.Provider == "postgresql" && (opts.DatabaseURL != "" ||
+			!ds.URLIsEnv && ds.URL != "" || ds.URLIsEnv && os.Getenv(ds.EnvVar) != "")
+		if needHistory || hasURL {
+			dsn, _, err = resolveURL(opts.DatabaseURL, loaded.Schema)
+			if err != nil {
+				return nil, err
 			}
 		}
-		if _, err := planSeeds(ctx, q, loaded.Schema, resolveSchemaName(loaded.Schema, dsn), result); err != nil {
+		ns := resolveSchemaName(loaded.Schema, dsn)
+		result, err := planWithoutIntrospection(loaded.Schema, loaded.Hash, ns)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := planSeeds(ctx, q, loaded.Schema, ns, result); err != nil {
 			return nil, err
 		}
 		return result, nil
@@ -571,7 +574,7 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 	return result, nil
 }
 
-func planWithoutIntrospection(targetSchema *ir.Schema, schemaHash string) (*Result, error) {
+func planWithoutIntrospection(targetSchema *ir.Schema, schemaHash, namespace string) (*Result, error) {
 	provider, err := detectProvider(targetSchema)
 	if err != nil {
 		return nil, err
@@ -592,7 +595,7 @@ func planWithoutIntrospection(targetSchema *ir.Schema, schemaHash string) (*Resu
 		ChangeCount:           len(cs.Changes),
 		Noop:                  len(cs.Changes) == 0,
 		Warnings:              cs.Warnings,
-		PlannedIndexOwnership: resolvedIndexOwnership(cs, schemautil.PostgresNamespace(targetSchema)),
+		PlannedIndexOwnership: resolvedIndexOwnership(cs, namespace),
 	}
 	if len(cs.Changes) == 0 {
 		return result, nil

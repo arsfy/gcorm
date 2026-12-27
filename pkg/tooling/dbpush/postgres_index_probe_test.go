@@ -117,3 +117,30 @@ func TestPostgresIndexNormalizationLeavesOnlySessionDependentIndexesToProbe(t *t
 		}
 	}
 }
+
+func TestPostgresProbesWithExistingTempTablesAndQuotedNames(t *testing.T) {
+	p := openPostgresPushDB(t)
+	p.db.SetMaxOpenConns(1)
+	const body = `model Item {
+ id Int @id
+ at DateTime
+ kind String
+ @@map("item USING other")
+ @@index([at], name:"idx ON item USING other", where:"at > '2020-01-01'")
+ @@check(name:"valid_kind", expression:"kind IN ('a', 'b')")
+}`
+	p.push(body, false)
+	p.exec("CREATE TEMP TABLE gco_push_index_probe (x int)")
+	p.exec("CREATE TEMP TABLE gco_check_probe (x int)")
+	p.requireNoop(body)
+	p.check("2", "SELECT count(*) FROM pg_class WHERE relnamespace=pg_my_temp_schema() AND relkind='r'")
+	p.exec("SET default_transaction_read_only = on")
+	// Without the CHECK declaration the read-only error must come from the index probe.
+	withoutCheck := body[:strings.Index(body, "@@check")] + "}"
+	for _, src := range []string{body, withoutCheck} {
+		_, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(p.content(src)), DatabaseURL: p.dsn, DryRun: true, AllowDestructive: true})
+		if err == nil || !strings.Contains(err.Error(), "25006") {
+			t.Fatalf("expected read-only probe failure, got %v", err)
+		}
+	}
+}

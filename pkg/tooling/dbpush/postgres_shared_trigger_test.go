@@ -165,3 +165,43 @@ model Comment {
 	p.check("2", "SELECT count(*) FROM pg_trigger WHERE tgrelid='comment'::regclass AND NOT tgisinternal")
 	p.requireNoop(withoutLikes)
 }
+
+func TestPostgresPushDoesNotDropReboundSharedTrigger(t *testing.T) {
+	p := openPostgresPushDB(t)
+	var supported bool
+	if err := p.db.QueryRow("SELECT current_setting('server_version_num')::int >= 140000").Scan(&supported); err != nil {
+		t.Fatal(err)
+	}
+	if !supported {
+		t.Skip("CREATE OR REPLACE TRIGGER requires PostgreSQL 14")
+	}
+	const source = `function First {
+ schema="{{b}}"
+ name="first_handler"
+ parameters=[]
+ returns="trigger"
+ language="plpgsql"
+ body="BEGIN RETURN NEW; END;"
+}
+function Second {
+ schema="{{b}}"
+ name="second_handler"
+ parameters=[]
+ returns="trigger"
+ language="plpgsql"
+ body="BEGIN RETURN NEW; END;"
+}
+model Item {
+ id Int @id
+ @@map("item")
+ @@trigger(name:"watch",timing:Before,event:Insert,function:First)
+}`
+	p.push(source, false)
+	p.exec("CREATE OR REPLACE TRIGGER watch BEFORE INSERT ON item FOR EACH ROW EXECUTE FUNCTION second_handler()")
+	target := source[:strings.Index(source, "@@trigger")] + "}"
+	_, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(p.content(target)), DatabaseURL: p.dsn, AllowDestructive: true})
+	if err == nil || !strings.Contains(err.Error(), "ownership") {
+		t.Fatal(err)
+	}
+	p.check("true", "SELECT tgfoid='second_handler()'::regprocedure FROM pg_trigger WHERE tgrelid='item'::regclass AND tgname='watch'")
+}

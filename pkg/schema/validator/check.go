@@ -8,7 +8,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 )
 
-func (v *validator) validateCheck(a ast.Attribute, names map[string]bool) {
+func (v *validator) validateCheck(a ast.Attribute, names, keys map[string]bool) {
 	if v.provider != "" && v.provider != "postgresql" {
 		v.addError(a.Span.Start, "@@check is only supported by postgresql")
 	}
@@ -25,6 +25,9 @@ func (v *validator) validateCheck(a ast.Attribute, names map[string]bool) {
 			if !ok || !validDatabaseName(val.Value, "postgresql") {
 				v.addError(pos, "@@check name must be a non-empty database identifier of at most 63 bytes")
 				continue
+			}
+			if keys[val.Value] {
+				v.addError(pos, fmt.Sprintf("@@check name %q conflicts with a primary or unique constraint", val.Value))
 			}
 			if names[val.Value] {
 				v.addError(pos, fmt.Sprintf("duplicate @@check name %q", val.Value))

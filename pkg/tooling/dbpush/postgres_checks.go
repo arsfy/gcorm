@@ -96,17 +96,22 @@ func probeChecks(ctx context.Context, tx *sql.Tx, table string, live map[string]
 			err = e
 		}
 	}()
-	if _, err := tx.ExecContext(ctx, "CREATE TEMP TABLE gco_check_probe (LIKE "+table+")"); err != nil {
-		return nil
+	probe, err := createProbeTable(ctx, tx, table)
+	if err != nil {
+		return err
 	}
+	ref := "pg_temp." + quotePostgresIdent(probe)
 	for name, expr := range target {
 		if _, err := tx.ExecContext(ctx, "SAVEPOINT gco_check_one"); err != nil {
 			return err
 		}
 		// A changed check may need a new column. Keep that change for review
 		// without losing the deparsed definitions of its siblings.
-		stmt := fmt.Sprintf("ALTER TABLE pg_temp.gco_check_probe ADD CONSTRAINT %s CHECK (%s)", quotePostgresIdent(name), expr)
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s)", ref, quotePostgresIdent(name), expr)
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			if probeAccessError(err) {
+				return fmt.Errorf("probe CHECK %s on %s: %w", name, table, err)
+			}
 			if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_check_one"); err != nil {
 				return err
 			}
@@ -116,7 +121,7 @@ func probeChecks(ctx context.Context, tx *sql.Tx, table string, live map[string]
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT conname,pg_catalog.pg_get_expr(conbin,conrelid)
- FROM pg_catalog.pg_constraint WHERE conrelid='pg_temp.gco_check_probe'::regclass AND contype='c'`)
+ FROM pg_catalog.pg_constraint WHERE conrelid=pg_catalog.to_regclass($1) AND contype='c'`, ref)
 	if err != nil {
 		return err
 	}

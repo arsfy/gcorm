@@ -121,9 +121,10 @@ PostgreSQL primary and unique constraints can have additional attributes
 such as `DEFERRABLE`, `NULLS NOT DISTINCT` or `INCLUDE` columns. Push
 warns when it encounters these keys. It permits unrelated changes, but
 blocks plans that would drop or replace the key, its columns or the table.
-The introspection CLI stops before writing a weaker declaration. Preserve
-the full constraint in a reviewed SQL migration. `@@unmanagedIndex` applies
-only to standalone indexes.
+The introspection CLI stops before writing a weaker declaration. The Go
+exporters return only `// ERROR` comments when a model or table reports
+`UnsupportedKeys`. Preserve the full constraint in a reviewed SQL migration.
+`@@unmanagedIndex` applies only to standalone indexes.
 
 Treat a missing-index warning as a deployment prerequisite if the application
 depends on that index. A successful Push cannot guarantee the uniqueness of
@@ -189,8 +190,9 @@ functions and native triggers are outside the managed set.
 
 ## Destructive Changes
 
-Review table or column drops, unique index rebuilds, changes to checks or
-identity modes, function drops and trigger replacements. The default safety
+Review table or column drops, new unique constraints and unique indexes
+on existing tables, index rebuilds, changes to checks or identity modes,
+function drops and trigger replacements. The default safety
 policy refuses risky changes and lists the affected objects.
 
 ```sh
@@ -258,8 +260,12 @@ PostgreSQL:
 - A plain unique index matches a `@@unique` or `@unique` declaration on the
   same columns, so an index created outside GCORM, for example one a foreign
   key depends on, is kept.
-- Index names that PostgreSQL truncated to 63 bytes match the declared name.
-  `Decimal` without `@db` (`DECIMAL(65,30)`) and declared `@db` types such as
+- Explicit index names must fit in 63 bytes. Push recognizes legacy
+  truncation of generated names when matching existing indexes.
+- Comparing checks and expression or partial indexes may require temporary
+  tables, even in a preview. If the server rejects temporary table creation,
+  the comparison stops and reports the database error.
+- `Decimal` without `@db` (`DECIMAL(65,30)`) and declared `@db` types such as
   `@db.Int`, `@db.Time`, `@db.Char(10)`, or `String @db.Uuid` push without
   repeated changes.
 - Uses `$1`, `$2`, ... placeholders in generated runtime queries.

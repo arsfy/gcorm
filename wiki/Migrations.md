@@ -146,8 +146,9 @@ Removals drop trigger bindings, dependent constraints, indexes, defaults
 and tables scheduled for removal before dropping their functions.
 Rollback restores dropped function signatures, column types and table
 schemas before reinstalling previous function bodies.
-A check that calls a new function may require an earlier migration for
-that function. Review dependencies in SQL bodies manually.
+Create a function in an earlier migration if a check, index expression,
+index predicate or `dbgenerated` default calls it. The planner checks
+these calls by function name. Review dependencies in SQL bodies manually.
 
 A changed named check drops and recreates just that constraint. Adding
 a check to existing data or rebuilding a unique index may fail on the

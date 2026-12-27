@@ -1915,3 +1915,49 @@ func TestOfflineColumnDropDuringIndexHandoff(t *testing.T) {
 		t.Fatal(cs.Err)
 	}
 }
+
+func TestUniqueReviewAndOfflineHandoff(t *testing.T) {
+	model := func() *ir.Model { return testModel("items", testField("value", "String")) }
+	for _, name := range []string{"uq_items_value", "items_value_key", "manual"} {
+		before, after := model(), model()
+		uc := &ir.UniqueConstraint{Fields: []string{"value"}}
+		if name == "manual" {
+			uc.Name = name
+		}
+		after.UniqueConstraints = []*ir.UniqueConstraint{uc}
+		cs := Diff(testSchema(before), testSchema(after))
+		if len(cs.Changes) != 1 || cs.Changes[0].Type != AddUnique || cs.Changes[0].Rollback != ReviewRequired {
+			t.Fatal(cs)
+		}
+		before.UnmanagedIndexes = []string{name}
+		cs = Diff(testSchema(before), testSchema(after))
+		if cs.Err != nil || len(cs.Changes) != 0 || !strings.Contains(strings.Join(cs.Warnings, " "), "before adoption") {
+			t.Fatal(cs)
+		}
+	}
+	after := model()
+	after.Indexes = []*ir.Index{{Name: "lower_value", IsUnique: true, Fields: []string{"value"}, Columns: []ir.IndexColumn{{Field: "value", Expression: "lower(value)"}}}}
+	if cs := Diff(testSchema(model()), testSchema(after)); len(cs.Changes) != 1 || cs.Changes[0].Rollback != ReviewRequired {
+		t.Fatal(cs)
+	}
+}
+
+func TestIndexOwnershipKeyAliasesAndUnsupportedDiagnostics(t *testing.T) {
+	before := testModel("items", testField("value", "String"))
+	before.Fields[0].IsUnique = true
+	after := testModel("items", testField("value", "String"))
+	after.UnmanagedIndexes = []string{"items_value_key"}
+	if cs := Diff(testSchema(before), testSchema(after)); cs.Err == nil || !strings.Contains(cs.Err.Error(), "unique constraint") {
+		t.Fatal(cs.Err)
+	}
+	before.Fields[0].IsUnique = false
+	before.Indexes = []*ir.Index{{Name: "manual", Unsupported: "INCLUDE columns", DependentColumns: []string{"value"}}}
+	after = testModel("items")
+	for _, want := range []string{"unrepresentable index", "cannot replace index"} {
+		cs := Diff(testSchema(before), testSchema(after))
+		if cs.Err == nil || !strings.Contains(cs.Err.Error(), want) || !strings.Contains(cs.Err.Error(), "INCLUDE columns") {
+			t.Fatal(cs.Err)
+		}
+		after.Indexes = []*ir.Index{{Name: "manual"}}
+	}
+}

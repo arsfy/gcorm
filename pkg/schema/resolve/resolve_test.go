@@ -1343,3 +1343,10 @@ func TestExprToStringSlice(t *testing.T) {
 		})
 	}
 }
+
+func TestUnmanagedIndexMissingArgument(t *testing.T) {
+	s, errs := Resolve(docSet(&ast.Document{Models: []ast.ModelDecl{{Name: "Item", Attributes: []ast.Attribute{{Name: "unmanagedIndex", IsModelLevel: true}}}}}))
+	if len(errs) == 0 || len(s.Models[0].UnmanagedIndexes) != 0 {
+		t.Fatal(s, errs)
+	}
+}

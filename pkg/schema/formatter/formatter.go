@@ -17,15 +17,6 @@ func Format(doc *ast.Document) string {
 
 	var blocks []string
 
-	// Free-floating document comments.
-	if len(doc.Comments) > 0 {
-		var lines []string
-		for _, c := range doc.Comments {
-			lines = append(lines, commentLine(c))
-		}
-		blocks = append(blocks, strings.Join(lines, "\n"))
-	}
-
 	// Datasource blocks (sorted by name).
 	datasources := make([]ast.DatasourceDecl, len(doc.Datasources))
 	copy(datasources, doc.Datasources)
@@ -64,6 +55,15 @@ func Format(doc *ast.Document) string {
 
 	for _, d := range doc.Seeds {
 		blocks = append(blocks, formatConfigBlock("seed", d.Name, d.Entries, d.Comments))
+	}
+
+	// Unattached comments at EOF must stay after the last declaration.
+	if len(doc.Comments) > 0 {
+		var lines []string
+		for _, c := range doc.Comments {
+			lines = append(lines, commentLine(c))
+		}
+		blocks = append(blocks, strings.Join(lines, "\n"))
 	}
 
 	if len(blocks) == 0 {

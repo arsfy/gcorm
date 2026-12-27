@@ -759,3 +759,39 @@ func TestIndexSQLBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestPostgresKeyAndCheckNames(t *testing.T) {
+	src := datasourceBlock("postgresql", "") + `model Item {
+ id Int @id
+ value String @unique @map("token")
+ seq Int
+ @@map("items")
+ @@unique([seq], name:"by_seq")
+`
+	for _, name := range []string{"items_pkey", "uq_items_token", "by_seq"} {
+		requireErrors(t, validateSource(t, src+`@@check(name:"`+name+`",expression:"seq>0")}`), "conflicts with a primary or unique constraint")
+	}
+	for _, kind := range []string{"index", "unique"} {
+		for _, name := range []string{strings.Repeat("a", 64), strings.Repeat("界", 22)} {
+			requireErrors(t, validateSource(t, src+"@@"+kind+`([id], name:"`+name+`")}`), "at most 63 bytes")
+		}
+	}
+	prefix := strings.Repeat("x", 63)
+	requireErrors(t, validateSource(t, src+`@@index([seq], name:"`+prefix+`a")
+ @@index([id], name:"`+prefix+`b")}`), "duplicate index name")
+	requireNoErrors(t, validateSource(t, src+`@@check(name:"ordinary",expression:"seq>0")
+ @@index([seq],name:"ordinary")}`))
+}
+
+func TestFunctionNamespaceWhitelist(t *testing.T) {
+	src := datasourceBlock("postgresql", "schemas = [\"app\", \"audit\"]\n") + `function One {
+ schema="outside"
+ name="one"
+ parameters=[]
+ language="sql"
+ returns="integer"
+ body="SELECT 1"
+}`
+	requireErrors(t, validateSource(t, src), "not listed in datasource schemas")
+	requireNoErrors(t, validateSource(t, strings.Replace(src, "outside", "audit", 1)))
+}

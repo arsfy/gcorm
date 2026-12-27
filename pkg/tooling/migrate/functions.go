@@ -92,12 +92,15 @@ func compareFunctions(cs *Changeset, before, after *ir.Schema) {
 		}
 		cs.add(c)
 	}
-	checkConstraintOrder(cs, after)
+	checkFunctionOrder(cs, after)
 }
 
-// A CHECK is installed before new functions. Refuse ambiguous ordering
+// Table expressions are installed before new functions. Refuse ambiguous ordering
 // instead of letting a same-named function in search_path satisfy the rule.
-func checkConstraintOrder(cs *Changeset, after *ir.Schema) {
+func checkFunctionOrder(cs *Changeset, after *ir.Schema) {
+	if cs.Err != nil {
+		return
+	}
 	newNames := map[string]bool{}
 	for _, c := range cs.Changes {
 		if c.Type == CreateFunction {
@@ -107,29 +110,58 @@ func checkConstraintOrder(cs *Changeset, after *ir.Schema) {
 	if len(newNames) == 0 {
 		return
 	}
-	check := func(table, name, expr string) {
+	check := func(kind, table, name, expr string) {
+		if expr == "" || cs.Err != nil {
+			return
+		}
 		var prev string
 		_ = pgsql.Scan(expr, func(t pgsql.Token) error {
+			if t.Comment {
+				return nil
+			}
 			if t.Text == "(" && newNames[prev] {
-				cs.Err = fmt.Errorf("CHECK %s.%s may call new function %s before creation; migrate the function first", table, name, prev)
+				cs.Err = fmt.Errorf("%s %s.%s may call new function %s before creation; migrate the function first", kind, table, name, prev)
+				return cs.Err
 			}
 			prev = strings.ToLower(t.Text)
-			if strings.HasPrefix(t.Text, "\"") {
-				prev = strings.ReplaceAll(strings.Trim(t.Text, "\""), "\"\"", "\"")
+			if t.Text[0] == '"' {
+				prev = strings.ReplaceAll(t.Text[1:len(t.Text)-1], `""`, `"`)
 			}
 			return nil
 		})
+	}
+	checkDefault := func(table string, f *ir.Field) {
+		if f != nil && f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "dbgenerated" && len(f.Default.FuncArgs) > 0 {
+			check("DEFAULT", table, columnName(f), dbGeneratedExpr(f.Default.FuncArgs[0]))
+		}
 	}
 	for _, c := range cs.Changes {
 		switch c.Type {
 		case CreateTable:
 			if m := findTableModel(after, c.Schema, c.Model); m != nil {
 				for _, rule := range m.Checks {
-					check(c.Model, rule.Name, rule.Expression)
+					check("CHECK", c.Model, rule.Name, rule.Expression)
+				}
+				for _, idx := range m.Indexes {
+					name := effectiveIndexName("postgresql", m, idx)
+					check("INDEX", c.Model, name, idx.Where)
+					for _, col := range idx.Columns {
+						check("INDEX", c.Model, name, col.Expression)
+					}
+				}
+				for _, f := range m.ScalarFields() {
+					checkDefault(c.Model, f)
 				}
 			}
 		case AddCheck:
-			check(c.Model, c.Field, c.NewValue)
+			check("CHECK", c.Model, c.Field, c.NewValue)
+		case AddIndex:
+			check("INDEX", c.Model, c.NewValue, c.Details["where"])
+			for _, expr := range splitIndexExpressions(c.Details["expressions"]) {
+				check("INDEX", c.Model, c.NewValue, expr)
+			}
+		case AddColumn, AlterDefault, AlterType:
+			checkDefault(c.Model, c.NewField)
 		}
 	}
 }

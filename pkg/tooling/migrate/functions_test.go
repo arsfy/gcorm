@@ -153,3 +153,29 @@ func TestPostgresMigrationFunctionDependencies(t *testing.T) {
 	p.check("42", "SELECT caller()")
 	p.check("YES", "SELECT is_identity FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='Item' AND column_name='seq'")
 }
+
+func TestFunctionOrderForIndexesAndDefaults(t *testing.T) {
+	f := &ir.Function{Name: "Score", Schema: "app", DBName: "score", Language: "sql", Returns: "integer", Body: "SELECT 1"}
+	model := func() *ir.Model { return testModel("Item", testField("id", "Int")) }
+	for _, kind := range []string{"expression", "predicate", "default"} {
+		m := model()
+		switch kind {
+		case "expression":
+			m.Indexes = []*ir.Index{{Name: "by_score", Fields: []string{"id"}, Columns: []ir.IndexColumn{{Field: "id", Expression: `"app"."score"() + id`}}}}
+		case "predicate":
+			m.Indexes = []*ir.Index{{Name: "by_score", Fields: []string{"id"}, Where: "id > app.SCORE ()"}}
+		case "default":
+			m.Fields[0].Default = &ir.DefaultValue{IsFunction: true, FuncName: "dbgenerated", FuncArgs: []string{"app.score /* note */ ()"}}
+		}
+		next := testSchema(m)
+		next.Functions = []*ir.Function{f}
+		for _, prev := range []*ir.Schema{nil, testSchema(model()), testSchema(testModel("Item"))} {
+			if cs := Diff(prev, next); cs.Err == nil || !strings.Contains(cs.Err.Error(), "new function score") {
+				t.Fatalf("%s: %v", kind, cs.Err)
+			}
+		}
+		if cs := Diff(&ir.Schema{Functions: next.Functions}, next); cs.Err != nil {
+			t.Fatal(cs.Err)
+		}
+	}
+}

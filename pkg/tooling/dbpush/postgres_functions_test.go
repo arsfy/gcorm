@@ -153,3 +153,48 @@ func TestPostgresPushFunctionAdoption(t *testing.T) {
 	refuse("definitions must match")
 	p.check("11", "SELECT inc()")
 }
+
+func TestPostgresPartitionTriggerDoesNotForceFunctionReview(t *testing.T) {
+	p := openPostgresPushDB(t)
+	p.exec("CREATE TABLE events(id int PRIMARY KEY) PARTITION BY RANGE(id)")
+	p.exec("CREATE TABLE events_default PARTITION OF events DEFAULT")
+	const source = `model Event {
+ id Int @id
+ @@map("events")
+ @@trigger(name:"watch", timing:Before, event:Insert, function:Watch)
+}
+function Watch {
+ schema="{{b}}"
+ name="watch"
+ parameters=[]
+ returns="trigger"
+ language="plpgsql"
+ body="BEGIN RETURN NEW; END;"
+}`
+	p.push(source, false)
+	p.check("1", "SELECT count(*) FROM pg_trigger WHERE tgfoid='watch()'::regprocedure AND tgparentid<>0")
+	edit := strings.Replace(source, "RETURN NEW;", "PERFORM 1; RETURN NEW;", 1)
+	if r := p.push(edit, false); r.ChangeCount != 1 {
+		t.Fatal(r)
+	}
+	p.exec("CREATE TRIGGER outside BEFORE UPDATE ON events FOR EACH ROW EXECUTE FUNCTION watch()")
+	if !p.introspect(edit).Functions[0].ExternalDependents {
+		t.Fatal("ignored an external parent trigger")
+	}
+}
+
+func TestPostgresFunctionPreservesUnsupportedReason(t *testing.T) {
+	p := openPostgresPushDB(t)
+	p.exec("CREATE FUNCTION inc(int) RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT $1+1'")
+	live := p.introspect(`function Inc {
+ schema="{{b}}"
+ name="inc"
+ parameters=[param("n","int")]
+ returns="int"
+ language="sql"
+ body="SELECT n+1"
+}`)
+	if len(live.Functions) != 1 || live.Functions[0].Unsupported != "SECURITY DEFINER" {
+		t.Fatal(live.Functions)
+	}
+}
