@@ -158,29 +158,32 @@ func TestRunGenerateFromSchemaFiles(t *testing.T) {
 	if !strings.Contains(guideText, "# Guide for Generated GCO Client") {
 		t.Fatalf("guide doc missing title: %s", guideText)
 	}
-	if !strings.Contains(guideText, "## About GCORM") || !strings.Contains(guideText, "schema-first ORM") {
+	if !strings.Contains(guideText, "schema-first ORM for Go") {
 		t.Fatalf("guide doc missing project intro: %s", guideText)
 	}
 	if !strings.Contains(guideText, "https://github.com/arsfy/gcorm/wiki") {
 		t.Fatalf("guide doc missing wiki link: %s", guideText)
 	}
-	if !strings.Contains(guideText, "## gco CLI Basics") || !strings.Contains(guideText, "gco generate") {
-		t.Fatalf("guide doc missing gco CLI basics: %s", guideText)
+	if !strings.Contains(guideText, "## CLI Basics") || !strings.Contains(guideText, "gco generate") {
+		t.Fatalf("guide doc missing CLI basics: %s", guideText)
 	}
-	if !strings.Contains(guideText, "## CRUD Builder Pattern") {
-		t.Fatalf("guide doc missing CRUD section: %s", guideText)
+	if !strings.Contains(guideText, "## Setup") || !strings.Contains(guideText, `github.com/jackc/pgx/v5/stdlib`) {
+		t.Fatalf("guide doc missing driver setup: %s", guideText)
 	}
-	if !strings.Contains(guideText, "query.User.Email") {
+	if !strings.Contains(guideText, "## CRUD") || !strings.Contains(guideText, "query.User.Email") {
 		t.Fatalf("guide doc missing model-specific query example: %s", guideText)
 	}
 	if !strings.Contains(guideText, "## Bulk Inserts") || !strings.Contains(guideText, "OnConflictDoNothing") {
 		t.Fatalf("guide doc missing bulk insert docs: %s", guideText)
 	}
-	if !strings.Contains(guideText, "## Raw SQL") || !strings.Contains(guideText, "client.Raw[model.Post]") {
+	if !strings.Contains(guideText, "## Raw SQL") || !strings.Contains(guideText, "client.Raw[model.User]") {
 		t.Fatalf("guide doc missing raw SQL docs: %s", guideText)
 	}
-	if !strings.Contains(guideText, "## Table and Column Constants") || !strings.Contains(guideText, "query.PostIdColumn") {
+	if !strings.Contains(guideText, "## Table and Column Constants") || !strings.Contains(guideText, "query.UserIdColumn") {
 		t.Fatalf("guide doc missing table/column constant docs: %s", guideText)
+	}
+	if !strings.Contains(guideText, "## Models") || !strings.Contains(guideText, "| `User` | `c.User` | `query.User` |") {
+		t.Fatalf("guide doc missing models table: %s", guideText)
 	}
 }
 
