@@ -145,6 +145,10 @@ func resolveFunction(d ast.SQLDecl) *ir.Function {
 			f.DBName = exprToString(e.Value)
 		case "language":
 			f.Language = exprToString(e.Value)
+		case "strict":
+			f.Strict = exprToBool(e.Value)
+		case "parallel":
+			f.Parallel = exprToString(e.Value)
 		case "volatility":
 			f.Volatility = exprToString(e.Value)
 		case "returns":

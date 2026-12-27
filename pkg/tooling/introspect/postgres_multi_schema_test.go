@@ -58,7 +58,15 @@ function OffsetValue {
   returns = "integer"
   language = "sql"
   volatility = Immutable
+  strict = true
+  parallel = Safe
   body = "SELECT n + 1"
+}
+model OffsetSample {
+  id Int @id
+  value Int @default(dbgenerated("%[1]s_aux.offset_value(0)"))
+  @@check(name:"valid_offset",expression:"%[1]s_aux.offset_value(value) > 0")
+  @@map("offset_sample")
 }
 function SnapshotTime {
   schema = "%[1]s"
@@ -67,6 +75,7 @@ function SnapshotTime {
   returns = "timestamptz"
   language = "sql"
   volatility = Stable
+  parallel = Restricted
   body = "SELECT current_timestamp"
 }
 `, base)...)
@@ -108,7 +117,7 @@ CREATE TRIGGER native_watch BEFORE UPDATE OF version ON source_a FOR EACH ROW EX
 				t.Fatal(err)
 			}
 			src := string(data)
-			for _, want := range []string{"volatility = Immutable", "volatility = Stable", `WARNING: index "by_version" cannot be represented`, `@@unmanagedIndex("by_version")`, `WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_active_sample"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function PutRow", "sqlFile(\"functions/put_row.sql\")", "function: AuditChange", `args: ["b_key"]`, "seed InitRevision", `sqlFile("seeds/init_revision.sql")`} {
+			for _, want := range []string{"offset_value(0)", "valid_offset", "volatility = Immutable", "volatility = Stable", "parallel = Safe", "parallel = Restricted", "strict = true", `WARNING: index "by_version" cannot be represented`, `@@unmanagedIndex("by_version")`, `WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_active_sample"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function PutRow", "sqlFile(\"functions/put_row.sql\")", "function: AuditChange", `args: ["b_key"]`, "seed InitRevision", `sqlFile("seeds/init_revision.sql")`} {
 				if !strings.Contains(src, want) {
 					t.Errorf("missing %s in export\n%s", want, src)
 				}

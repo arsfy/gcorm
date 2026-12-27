@@ -48,6 +48,17 @@ func TestCompileFunctions(t *testing.T) {
 			t.Fatalf("%s: %v", formatted, got.Errors)
 		}
 	}
+	for _, mode := range []string{"Safe", "Restricted", "Unsafe"} {
+		src := change("dependsOn", "parallel="+mode+"\n strict=true\n dependsOn")
+		doc, err := parser.Parse("test.gcorm", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := CompileFile("test.gcorm", []byte(formatter.Format(doc)))
+		if got.HasErrors() || got.Schema.Functions[0].Parallel != mode || !got.Schema.Functions[0].Strict {
+			t.Fatalf("%s: %v", src, got.Errors)
+		}
+	}
 	twoNodeCycle := `function Alpha {
  schema="aux"
  name="alpha"
@@ -79,6 +90,10 @@ function Beta {
 		{change("[]", "[First]"), "cyclic function dependency: First -> First"},
 		{twoNodeCycle, "Alpha -> Beta -> Alpha"},
 		{change("sql", "python"), "language"},
+		{change("dependsOn=[]", `strict="true"`), "function strict"},
+		{change("dependsOn=[]", "strict=false\n strict=true"), "duplicate function option strict"},
+		{change("dependsOn=[]", "parallel=Always"), "function parallel"},
+		{change("dependsOn=[]", `parallel="Safe"`), "function parallel"},
 		{change("dependsOn=[]", "volatility=Unstable"), "function volatility"},
 		{change("dependsOn=[]", `volatility="Immutable"`), "function volatility"},
 		{change("dependsOn=[]", "volatility=Immutable\n volatility=Stable"), "duplicate function option volatility"},

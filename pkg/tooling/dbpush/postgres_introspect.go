@@ -223,7 +223,19 @@ func introspectPostgresWithTarget(ctx context.Context, db sqlRunner, defaultSche
 		return nil, err
 	}
 	schema.Enums = enums
-	if err := loadPostgresColumns(ctx, db, schemas, catalog, enums, enumNames); err != nil {
+	if err := loadPostgresFunctions(ctx, db, catalog, schema, target); err != nil {
+		return nil, err
+	}
+	functions := map[string]bool{}
+	for _, f := range schema.Functions {
+		functions[f.DBName] = true
+	}
+	if target != nil {
+		for _, f := range target.Functions {
+			functions[f.DBName] = true
+		}
+	}
+	if err := loadPostgresColumns(ctx, db, schemas, catalog, enums, enumNames, functions); err != nil {
 		return nil, err
 	}
 	if err := loadPostgresKeyConstraints(ctx, db, schemas, catalog); err != nil {
@@ -236,9 +248,6 @@ func introspectPostgresWithTarget(ctx context.Context, db sqlRunner, defaultSche
 		return nil, err
 	}
 	if err := loadPostgresForeignKeys(ctx, db, schemas, catalog); err != nil {
-		return nil, err
-	}
-	if err := loadPostgresFunctions(ctx, db, catalog, schema, target); err != nil {
 		return nil, err
 	}
 	if err := loadPostgresTriggers(ctx, db, schemas, catalog, schema); err != nil {
@@ -372,7 +381,7 @@ ORDER BY typ.typname, enum.enumsortorder`, schemaName)
 // loadPostgresColumns reads columns from pg_attribute, which unlike
 // information_schema is not filtered by column privileges. data_type and
 // udt_name follow information_schema.columns conventions.
-func loadPostgresColumns(ctx context.Context, db sqlRunner, schemas []string, catalog *postgresCatalog, enums []*ir.Enum, enumNames map[string]string) error {
+func loadPostgresColumns(ctx context.Context, db sqlRunner, schemas []string, catalog *postgresCatalog, enums []*ir.Enum, enumNames map[string]string, functions map[string]bool) error {
 	rows, err := db.QueryContext(ctx, `
 SELECT n.nspname, c.relname, a.attname, NOT a.attnotnull,
        CASE WHEN t.typcategory = 'A' THEN 'ARRAY' WHEN t.typtype = 'e' THEN 'USER-DEFINED' ELSE format_type(a.atttypid, NULL) END,
@@ -397,6 +406,7 @@ ORDER BY n.nspname, c.relname, a.attnum`, postgresTextArray(schemas))
 	}
 	defer rows.Close()
 
+	var probes []defaultProbe
 	for rows.Next() {
 		var schemaName, tableName, columnName, dataType, udtName, udtSchema, identity, generated, formattedType string
 		var nullable bool
@@ -431,7 +441,24 @@ ORDER BY n.nspname, c.relname, a.attnum`, postgresTextArray(schemas))
 		if targetModel := catalog.target(schemaName, tableName); targetModel != nil {
 			targetField = findTargetFieldByColumn(targetModel, columnName)
 		}
-		adoptDbGeneratedDefault(field, targetField)
+		// A managed function default is executable SQL, even when the driver
+		// would otherwise interpret its deparsed form as a literal.
+		actual := strings.TrimSpace(columnDefault.String)
+		var desired string
+		if targetField != nil && targetField.Default != nil && targetField.Default.FuncName == "dbgenerated" && len(targetField.Default.FuncArgs) == 1 {
+			desired = targetField.Default.FuncArgs[0]
+		}
+		switch {
+		case field.IsGenerated || field.Default == nil:
+		case pgsql.CalledName(actual, functions) != "":
+			field.Default = &ir.DefaultValue{IsFunction: true, FuncName: "dbgenerated", FuncArgs: []string{actual}}
+			if desired != "" && desired != actual {
+				table := quotePostgresIdent(schemaName) + "." + quotePostgresIdent(tableName)
+				probes = append(probes, defaultProbe{table, field, targetField, actual, desired})
+			}
+		case pgsql.CalledName(desired, functions) == "":
+			adoptDbGeneratedDefault(field, targetField)
+		}
 		columnEnums := enumNames
 		if udtSchema != catalog.defaultSchema {
 			columnEnums = nil
@@ -442,7 +469,15 @@ ORDER BY n.nspname, c.relname, a.attnum`, postgresTextArray(schemas))
 		}
 		model.Fields = append(model.Fields, field)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, p := range probes {
+		if err := p.compare(ctx, db); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func applyPostgresColumnType(field *ir.Field, dataType, udtName, formattedType string, targetField *ir.Field, enumNames map[string]string) {
@@ -1085,4 +1120,56 @@ func adoptDbGeneratedDefault(field, target *ir.Field) {
 	clone := *target.Default
 	clone.FuncArgs = append([]string(nil), target.Default.FuncArgs...)
 	field.Default = &clone
+}
+
+// defaultProbe compares defaults using PostgreSQL's deparser so casts and
+// schema qualification do not cause repeated ALTER DEFAULT statements.
+type defaultProbe struct {
+	table           string
+	field, target   *ir.Field
+	actual, desired string
+}
+
+func (p defaultProbe) compare(ctx context.Context, db sqlRunner) (err error) {
+	tx, ok := db.(*sql.Tx)
+	if !ok {
+		return fmt.Errorf("function default comparison requires a transaction")
+	}
+	if _, err = tx.ExecContext(ctx, "SAVEPOINT gco_default_probe"); err != nil {
+		return err
+	}
+	defer func() {
+		if _, e := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_default_probe"); e != nil && err == nil {
+			err = e
+		}
+		if _, e := tx.ExecContext(ctx, "RELEASE SAVEPOINT gco_default_probe"); e != nil && err == nil {
+			err = e
+		}
+	}()
+	name, err := createProbeTable(ctx, tx, p.table)
+	if err != nil {
+		return err
+	}
+	ref := "pg_temp." + quotePostgresIdent(name)
+	// Prepare exactly one statement. A missing function or changed column
+	// type leaves the real ALTER DEFAULT in the plan.
+	stmt, err := tx.PrepareContext(ctx, "ALTER TABLE "+ref+" ALTER COLUMN "+quotePostgresIdent(p.field.DBName)+" SET DEFAULT "+p.desired)
+	if err == nil {
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx)
+	}
+	if err != nil {
+		if probeAccessError(err) {
+			return fmt.Errorf("probe default on %s.%s: %w", p.table, p.field.DBName, err)
+		}
+		return nil
+	}
+	var expr string
+	if err := tx.QueryRowContext(ctx, "SELECT pg_catalog.pg_get_expr(adbin,adrelid) FROM pg_catalog.pg_attrdef WHERE adrelid=pg_catalog.to_regclass($1)", ref).Scan(&expr); err != nil {
+		return err
+	}
+	if expr == p.actual {
+		adoptDbGeneratedDefault(p.field, p.target)
+	}
+	return nil
 }

@@ -108,10 +108,10 @@ Declare `@@unmanagedIndex("by_total")` on the model to delegate ownership:
    structural changes.
 5. **Retire legacy DDL scripts** only after cutover is verified.
 
-Unsupported objects (e.g., `SECURITY DEFINER`, `STRICT`, `PARALLEL SAFE`,
-non-default `COST`, custom `SET`, extension members, or mismatched
-bodies/volatility) cannot be adopted and stay external. Overloaded functions
-with different input types are distinct objects.
+Adoption requires matching signatures, bodies, volatility, NULL handling, and
+parallel safety. Overloads with different input types are distinct objects;
+extension members and functions with `SECURITY DEFINER`, non-default `COST`,
+or custom `SET` remain external.
 
 ### Reverse export
 
@@ -152,8 +152,10 @@ gco db push --schema review --dry-run
   `@default(autoincrement())` matches both `ALWAYS` and `BY DEFAULT`; plain
   unique indexes match `@@unique`/`@unique`; explicit index names must fit
   within 63 bytes (legacy truncated generated names are still matched).
-- **Expression probes:** comparing checks and partial/expression indexes may
-  use temporary tables inside rolled-back savepoints; permission/read-only
+- **Expression probes:** when either side of a `dbgenerated()` default calls
+  a managed function, Push compares the actual expression and can update an
+  existing default. Comparing defaults, checks, and partial/expression indexes
+  may use temporary tables inside rolled-back savepoints; permission/read-only
   errors fail the push instead of planning false rebuilds.
 
 ### MySQL

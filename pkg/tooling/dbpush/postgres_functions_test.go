@@ -129,10 +129,10 @@ func TestPostgresPushFunctionAdoption(t *testing.T) {
 	opts.AdoptFunctions = []string{"AddOne"}
 	p.exec("ALTER FUNCTION inc(int) IMMUTABLE")
 	refuse("definitions must match")
-	p.exec("ALTER FUNCTION inc(int) STRICT")
-	refuse("unsupported execution attributes")
+	p.exec("ALTER FUNCTION inc(int) VOLATILE STRICT")
+	refuse("definitions must match")
 	p.exec("ALTER FUNCTION inc(int) CALLED ON NULL INPUT PARALLEL SAFE")
-	refuse("unsupported execution attributes")
+	refuse("definitions must match")
 	p.exec("ALTER FUNCTION inc(int) PARALLEL UNSAFE VOLATILE")
 	opts.DryRun = true
 	result, err := Push(t.Context(), p.db, opts)
@@ -245,7 +245,7 @@ func TestPostgresPushFunctionVolatility(t *testing.T) {
 	p.check("i", query)
 	p.requireNoop(table + fn)
 	p.exec(`INSERT INTO "Item" VALUES (10), (11)`)
-	for _, changed := range []string{strings.Replace(fn, "+ 1", "+ 2", 1), strings.Replace(fn, "Immutable", "Stable", 1)} {
+	for _, changed := range []string{strings.Replace(fn, "volatility=Immutable", "volatility=Immutable\n strict=true", 1), strings.Replace(fn, "+ 1", "+ 2", 1), strings.Replace(fn, "Immutable", "Stable", 1)} {
 		opts = Options{DatabaseURL: p.dsn, SchemaFS: triggerFS(p.content(table + changed)), AllowDestructive: true}
 		if _, err := Push(t.Context(), p.db, opts); err == nil || !strings.Contains(err.Error(), "dependent index") {
 			t.Fatalf("expected index dependency error, got %v", err)
@@ -254,4 +254,95 @@ func TestPostgresPushFunctionVolatility(t *testing.T) {
 		p.check("11", "SELECT normalize_key(10)")
 	}
 	p.requireNoop(table + fn)
+}
+
+func TestPostgresPushFunctionExecutionOptions(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const src = `function Zero {
+ schema="{{b}}"
+ name="zero_if_null"
+ parameters=[param("n","integer")]
+ returns="integer"
+ language="sql"
+ strict=true
+ parallel=Safe
+ volatility=Immutable
+ body="SELECT coalesce(n, 0)"
+ }`
+	p.exec("CREATE FUNCTION zero_if_null(n integer) RETURNS integer LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT coalesce(n, 0)'")
+	opts := Options{DatabaseURL: p.dsn, SchemaFS: triggerFS(p.content(src)), AdoptFunctions: []string{"Zero"}}
+	if r, err := Push(t.Context(), p.db, opts); err != nil || len(r.AppliedAdoptions) != 1 {
+		t.Fatal(r, err)
+	}
+	p.requireNoop(src)
+	p.check("true", "SELECT zero_if_null(NULL) IS NULL")
+	edited := strings.NewReplacer("strict=true", "strict=false", "parallel=Safe", "parallel=Restricted").Replace(src)
+	p.push(edited, false)
+	p.requireNoop(edited)
+	p.check("0", "SELECT zero_if_null(NULL)")
+	p.check("r", "SELECT proparallel FROM pg_proc WHERE oid='zero_if_null(integer)'::regprocedure")
+	defaults := strings.Replace(src, "strict=true\n parallel=Safe", "", 1)
+	p.push(defaults, false)
+	p.requireNoop(defaults)
+	p.check("u", "SELECT proparallel FROM pg_proc WHERE oid='zero_if_null(integer)'::regprocedure")
+}
+
+func TestPostgresPushFunctionTableExpressions(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const fn = `
+function Adjust {
+ schema="{{b}}"
+ name="adjust"
+ parameters=[param("n","integer")]
+ returns="integer"
+ language="sql"
+ strict=true
+ parallel=Safe
+ volatility=Immutable
+ body="SELECT n + 1"
+}
+`
+	const base = `model Item {
+ id Int @id
+ score Int @default(1)
+ @@map("items")
+ }`
+	const target = `model Item {
+ id Int @id
+ score Int @default(dbgenerated("{{b}}.adjust(4)"))
+ extra Int @default(dbgenerated("{{b}}.adjust(7)"))
+ @@check(name:"positive",expression:"{{b}}.adjust(score) > 1")
+ @@index([extra],name:"by_extra")
+ @@map("items")
+ }` + fn
+	p.push(base, false)
+	p.exec("INSERT INTO items(id) VALUES(1)")
+	// Failed CHECK validation must undo the new function, column and defaults.
+	bad := strings.Replace(target, "adjust(score) > 1", "adjust(score) > 10", 1)
+	_, err := Push(t.Context(), p.db, Options{DatabaseURL: p.dsn, SchemaFS: triggerFS(p.content(bad)), AllowDestructive: true})
+	requirePGError(t, err, "23514", "positive")
+	p.check("true", "SELECT to_regprocedure('adjust(integer)') IS NULL")
+	p.requireNoop(base)
+	p.push(target, true)
+	p.requireNoop(target)
+	p.check("1:8", "SELECT score || ':' || extra FROM items WHERE id=1")
+	p.exec("INSERT INTO items(id) VALUES(2)")
+	p.check("5", "SELECT score FROM items WHERE id=2")
+	_, err = p.db.Exec("INSERT INTO items(id,score) VALUES(3,0)")
+	requirePGError(t, err, "23514", "positive")
+	edited := strings.Replace(target, "adjust(4)", "adjust(5)", 1)
+	p.push(edited, true)
+	p.requireNoop(edited)
+	p.exec("INSERT INTO items(id) VALUES(4)")
+	p.check("6", "SELECT score FROM items WHERE id=4")
+	// Both expressions must release the old function before it is dropped.
+	switched := strings.ReplaceAll(edited, "adjust", "increment_value")
+	p.push(switched, true)
+	p.requireNoop(switched)
+	p.check("true", "SELECT to_regprocedure('adjust(integer)') IS NULL")
+	p.exec("INSERT INTO items(id) VALUES(5)")
+	p.check("6:8", "SELECT score || ':' || extra FROM items WHERE id=5")
+	p.push(base, true)
+	p.requireNoop(base)
+	p.check("true", "SELECT to_regprocedure('increment_value(integer)') IS NULL")
 }

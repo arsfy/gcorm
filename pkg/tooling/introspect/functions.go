@@ -81,12 +81,18 @@ func GenerateProject(provider, dbSchema string, schema, prior *ir.Schema) string
 		if prev := original[f.Key()]; prev != nil && prev.Source != "" && strings.TrimSpace(prev.Body) == strings.TrimSpace(f.Body) {
 			body = "sqlFile(" + quote(prev.Source) + ")"
 		}
-		var volatility string
+		var attributes string
 		if v := f.EffectiveVolatility(); v != "Volatile" {
-			volatility = "  volatility = " + v + "\n"
+			attributes = "  volatility = " + v + "\n"
+		}
+		if f.Strict {
+			attributes += "  strict = true\n"
+		}
+		if v := f.EffectiveParallel(); v != "Unsafe" {
+			attributes += "  parallel = " + v + "\n"
 		}
 		fmt.Fprintf(&b, "\nfunction %s {\n  schema = %s\n  name = %s\n  parameters = [%s]\n  returns = %s\n  language = %s\n%s  body = %s\n  dependsOn = [%s]\n}\n",
-			f.Name, quote(f.Schema), quote(f.DBName), strings.Join(params, ", "), quote(f.Returns), quote(f.Language), volatility, body, dependencies(f.Name, f.DependsOn))
+			f.Name, quote(f.Schema), quote(f.DBName), strings.Join(params, ", "), quote(f.Returns), quote(f.Language), attributes, body, dependencies(f.Name, f.DependsOn))
 	}
 	if prior != nil {
 		for _, seed := range prior.Seeds {

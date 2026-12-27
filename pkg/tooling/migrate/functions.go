@@ -12,7 +12,8 @@ import (
 // SameFunctionDefinition compares executable definitions, ignoring only
 // leading/trailing whitespace. Whitespace inside SQL strings is significant.
 func SameFunctionDefinition(a, b *ir.Function) bool {
-	return a.Key() == b.Key() && a.Returns == b.Returns && a.Language == b.Language && a.EffectiveVolatility() == b.EffectiveVolatility() &&
+	return a.Key() == b.Key() && a.Returns == b.Returns && a.Language == b.Language &&
+		a.Strict == b.Strict && a.EffectiveParallel() == b.EffectiveParallel() && a.EffectiveVolatility() == b.EffectiveVolatility() &&
 		slices.Equal(a.Parameters, b.Parameters) && strings.TrimSpace(a.Body) == strings.TrimSpace(b.Body)
 }
 
@@ -71,6 +72,10 @@ func compareFunctions(cs *Changeset, before, after *ir.Schema) {
 			cs.Err = fmt.Errorf("unsupported volatility %q for function %s", f.Volatility, f.Name)
 			return
 		}
+		if _, ok := functionParallelModes[f.EffectiveParallel()]; !ok {
+			cs.Err = fmt.Errorf("unsupported parallel safety %q for function %s", f.Parallel, f.Name)
+			return
+		}
 		prev := old[f.Key()]
 		c := Change{Schema: f.Schema, Model: f.DBName + "(" + f.InputTypes() + ")", OldFunction: prev, NewFunction: f, Rollback: SafeRollback}
 		switch {
@@ -100,8 +105,8 @@ func compareFunctions(cs *Changeset, before, after *ir.Schema) {
 	checkFunctionOrder(cs, after)
 }
 
-// Table defaults and checks precede new functions. Index expressions and
-// predicates can instead be installed separately after immutable functions.
+// Build tables before their functions, then install the expressions that call
+// those functions. Keep ADD COLUMN ... DEFAULT intact for PostgreSQL backfill.
 func checkFunctionOrder(cs *Changeset, after *ir.Schema) {
 	if cs.Err != nil {
 		return
@@ -119,73 +124,141 @@ func checkFunctionOrder(cs *Changeset, after *ir.Schema) {
 	if len(affected) == 0 {
 		return
 	}
-	// A changed helper can alter the result of an unchanged indexed caller.
-	immutable := map[string]bool{}
+	// A changed helper can alter the result of an unchanged caller.
+	names, immutable := map[string]bool{}, map[string]bool{}
 	for _, f := range functionOrder(after.Functions) {
 		if affected[f.Name] || slices.ContainsFunc(f.DependsOn, func(dep string) bool { return affected[dep] }) {
 			affected[f.Name] = true
+			names[f.DBName] = true
 			if f.EffectiveVolatility() == "Immutable" {
 				immutable[f.DBName] = true
+				delete(newNames, f.DBName)
 			}
 		}
 	}
-	check := func(c Change, kind, name, expr string) {
-		if expr == "" || cs.Err != nil {
-			return
-		}
-		var prev string
-		_ = pgsql.Scan(expr, func(t pgsql.Token) error {
-			if t.Comment {
-				return nil
-			}
-			if t.Text == "(" && kind == "INDEX" && immutable[prev] {
-				if cs.functionIndexes == nil {
-					cs.functionIndexes = make(map[[2]string]bool)
-				}
-				cs.functionIndexes[[2]string{c.Schema, name}] = true
-			} else if t.Text == "(" && newNames[prev] {
-				cs.Err = fmt.Errorf("%s %s.%s may call new function %s before creation; migrate the function first", kind, c.Model, name, prev)
-				return cs.Err
-			}
-			prev = strings.ToLower(t.Text)
-			if t.Text[0] == '"' {
-				prev = strings.ReplaceAll(t.Text[1:len(t.Text)-1], `""`, `"`)
-			}
-			return nil
-		})
-	}
-	checkDefault := func(c Change, f *ir.Field) {
-		if f != nil && f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "dbgenerated" && len(f.Default.FuncArgs) > 0 {
-			check(c, "DEFAULT", columnName(f), dbGeneratedExpr(f.Default.FuncArgs[0]))
-		}
-	}
-	for _, c := range cs.Changes {
+	calls := functionCalls{affected: names, immutable: immutable, newNonImmutable: newNames}
+	lateColumns := map[string]bool{}
+	for i := range cs.Changes {
+		c := &cs.Changes[i]
 		switch c.Type {
 		case CreateTable:
 			if m := findTableModel(after, c.Schema, c.Model); m != nil {
-				for _, rule := range m.Checks {
-					check(c, "CHECK", rule.Name, rule.Expression)
-				}
-				for _, idx := range m.Indexes {
-					name := effectiveIndexName("postgresql", m, idx)
-					check(c, "INDEX", name, idx.Where)
-					for _, col := range idx.Columns {
-						check(c, "INDEX", name, col.Expression)
-					}
-				}
-				for _, f := range m.ScalarFields() {
-					checkDefault(c, f)
-				}
+				c.createModel = calls.initialTable(cs, *c, m)
 			}
 		case AddCheck:
-			check(c, "CHECK", c.Field, c.NewValue)
+			c.afterFunctions = pgsql.CalledName(c.NewValue, names) != ""
 		case AddIndex:
-			check(c, "INDEX", c.NewValue, c.Details["where"])
+			c.afterFunctions = calls.index(cs, *c, c.NewValue, c.Details["where"])
 			for _, expr := range splitIndexExpressions(c.Details["expressions"]) {
-				check(c, "INDEX", c.NewValue, expr)
+				c.afterFunctions = calls.index(cs, *c, c.NewValue, expr) || c.afterFunctions
 			}
-		case AddColumn, AlterDefault, AlterType:
-			checkDefault(c, c.NewField)
+		case AddColumn:
+			if calls.columnDefault(cs, *c, c.NewField) {
+				c.afterFunctions = true
+				lateColumns[tableKey(c.Schema, c.Model)] = true
+			}
+		case AlterDefault, AlterType:
+			if !calls.columnDefault(cs, *c, c.NewField) {
+				continue
+			}
+			if c.Type == AlterType && isAutoIncrementDefault(fieldDefaultSignature(c.OldField)) ||
+				c.Type == AlterDefault && postgresAlterTypeSetsDefault(cs, *c) {
+				continue
+			}
+			// Remove the old default before dropping its function or casting
+			// the column. Restore it on rollback after the old function exists.
+			if c.Type == AlterDefault && c.OldValue == "" {
+				c.afterFunctions = true
+				continue
+			}
+			cs.deferDefault(*c, c.NewField)
+			c.splitDefault = true
 		}
 	}
+	if len(lateColumns) > 0 {
+		for i := range cs.Changes {
+			c := &cs.Changes[i]
+			switch c.Type {
+			case AddFK:
+				// Either end of a foreign key may use a newly added column.
+				c.afterFunctions = true
+			case AddCheck, AddIndex, AddUnique, ChangePK:
+				if lateColumns[tableKey(c.Schema, c.Model)] && !(c.Type == ChangePK && c.NewValue == "") {
+					c.afterFunctions = true
+				}
+			}
+		}
+	}
+}
+
+type functionCalls struct {
+	affected, immutable, newNonImmutable map[string]bool
+}
+
+func (calls functionCalls) index(cs *Changeset, c Change, name, expr string) bool {
+	if fn := pgsql.CalledName(expr, calls.newNonImmutable); fn != "" {
+		cs.Err = fmt.Errorf("INDEX %s.%s may call new function %s which is not declared Immutable", c.Model, name, fn)
+	}
+	return pgsql.CalledName(expr, calls.immutable) != ""
+}
+
+func (calls functionCalls) columnDefault(cs *Changeset, c Change, f *ir.Field) bool {
+	if f == nil || f.Default == nil || !f.Default.IsFunction || f.Default.FuncName != "dbgenerated" || len(f.Default.FuncArgs) == 0 {
+		return false
+	}
+	if pgsql.CalledName(dbGeneratedExpr(f.Default.FuncArgs[0]), calls.affected) == "" {
+		return false
+	}
+	if f.IsGenerated {
+		cs.Err = fmt.Errorf("generated column %s.%s requires its function in an earlier migration", c.Model, columnName(f))
+		return false
+	}
+	return true
+}
+
+// Work on a copy. Snapshots and subsequent diff operations need the full model.
+func (calls functionCalls) initialTable(cs *Changeset, c Change, m *ir.Model) *ir.Model {
+	initial := *m
+	initial.Fields = slices.Clone(m.Fields)
+	for j, f := range m.Fields {
+		if calls.columnDefault(cs, c, f) {
+			initial.Fields[j] = withoutDefault(f)
+			cs.deferDefault(c, f)
+		}
+	}
+	initial.Checks = nil
+	for _, rule := range m.Checks {
+		if pgsql.CalledName(rule.Expression, calls.affected) == "" {
+			initial.Checks = append(initial.Checks, rule)
+			continue
+		}
+		cs.functionExtras = append(cs.functionExtras, Change{Type: AddCheck, Schema: c.Schema, Model: c.Model,
+			Field: rule.Name, NewValue: rule.Expression, Rollback: SafeRollback})
+	}
+	initial.Indexes = nil
+	for _, idx := range m.Indexes {
+		name := effectiveIndexName("postgresql", m, idx)
+		deferIndex := calls.index(cs, c, name, idx.Where)
+		for _, col := range idx.Columns {
+			deferIndex = calls.index(cs, c, name, col.Expression) || deferIndex
+		}
+		if !deferIndex {
+			initial.Indexes = append(initial.Indexes, idx)
+			continue
+		}
+		cs.functionExtras = append(cs.functionExtras, Change{Type: AddIndex, Schema: c.Schema, Model: c.Model,
+			NewValue: name, Details: indexDetails(normalizedIndex("postgresql", m, idx)), Rollback: SafeRollback})
+	}
+	return &initial
+}
+
+func withoutDefault(f *ir.Field) *ir.Field {
+	clone := *f
+	clone.Default, clone.IsUpdatedAt = nil, false
+	return &clone
+}
+
+func (cs *Changeset) deferDefault(c Change, f *ir.Field) {
+	cs.functionExtras = append(cs.functionExtras, Change{Type: AlterDefault, Schema: c.Schema, Model: c.Model, Field: columnName(f),
+		NewField: f, NewValue: fieldDefaultSignature(f), afterFunctions: true, Rollback: SafeRollback})
 }

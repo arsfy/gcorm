@@ -112,6 +112,15 @@ func (v *validator) validateFunction(d ast.SQLDecl) string {
 			if !ok || language != "sql" && language != "plpgsql" {
 				v.addError(pos, "function language must be sql or plpgsql")
 			}
+		case "strict":
+			if _, ok := e.Value.(ast.BooleanLiteral); !ok {
+				v.addError(pos, "function strict must be true or false")
+			}
+		case "parallel":
+			id, ok := e.Value.(ast.Identifier)
+			if !ok || id.Name != "Safe" && id.Name != "Restricted" && id.Name != "Unsafe" {
+				v.addError(pos, "function parallel must be Safe, Restricted or Unsafe")
+			}
 		case "volatility":
 			id, ok := e.Value.(ast.Identifier)
 			if !ok || id.Name != "Immutable" && id.Name != "Stable" && id.Name != "Volatile" {

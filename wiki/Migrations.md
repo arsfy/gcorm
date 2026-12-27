@@ -100,34 +100,42 @@ then mark `--applied` (if complete) or `--rolled-back` (once safe to retry).
 
 ### PostgreSQL objects and ordering
 
-- **Creation order:** schemas -> tables -> keys, indexes, checks -> functions
-  (topological `dependsOn` order) -> triggers -> seeds.
+- **Creation order:** schemas -> tables -> functions (topological `dependsOn`
+  order) -> expressions calling those functions (defaults, checks, indexes) ->
+  triggers -> seeds.
 - **Drop order:** trigger bindings -> dependent constraints, indexes, defaults,
   and dropped tables -> dropped functions -> dropped enums.
 - **Rollback order:** recreates dropped functions, column types, and table
   schemas before reinstalling replaced function bodies.
-- **Cross-dependencies:** index expressions and partial index predicates can
-  call a new `volatility = Immutable` function in the same migration (GCORM
-  builds those indexes after the function and drops them first on rollback).
-  For `CHECK` constraints or `dbgenerated` defaults, create the function in an
-  earlier migration.
+- **Cross-dependencies:** index expressions, partial index predicates, `CHECK`
+  constraints, and `dbgenerated` defaults can call a new function in the same
+  migration (index expressions/predicates require `volatility = Immutable`;
+  GCORM builds function-dependent defaults, constraints, and indexes after the
+  function and drops those indexes first on rollback). On existing tables,
+  `ADD COLUMN ... DEFAULT` stays combined so PostgreSQL backfills existing
+  rows—any function used in that backfill must work before the new column
+  exists.
 - **Changing indexed functions:** explicitly drop and recreate affected indexes
-  before altering a function they call (e.g., rename the indexes in the same
-  migration to schedule a rebuild, or remove and recreate them across separate
-  migrations). Deployment guards check live index dependencies and registered
-  `dependsOn` chains—undeclared SQL body calls require manual review, and dry
-  runs only print the guard.
+  before changing the body, volatility, or strictness of a function they call
+  (e.g., rename the indexes in the same migration to schedule a rebuild, or
+  remove and recreate them across separate migrations). Deployment guards check
+  live index dependencies and registered `dependsOn` chains—undeclared SQL body
+  calls require manual review, and dry runs only print the guard.
 - **Checks & ownership:** modifying a `@@check` drops and recreates only that
-  constraint. Adding checks or unique indexes to populated tables may fail on
-  violating rows and lock writes. Generated migrations sync external index
-  handoffs to `__gco_unmanaged_indexes` (same registry as
+  constraint (a function change alone does not revalidate an unchanged `CHECK`
+  against existing rows—recreate the check if results may change). Adding
+  checks or unique indexes to populated tables may fail on violating rows and
+  lock writes. Generated migrations sync external index handoffs to
+  `__gco_unmanaged_indexes` (same registry as
   [DB Push](DB-Push.md#external-index-ownership)); rollbacks reverse the handoff
   and keep protection on new tables left for review.
-- **Functions:** body or volatility changes emit `CREATE OR REPLACE FUNCTION`.
-  Return type or parameter-name changes require an explicit migration; input
-  type changes emit drop + create. Deployment guards verify registration, OID,
-  expected volatility, and supported attributes before replacing or dropping,
-  and never add `CASCADE`.
+- **Functions:** body, volatility, or strictness changes emit
+  `CREATE OR REPLACE FUNCTION`; parallel-safety-only changes emit
+  `ALTER FUNCTION ... PARALLEL` and preserve existing indexes. Return type or
+  parameter-name changes require an explicit migration; input type changes emit
+  drop + create. Deployment guards verify registration, OID, expected
+  volatility, strictness, and parallel safety before replacing or dropping, and
+  never add `CASCADE`.
 - **Existing databases:** follow
   [Adopting an existing PostgreSQL project](DB-Push.md#adopting-an-existing-postgresql-project)
   rather than deploying an empty-database baseline over live tables.

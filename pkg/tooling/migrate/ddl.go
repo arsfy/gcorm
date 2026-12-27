@@ -262,7 +262,7 @@ func (g DDLGenerator) GenerateDown(cs *Changeset) string {
 	}
 	// PostgreSQL validates SQL bodies at creation. Restore old signatures,
 	// column types and table namespaces before replacing callers.
-	var replacements, indexes, triggers []Change
+	var replacements, expressions, triggers []Change
 	writeChange := func(c Change) {
 		sql := g.changeToDown(c, cs)
 		if sql != "" {
@@ -276,16 +276,16 @@ func (g DDLGenerator) GenerateDown(cs *Changeset) string {
 		switch c.Type {
 		case ReplaceFunction:
 			replacements = append(replacements, c)
-		case DropIndex:
-			// Restore old indexed values only after restoring the function bodies.
-			if len(replacements) > 0 && (detailsHaveExpressions(c.Details) || c.Details["where"] != "") {
+		case DropIndex, DropCheck:
+			// Restore checks and indexed values after the old function bodies.
+			if len(replacements) > 0 && (c.Type == DropCheck || detailsHaveExpressions(c.Details) || c.Details["where"] != "") {
 				for _, move := range cs.Changes {
 					if move.Type == SetTableSchema && move.Model == c.Model && move.NewValue == c.Schema {
 						c.Schema = move.OldValue
 						break
 					}
 				}
-				indexes = append(indexes, c)
+				expressions = append(expressions, c)
 			} else {
 				writeChange(c)
 			}
@@ -296,7 +296,7 @@ func (g DDLGenerator) GenerateDown(cs *Changeset) string {
 		}
 	}
 	slices.Reverse(replacements)
-	for _, c := range append(append(replacements, indexes...), triggers...) {
+	for _, c := range append(append(replacements, expressions...), triggers...) {
 		writeChange(c)
 	}
 	for _, step := range g.indexOwnershipSteps(cs, true) {
@@ -422,7 +422,10 @@ func (g DDLGenerator) mysqlRefreshEnumColumnsFrom(schema *ir.Schema, enumName st
 }
 
 func (g DDLGenerator) createTableSQL(c Change, cs *Changeset) string {
-	model := findTableModel(cs.New, c.Schema, c.Model)
+	model := c.createModel
+	if model == nil {
+		model = findTableModel(cs.New, c.Schema, c.Model)
+	}
 	if model == nil {
 		return fmt.Sprintf("-- CreateTable %s: model not found in target schema", c.Model)
 	}
@@ -431,9 +434,6 @@ func (g DDLGenerator) createTableSQL(c Change, cs *Changeset) string {
 	b.WriteString(g.createTableDefinitionSQL(model, model.Schema, model.TableName(), cs.New))
 	for _, idx := range model.Indexes {
 		name := effectiveIndexName(g.Dialect, model, idx)
-		if cs.functionIndexes[[2]string{c.Schema, name}] {
-			continue
-		}
 		unique := ""
 		if idx.IsUnique {
 			unique = "UNIQUE "
@@ -555,7 +555,7 @@ func (g DDLGenerator) postgresAlterTypeSQL(tbl, col, newType string, c Change) s
 // default after converting the column in both migration directions. Identity
 // transitions stay separate AlterDefault statements.
 func postgresAlterTypeSetsDefault(cs *Changeset, c Change) bool {
-	if cs == nil || isAutoIncrementDefault(c.OldValue) || isAutoIncrementDefault(c.NewValue) {
+	if cs == nil || c.afterFunctions || isAutoIncrementDefault(c.OldValue) || isAutoIncrementDefault(c.NewValue) {
 		return false
 	}
 	for _, other := range cs.Changes {
@@ -1102,9 +1102,23 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	createTables := make([]Change, 0)
 	addFKs := make([]Change, 0)
 	dropTables := make([]Change, 0)
-	var dropTriggers, addTriggers, schemaMoves, dropFunctions, functions, functionIndexes []Change
+	var dropTriggers, addTriggers, schemaMoves, dropFunctions, functions, late, lateFKs []Change
 
 	for _, c := range cs.Changes {
+		if c.afterFunctions {
+			if c.Type == AddFK {
+				lateFKs = append(lateFKs, c)
+			} else {
+				late = append(late, c)
+			}
+			continue
+		}
+		if c.splitDefault {
+			c.NewField = withoutDefault(c.NewField)
+			if c.Type == AlterDefault {
+				c.NewValue = ""
+			}
+		}
 		switch c.Type {
 		case SetTableSchema:
 			schemaMoves = append(schemaMoves, c)
@@ -1125,22 +1139,6 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 			dropFKs = append(dropFKs, c)
 		case CreateTable:
 			createTables = append(createTables, c)
-			if len(cs.functionIndexes) > 0 {
-				m := findTableModel(cs.New, c.Schema, c.Model)
-				for _, idx := range m.Indexes {
-					name := effectiveIndexName(g.Dialect, m, idx)
-					if cs.functionIndexes[[2]string{c.Schema, name}] {
-						functionIndexes = append(functionIndexes, Change{Type: AddIndex, Schema: c.Schema, Model: c.Model,
-							NewValue: name, Details: indexDetails(normalizedIndex(g.Dialect, m, idx)), Rollback: SafeRollback})
-					}
-				}
-			}
-		case AddIndex:
-			if cs.functionIndexes[[2]string{c.Schema, c.NewValue}] {
-				functionIndexes = append(functionIndexes, c)
-			} else {
-				others = append(others, c)
-			}
 		case AddFK:
 			addFKs = append(addFKs, c)
 		case DropTable:
@@ -1173,7 +1171,8 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	ordered = append(ordered, dropFunctions...)
 	ordered = append(ordered, dropEnums...)
 	ordered = append(ordered, functions...)
-	ordered = append(ordered, functionIndexes...)
+	ordered = append(ordered, orderOtherChanges(append(late, cs.functionExtras...))...)
+	ordered = append(ordered, lateFKs...)
 	ordered = append(ordered, addTriggers...)
 	return ordered
 }

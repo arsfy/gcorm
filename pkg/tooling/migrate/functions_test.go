@@ -82,6 +82,9 @@ func TestPostgresMigrationFunctionSnapshot(t *testing.T) {
 		{"SECURITY DEFINER", "SECURITY INVOKER"},
 		{"SET search_path TO public", "RESET ALL"},
 		{"STABLE", "VOLATILE"},
+		{"STRICT", "CALLED ON NULL INPUT"},
+		{"PARALLEL SAFE", "PARALLEL UNSAFE"},
+		{"PARALLEL RESTRICTED", "PARALLEL UNSAFE"},
 	} {
 		p.exec("ALTER FUNCTION echo(text) " + alter.change)
 		if err := applyMigrationSQL(t.Context(), p.db, "postgresql", gen.GenerateUp(cs)); err == nil || !strings.Contains(err.Error(), "echo") {
@@ -109,10 +112,8 @@ func TestFunctionDiffCheckDependency(t *testing.T) {
 	next := &ir.Schema{Models: []*ir.Model{m}, Functions: []*ir.Function{f}}
 	for _, expr := range []string{`"app"."is_valid"()`, `app.IS_VALID ()`, `is_valid() AND id>0`} {
 		c.Expression = expr
-		cs := Diff(nil, next)
-		if cs.Err == nil || !strings.Contains(cs.Err.Error(), "acceptable") || !strings.Contains(cs.Err.Error(), "is_valid") {
-			t.Fatalf("unchecked function dependency %q: %v", expr, cs.Err)
-		}
+		requireOrder(t, postgresUp(nil, next), "CREATE TABLE", "CREATE FUNCTION", "ADD CONSTRAINT", "CHECK ("+expr+")")
+		requireOrder(t, postgresDown(nil, next), "DROP CONSTRAINT", "DROP FUNCTION", "DROP TABLE")
 		if cs := Diff(&ir.Schema{Functions: next.Functions}, next); cs.Err != nil {
 			t.Fatalf("existing function %q: %v", expr, cs.Err)
 		}
@@ -191,6 +192,10 @@ func TestFunctionOrderForIndexesAndDefaults(t *testing.T) {
 		next := testSchema(m)
 		next.Functions = []*ir.Function{f}
 		for _, prev := range []*ir.Schema{nil, testSchema(model()), testSchema(testModel("Item"))} {
+			if kind == "default" {
+				requireOrder(t, postgresUp(prev, next), "CREATE FUNCTION", "DEFAULT app.score")
+				continue
+			}
 			if cs := Diff(prev, next); cs.Err == nil || !strings.Contains(cs.Err.Error(), "new function score") {
 				t.Fatalf("%s: %v", kind, cs.Err)
 			}
@@ -262,6 +267,11 @@ func TestPostgresMigrationFunctionVolatility(t *testing.T) {
 			}
 			p.check("i", "SELECT provolatile FROM pg_proc WHERE oid='score(integer)'::regprocedure")
 			p.check("2", "SELECT count(*) FROM pg_index WHERE indexrelid IN ('by_score'::regclass,'high_scores'::regclass)")
+			parallel := p.schema(strings.Replace(fn, "volatility=Immutable", "volatility=Immutable\n parallel=Safe", 1) + indexed)
+			p.migrate(next, parallel)
+			p.check("s", "SELECT proparallel FROM pg_proc WHERE oid='score(integer)'::regprocedure")
+			p.down(next, parallel)
+			p.check("u", "SELECT proparallel FROM pg_proc WHERE oid='score(integer)'::regprocedure")
 			// The replacement and both index rebuilds must also work in reverse.
 			changed := p.schema(strings.NewReplacer("n + 1", "n + 2", "by_score", "by_score2", "high_scores", "high_scores2").Replace(fn + indexed))
 			p.migrate(next, changed)
@@ -324,4 +334,122 @@ function Measure {
 	p.check("3", "SELECT measure(1)")
 	p.down(before, rebuilt)
 	p.check("2", "SELECT measure(1)")
+}
+
+func TestPostgresFunctionExecutionOptions(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	const src = `function Zero {
+ schema="{{b}}"
+ name="zero_if_null"
+ parameters=[param("n","integer")]
+ returns="integer"
+ language="sql"
+ volatility=Immutable
+ body="SELECT coalesce(n, 0)"
+ }`
+	before := p.schema(src)
+	p.migrate(nil, before)
+	const flags = "SELECT proisstrict::text || ':' || proparallel::text FROM pg_proc WHERE oid='zero_if_null(integer)'::regprocedure"
+	p.check("false:u", flags)
+	p.check("0", "SELECT zero_if_null(NULL)")
+	gen := DDLGenerator{Dialect: "postgresql"}
+	digest := gen.functionObject(before.Functions[0]).digest
+	for _, tc := range []struct{ options, flags, value string }{
+		{"strict=true", "true:u", "true"},
+		{"parallel=Safe", "false:s", "false"},
+		{"strict=true\n parallel=Restricted", "true:r", "true"},
+		{"strict=false\n parallel=Unsafe", "false:u", "false"},
+	} {
+		after := p.schema(strings.Replace(src, " body=", tc.options+"\n body=", 1))
+		cs := p.migrate(before, after)
+		same := tc.flags == "false:u"
+		if cs.Err != nil || same != (len(cs.Changes) == 0) || same != (gen.functionObject(after.Functions[0]).digest == digest) {
+			t.Fatal(tc, cs)
+		}
+		p.check(tc.flags, flags)
+		p.check(tc.value, "SELECT zero_if_null(NULL) IS NULL")
+		if !same {
+			p.down(before, after)
+			p.check("false:u", flags)
+			p.check("0", "SELECT zero_if_null(NULL)")
+		}
+	}
+}
+
+func TestPostgresFunctionTableExpressions(t *testing.T) {
+	const defs = `
+function Allowed {
+ schema="{{b}}"
+ name="allowed"
+ parameters=[param("n","bigint")]
+ returns="boolean"
+ language="sql"
+ strict=true
+ parallel=Safe
+ volatility=Immutable
+ body="SELECT n > 0"
+}
+function Initial {
+ schema="{{b}}"
+ name="initial_value"
+ parameters=[]
+ returns="integer"
+ language="sql"
+ volatility=Stable
+ parallel=Restricted
+ dependsOn=[Item]
+ body="SELECT coalesce(max(id), 0) + 7 FROM {{b}}.items"
+}
+`
+	const target = `model Item {
+ id Int @id
+ score BigInt @map("item_score") @default(dbgenerated("{{b}}.initial_value()"))
+ @@map("items")
+ @@check(name:"valid_score",expression:"{{b}}.allowed(item_score)")
+ @@index([score],name:"by_score")
+ }`
+	for _, tc := range []struct{ name, oldField string }{
+		{"fresh", ""}, {"add", " "}, {"default", "score BigInt @map(\"item_score\") @default(3)"}, {"type", "score Int @map(\"item_score\") @default(3)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := openPostgresMigrationDB(t)
+			var old *ir.Schema
+			if tc.oldField != "" {
+				old = p.schema("model Item {\n id Int @id\n " + tc.oldField + "\n @@map(\"items\")\n }")
+				p.migrate(nil, old)
+				p.exec("INSERT INTO items(id) VALUES(1)")
+			}
+			next := p.schema(target + defs)
+			cs := p.migrate(old, next)
+			if cs.Err != nil {
+				t.Fatal(cs.Err)
+			}
+			if tc.name == "add" {
+				p.check("8", "SELECT item_score FROM items WHERE id=1")
+			}
+			if tc.name == "default" || tc.name == "type" {
+				p.check("3", "SELECT item_score FROM items WHERE id=1")
+			}
+			p.exec("INSERT INTO items(id) VALUES(2)")
+			want := "8"
+			if old == nil {
+				want = "7"
+			}
+			p.check(want, "SELECT item_score FROM items WHERE id=2")
+			p.expectError("23514", "INSERT INTO items VALUES(3,0)")
+			switched := p.schema(strings.NewReplacer("initial_value", "next_value", "allowed", "accepted").Replace(target + defs))
+			p.migrate(next, switched)
+			p.check("true", "SELECT to_regprocedure('initial_value()') IS NULL AND to_regprocedure('allowed(bigint)') IS NULL")
+			p.down(next, switched)
+			p.expectError("23514", "INSERT INTO items VALUES(3,0)")
+			p.exec("INSERT INTO items(id) VALUES(3)")
+			p.check("9", "SELECT item_score FROM items WHERE id=3")
+			p.down(old, next)
+			p.check("true", "SELECT to_regprocedure('initial_value()') IS NULL AND to_regprocedure('allowed(bigint)') IS NULL")
+			if tc.name == "default" || tc.name == "type" {
+				p.exec("INSERT INTO items(id) VALUES(4)")
+				p.check("3", "SELECT item_score FROM items WHERE id=4")
+			}
+		})
+	}
 }

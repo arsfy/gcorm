@@ -16,6 +16,8 @@ type Function struct {
 	Returns            string
 	Language           string
 	Volatility         string `json:",omitempty"`
+	Strict             bool   `json:",omitempty"`
+	Parallel           string `json:",omitempty"`
 	Body               string
 	Source             string   `json:",omitempty"`
 	DependsOn          []string `json:",omitempty"`
@@ -32,6 +34,14 @@ func (f *Function) EffectiveVolatility() string {
 		return "Volatile"
 	}
 	return f.Volatility
+}
+
+// EffectiveParallel defaults to PostgreSQL's PARALLEL UNSAFE.
+func (f *Function) EffectiveParallel() string {
+	if f.Parallel == "" {
+		return "Unsafe"
+	}
+	return f.Parallel
 }
 
 type Parameter struct {

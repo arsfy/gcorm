@@ -79,6 +79,10 @@ type Change struct {
 	OldFunction *ir.Function
 	NewFunction *ir.Function
 	Trigger     *ir.Trigger // Definition for either an add or a drop.
+
+	afterFunctions bool      // Install this expression only after its PostgreSQL functions.
+	splitDefault   bool      // Remove the previous default before installing its replacement.
+	createModel    *ir.Model // Initial table without deferred expressions.
 }
 
 // Changeset is an ordered list of changes from old to new schema.
@@ -91,9 +95,9 @@ type Changeset struct {
 	OwnershipChanged bool
 	IndexOwnership   []IndexOwnershipChange
 	Changes          []Change
-	functionIndexes  map[[2]string]bool // PostgreSQL (schema, index) pairs installed after functions.
-	Old              *ir.Schema         // Source schema (may be nil for initial migration).
-	New              *ir.Schema         // Target schema (may be nil for teardown).
+	functionExtras   []Change   // PostgreSQL expressions split out of CREATE TABLE or ALTER COLUMN.
+	Old              *ir.Schema // Source schema (may be nil for initial migration).
+	New              *ir.Schema // Target schema (may be nil for teardown).
 }
 
 // classifyRollback returns the safety classification for a change type.

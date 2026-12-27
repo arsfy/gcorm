@@ -354,12 +354,15 @@ function OffsetValue {
   returns    = "integer"
   language   = "sql"
   volatility = Immutable
+  strict     = true
+  parallel   = Safe
   body       = "SELECT n + 1"
 }
 
 model Sample {
   id    Int @id
-  value Int
+  value Int @default(dbgenerated("public.offset_value(0)"))
+  @@check(name: "positive_offset", expression: "public.offset_value(value) > 0")
   @@index([value], name: "by_offset", expression: "public.offset_value(value)")
 }
 ```
@@ -372,6 +375,18 @@ model Sample {
 - List indirect helper calls in `dependsOn` so
   [migration guards](Migrations.md#postgresql-objects-and-ordering) detect
   indexes affected by helper changes.
+
+### NULL handling and parallel safety
+
+- **Strictness (`strict`):** `strict = true` emits `STRICT` (`RETURNS NULL ON
+  NULL INPUT`), so PostgreSQL returns `NULL` without invoking the body when any
+  argument is `NULL`. The default `strict = false` passes `NULL` inputs to the
+  body.
+- **Parallel safety (`parallel`):** defaults to `Unsafe` (disables parallel
+  query plans). `Restricted` permits execution only in the parallel leader;
+  `Safe` permits execution in parallel workers as well. Choose parallel safety
+  independently of volatility and audit the body and any functions it calls
+  before marking a function `Safe`.
 
 ### SQL files
 

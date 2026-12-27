@@ -131,3 +131,26 @@ func CheckExpression(src string) error {
 	}
 	return nil
 }
+
+// CalledName returns the first matching call, ignoring comments and SQL
+// literals. Matching by unqualified name conservatively covers overloads.
+func CalledName(expr string, names map[string]bool) string {
+	if expr == "" || len(names) == 0 {
+		return ""
+	}
+	var prev, found string
+	_ = Scan(expr, func(t Token) error {
+		if t.Comment || found != "" {
+			return nil
+		}
+		if t.Text == "(" && names[prev] {
+			found = prev
+		}
+		prev = strings.ToLower(t.Text)
+		if t.Text[0] == '"' {
+			prev = strings.ReplaceAll(t.Text[1:len(t.Text)-1], `""`, `"`)
+		}
+		return nil
+	})
+	return found
+}

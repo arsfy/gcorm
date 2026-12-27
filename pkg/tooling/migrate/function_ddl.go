@@ -91,6 +91,26 @@ var functionVolatilities = map[string]struct{ code, clause string }{
 	"Immutable": {"i", " IMMUTABLE"},
 }
 
+var functionParallelModes = map[string]struct{ code, clause string }{
+	"Unsafe":     {"u", " PARALLEL UNSAFE"},
+	"Restricted": {"r", " PARALLEL RESTRICTED"},
+	"Safe":       {"s", " PARALLEL SAFE"},
+}
+
+func functionAttributes(f *ir.Function) string {
+	attrs := functionVolatilities[f.Volatility].clause
+	if f.Strict {
+		attrs += " STRICT"
+	}
+	return attrs + functionParallelModes[f.Parallel].clause
+}
+
+// Both adoption and deployment must still see the observed execution flags.
+func functionGuard(f *ir.Function) string {
+	return fmt.Sprintf("p.provolatile='%s' AND p.proisstrict=%t AND p.proparallel='%s' AND (%s)=''",
+		functionVolatilities[f.EffectiveVolatility()].code, f.Strict, functionParallelModes[f.EffectiveParallel()].code, pgsql.FunctionIssue)
+}
+
 func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 	reg := g.qualifiedName(f.Schema, f.DBName) + "(" + f.InputTypes() + ")"
 	oid := "pg_catalog.to_regprocedure(" + quotePostgresString(reg) + ")::oid"
@@ -98,6 +118,9 @@ func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 	definition := []any{f.Parameters, f.Returns, f.Language, strings.TrimSpace(f.Body)}
 	if v := f.EffectiveVolatility(); v != "Volatile" {
 		definition = append(definition, v)
+	}
+	if f.Strict || f.EffectiveParallel() != "Unsafe" {
+		definition = append(definition, f.Strict, f.EffectiveParallel())
 	}
 	data, _ := json.Marshal(definition)
 	return registeredObject{kind: "function", ns: f.Schema, name: f.DBName, signature: f.InputTypes(), oid: oid, logicalName: f.Name, deps: f.DependsOn, digest: fmt.Sprintf("%x", sha256.Sum256(data))}
@@ -108,7 +131,7 @@ func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 func (g DDLGenerator) AdoptionSteps(f *ir.Function, oid int64) []DDLStep {
 	obj := g.functionObject(f)
 	obj.oid = fmt.Sprintf(`(SELECT p.oid FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid=p.prolang
-        WHERE p.oid=%d AND p.oid=%s AND p.provolatile='%s' AND (%s)='')`, oid, obj.oid, functionVolatilities[f.EffectiveVolatility()].code, pgsql.FunctionIssue)
+        WHERE p.oid=%d AND p.oid=%s AND %s)`, oid, obj.oid, functionGuard(f))
 	return []DDLStep{g.registryDDL(), g.recordObject(obj)}
 }
 
@@ -149,8 +172,18 @@ func (g DDLGenerator) functionSteps(c Change, reverse bool) []DDLStep {
 		// Recheck ownership at deploy time as well as during db push planning.
 		guard := ` AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
         JOIN pg_catalog.pg_language l ON l.oid=p.prolang
-        WHERE p.oid=object_oid AND p.provolatile='` + functionVolatilities[old.EffectiveVolatility()].code + `' AND (` + pgsql.FunctionIssue + `)='')`
+        WHERE p.oid=object_oid AND ` + functionGuard(old) + `)`
 		steps = append(steps, g.guardObject(o, guard))
+		if c.Type == ReplaceFunction && old.EffectiveParallel() != f.EffectiveParallel() {
+			// A parallel-only change cannot invalidate stored index values.
+			// ALTER also avoids reinstalling the function body.
+			sameMode := *old
+			sameMode.Parallel = f.Parallel
+			if SameFunctionDefinition(&sameMode, f) {
+				sql := "ALTER FUNCTION " + g.qualifiedName(f.Schema, f.DBName) + "(" + f.InputTypes() + ")" + functionParallelModes[f.EffectiveParallel()].clause + ";"
+				return append(steps, DDLStep{SQL: sql, SingleStatement: true}, g.recordObject(g.functionObject(f)))
+			}
+		}
 		if c.Type != RecordFunction {
 			steps = append(steps, g.guardFunctionIndexes(o))
 		}
@@ -168,7 +201,7 @@ func (g DDLGenerator) functionSteps(c Change, reverse bool) []DDLStep {
 		for _, p := range f.Parameters {
 			params = append(params, g.quoteID(p.Name)+" "+p.Type)
 		}
-		sql := verb + g.qualifiedName(f.Schema, f.DBName) + "(" + strings.Join(params, ", ") + ") RETURNS " + f.Returns + " LANGUAGE " + f.Language + functionVolatilities[f.Volatility].clause + " SECURITY INVOKER AS " + dollarQuoted(f.Body) + ";"
+		sql := verb + g.qualifiedName(f.Schema, f.DBName) + "(" + strings.Join(params, ", ") + ") RETURNS " + f.Returns + " LANGUAGE " + f.Language + functionAttributes(f) + " SECURITY INVOKER AS " + dollarQuoted(f.Body) + ";"
 		steps = append(steps, DDLStep{SQL: sql, SingleStatement: true})
 	}
 	return append(steps, g.recordObject(g.functionObject(f)))

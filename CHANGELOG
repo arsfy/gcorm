@@ -4,6 +4,10 @@
 
 - Managed PostgreSQL functions support `volatility = Immutable`, `Stable`
   and `Volatile` (default) across migrations, DB Push, adoption and introspection.
+  Set `strict = true` to skip calls on NULL inputs and choose `parallel = Safe`,
+  `Restricted` or `Unsafe` (default).
+- PostgreSQL checks and `dbgenerated()` defaults can reference new functions
+  in the same migration, including defaults for new columns on populated tables.
   Expression and partial indexes can use a new immutable function in the same
   migration. Deployment blocks changes that would leave dependent indexes stale.
 
