@@ -327,8 +327,9 @@ type includeSpec struct {
 }
 
 func includeKeyGoType(localF, remoteF *ir.Field) string {
-	lt := queryGoTypeForField(localF)
-	rt := queryGoTypeForField(remoteF)
+	// loadIncludes skips nil keys and dereferences optional fields on both sides.
+	lt := setGoTypeForField(localF)
+	rt := setGoTypeForField(remoteF)
 	if lt != "" && lt == rt {
 		return lt
 	}

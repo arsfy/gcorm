@@ -223,8 +223,9 @@ func TestClientExposesNewAPIs(t *testing.T) {
 		`"ROLLBACK TO SAVEPOINT "+name`,
 		`"RELEASE SAVEPOINT "+name`,
 		"func appendAccountWhere(b *strings.Builder, c *Client, prefix string, wheres []query.AccountWhereClause, argIdx *int, args *[]any) error",
-		`c.appendSingleRowWhere(qb, table, "\"id\"", "\"id\"", false, false, whereBuf.String())`,
-		`c.appendSingleRowWhere(qb, table, "tableoid, ctid", "rowid", true, false, whereBuf.String())`,
+		`WHERE (\"id\") = (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE `,
+		`WHERE (tableoid, ctid) = (SELECT tableoid, ctid FROM \"events\" WHERE `,
+		`WHERE (rowid) = (SELECT rowid FROM \"events\" WHERE `,
 	} {
 		if !strings.Contains(c, want) {
 			t.Errorf("client.go missing %q", want)

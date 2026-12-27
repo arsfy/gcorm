@@ -58,7 +58,7 @@ jobs:
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTrigger(Lifecycle|UpdateOfColumns)$/^sqlite$'
             go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestDeployStatusAndResolveSQLite$'
             go test -race -v -count=1 ./pkg/tooling/introspect -run '^(TestIntrospectManagedSQLiteTrigger|TestIntrospectTriggerUpdateOfColumnsRoundTrip|TestIntrospectSQLitePartialUniqueRoundTrip)$'
-            go test -race -v -count=1 ./pkg/codegen/golang -run '^(TestGeneratedClientSQLiteRuntime|TestGeneratedClientEndToEndSQLite)$'
+            go test -race -v -count=1 ./pkg/codegen/golang -run '^(TestGeneratedClientSQLiteRuntime|TestGeneratedClientEndToEndSQLite|TestGeneratedClientWriteGuards)$'
           } | tee sqlite-integration.log
           if grep -E '^--- SKIP:|^\s+--- SKIP:' sqlite-integration.log; then
             echo "Unexpected skipped SQLite integration test!"
@@ -114,7 +114,7 @@ jobs:
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPostgres(Push|Preview|Partition|Function|Probes|IndexNormalization)'
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTrigger(Lifecycle|UpdateOfColumns)$/^postgresql$'
             go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestPostgres(Migration|Index(Predicate|Expression|Normalizer))'
-            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientPostgres(Runtime|MultiSchema)$'
+            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClient(Postgres(Runtime|MultiSchema)|WriteGuards)$'
           } | tee pg-integration.log
           if grep -E '^--- SKIP:|^\s+--- SKIP:' pg-integration.log; then
             echo "Unexpected skipped PostgreSQL integration test!"
@@ -131,7 +131,7 @@ jobs:
             TestPostgresProbesWithExistingTempTablesAndQuotedNames \
             TestPostgresMigrationMultiSchemaLifecycle TestPostgresMigrationFunctionDependencies \
             TestPostgresMigrationRefusesReboundTrigger \
-            TestIntrospectPostgresMultiSchemaRoundTrip TestGeneratedClientPostgresMultiSchema; do
+            TestIntrospectPostgresMultiSchemaRoundTrip TestGeneratedClientPostgresMultiSchema TestGeneratedClientWriteGuards; do
             if ! grep -q "^--- PASS: $test (" pg-integration.log; then
               echo "Missing PostgreSQL test result for $test"
               exit 1
@@ -175,7 +175,7 @@ jobs:
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushMySQL'
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTriggerLifecycle$/^mysql$'
             go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestMySQLMigrate'
-            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientMySQLRuntime$'
+            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClient(MySQLRuntime|WriteGuards)$'
           } | tee mysql-integration.log
           if grep -E '^--- SKIP:|^\s+--- SKIP:' mysql-integration.log; then
             echo "Unexpected skipped MySQL integration test!"

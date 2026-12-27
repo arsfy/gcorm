@@ -95,9 +95,18 @@ n, err = c.User.Delete().
 	DoMany(ctx)
 ```
 
-`Update().Do` and `Delete().Do` cap mutations to at most one row per dialect
-(PostgreSQL `LIMIT 1 FOR UPDATE` on PK/`ctid` + `RETURNING`; MySQL `LIMIT 1`;
-SQLite `rowid ... LIMIT 1`). Use a unique predicate when row identity matters.
+`UpdateOne`, `DeleteOne`, `Update().Do`, and `Delete().Do` affect at most one
+row—use a unique predicate when row identity matters:
+
+- **PostgreSQL:** locks one matching key with `LIMIT 1 FOR UPDATE` (falling
+  back to `(tableoid, ctid)` when no primary key exists) and returns the row via
+  `RETURNING`. Inside a transaction, a deferred primary-key conflict raises a
+  cardinality violation (SQLSTATE `21000`); return the error from the `Tx`
+  callback.
+- **MySQL:** always appends `LIMIT 1`, including for equality on a unique
+  column.
+- **SQLite:** filters single integer primary keys directly; other predicates
+  select one primary key or `rowid` with `LIMIT 1`.
 
 ### Upsert
 

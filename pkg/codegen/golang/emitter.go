@@ -2,6 +2,7 @@ package golang
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -87,6 +88,7 @@ type fieldMeta struct {
 	isEnum       bool
 	isCUID       bool
 	isUpdatedAt  bool
+	keyTimestamp bool
 	hasDBDefault bool
 	isWritable   bool
 	isGenerated  bool
@@ -111,11 +113,8 @@ type modelMeta struct {
 	updatedAtFields        []*fieldMeta
 	uniqueFields           []*fieldMeta
 	singlePK               *fieldMeta
-	pkColumnsLit           string
-	pgPKQuoted             string // Go string literal of PK columns for PG singleRowWhere
-	sqlitePKQuoted         string // Go string literal of PK columns for SQLite singleRowWhere
-	pgPKComposite          bool
-	sqlitePKComposite      bool
+	pgSingleRowPrefix      string
+	sqliteSingleRowPrefix  string
 	pgColumnsCSVQuoted     string // Go string literal of `"col1", "col2"`
 	myColumnsCSVQuoted     string // Go string literal of `` `col1`, `col2` ``
 	pgSelectFromQuoted     string // Go string literal of `SELECT "c1", ... FROM "t"` (or `"s"."t"`)
@@ -132,6 +131,25 @@ type modelMeta struct {
 	needsJSON              bool
 	hasEnum                bool
 	hasAutoFill            bool
+}
+
+// A shared timestamp can turn otherwise distinct inserts into conflicts,
+// including on compound keys and partial unique indexes.
+func participatesInKey(m *ir.Model, f *ir.Field) bool {
+	if f.IsID || f.IsUnique || m.PrimaryKey != nil && slices.Contains(m.PrimaryKey.Fields, f.Name) {
+		return true
+	}
+	for _, key := range m.UniqueConstraints {
+		if slices.Contains(key.Fields, f.Name) {
+			return true
+		}
+	}
+	for _, idx := range m.Indexes {
+		if idx.IsUnique && slices.Contains(idx.Fields, f.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildModelMeta(m *ir.Model) *modelMeta {
@@ -211,6 +229,7 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 		fm.isWritable = !fm.isGenerated
 		fm.isCUID = isCUIDField(f)
 		fm.isUpdatedAt = isUpdatedAtField(f)
+		fm.keyTimestamp = fm.isUpdatedAt && participatesInKey(m, f)
 		fm.hasDBDefault = hasDBDefault(f)
 		fm.createGoType = createInputGoType(f)
 
@@ -315,39 +334,29 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 		mm.firstMyWritableQuoted = `""`
 	}
 
-	if m.PrimaryKey == nil || len(m.PrimaryKey.Fields) == 0 {
-		mm.pkColumnsLit = "nil"
-		mm.pgPKQuoted = strconv.Quote("tableoid, ctid")
-		mm.sqlitePKQuoted = strconv.Quote("rowid")
-		mm.pgPKComposite = true
-		mm.sqlitePKComposite = false
-	} else {
-		var pk, pgPK, sqlitePK strings.Builder
-		pk.WriteString("[]string{")
+	// Resolve the target row by its stable key even when a concurrent update
+	// changes its physical location. Tables without keys need dialect-specific IDs.
+	pgKey, sqliteKey := "tableoid, ctid", "rowid"
+	if m.PrimaryKey != nil && len(m.PrimaryKey.Fields) > 0 {
+		cols := make([]string, len(m.PrimaryKey.Fields))
 		for i, name := range m.PrimaryKey.Fields {
-			if i > 0 {
-				pk.WriteString(", ")
-				pgPK.WriteString(", ")
-				sqlitePK.WriteString(", ")
+			if fm := fieldByName[name]; fm != nil {
+				name = fm.colName
 			}
-			col := name
-			if fm, ok := fieldByName[name]; ok {
-				pk.WriteString(fm.colQuoted)
-				col = fm.colName
-			} else {
-				pk.WriteString(strconv.Quote(name))
-			}
-			q := quotePGIdent(col)
-			pgPK.WriteString(q)
-			sqlitePK.WriteString(q)
+			cols[i] = quotePGIdent(name)
 		}
-		pk.WriteByte('}')
-		mm.pkColumnsLit = pk.String()
-		mm.pgPKQuoted = strconv.Quote(pgPK.String())
-		mm.sqlitePKQuoted = strconv.Quote(sqlitePK.String())
-		mm.pgPKComposite = len(m.PrimaryKey.Fields) > 1
-		mm.sqlitePKComposite = len(m.PrimaryKey.Fields) > 1
+		pgKey = strings.Join(cols, ", ")
+		// A table column can compare more loosely than the index enforcing
+		// its primary key. Match the selected value exactly on SQLite.
+		for i, name := range m.PrimaryKey.Fields {
+			if fm := fieldByName[name]; fm != nil && !isIntScalar(fm.field) {
+				cols[i] += " COLLATE BINARY"
+			}
+		}
+		sqliteKey = strings.Join(cols, ", ")
 	}
+	mm.pgSingleRowPrefix = strconv.Quote(" WHERE (" + pgKey + ") = (SELECT " + pgKey + " FROM " + pgTable + " WHERE ")
+	mm.sqliteSingleRowPrefix = strconv.Quote(" WHERE (" + sqliteKey + ") = (SELECT " + sqliteKey + " FROM " + barePGTable + " WHERE ")
 
 	return mm
 }
@@ -1863,12 +1872,12 @@ func (c *Client) standardBulkBatches(n, wCount int, prefix, suffix string, batch
 	return nil
 }
 
-func (c *Client) execBulk(ctx context.Context, op string, n int, each func([]string, func(string, []any) error) error) (int64, error) {
+func (c *Client) execBulk(ctx context.Context, op string, n int, each func(context.Context, []string, func(string, []any) error) error) (int64, error) {
 	if n == 0 {
 		return 0, nil
 	}
 	var total int64
-	err := each(nil, func(q string, args []any) error {
+	err := each(ctx, nil, func(q string, args []any) error {
 		result, err := c.executor.ExecContext(ctx, q, args...)
 		if err != nil {
 			return fmt.Errorf("%s: %w", op, c.dbError(err))
@@ -1883,7 +1892,7 @@ func (c *Client) execBulk(ctx context.Context, op string, n int, each func([]str
 	return total, err
 }
 
-func queryBulkReturning[T any](ctx context.Context, c *Client, op string, n int, customRet, cols []string, each func([]string, func(string, []any) error) error, scan func(*sql.Rows, *[]T) error) ([]T, error) {
+func queryBulkReturning[T any](ctx context.Context, c *Client, op string, n int, customRet, cols []string, each func(context.Context, []string, func(string, []any) error) error, scan func(*sql.Rows, *[]T) error) ([]T, error) {
 	if c.dialect != "postgresql" && c.dialect != "sqlite" {
 		return nil, fmt.Errorf("%s: RETURNING is only supported for postgresql and sqlite", op)
 	}
@@ -1894,7 +1903,7 @@ func queryBulkReturning[T any](ctx context.Context, c *Client, op string, n int,
 		return []T{}, nil
 	}
 	results := make([]T, 0, n)
-	err := each(cols, func(q string, args []any) error {
+	err := each(ctx, cols, func(q string, args []any) error {
 		rows, err := c.executor.QueryContext(ctx, q, args...)
 		if err != nil {
 			return fmt.Errorf("%s: %w", op, c.dbError(err))
@@ -1919,7 +1928,7 @@ func queryBulkReturning[T any](ctx context.Context, c *Client, op string, n int,
 	return results, nil
 }
 
-func (c *Client) queryBulkMaps(ctx context.Context, op string, n int, retCols, defaultCols []string, each func([]string, func(string, []any) error) error) ([]map[string]any, error) {
+func (c *Client) queryBulkMaps(ctx context.Context, op string, n int, retCols, defaultCols []string, each func(context.Context, []string, func(string, []any) error) error) ([]map[string]any, error) {
 	if c.dialect != "postgresql" && c.dialect != "sqlite" {
 		return nil, fmt.Errorf("%s: RETURNING is only supported for postgresql and sqlite", op)
 	}
@@ -1930,7 +1939,7 @@ func (c *Client) queryBulkMaps(ctx context.Context, op string, n int, retCols, d
 		retCols = defaultCols
 	}
 	results := make([]map[string]any, 0, n)
-	err := each(retCols, func(q string, args []any) error {
+	err := each(ctx, retCols, func(q string, args []any) error {
 		rows, err := c.executor.QueryContext(ctx, q, args...)
 		if err != nil {
 			return fmt.Errorf("%s: %w", op, c.dbError(err))
@@ -2026,6 +2035,29 @@ func resolveUpdatedAtAny(p *time.Time, cached *any) any {
 	return *cached
 }
 
+// Each key column has its own clock for one execution, across all batches.
+// Wait for the next representable timestamp instead of writing future times.
+func bulkKeyTime(ctx context.Context, step time.Duration) func(*time.Time) any {
+	var last time.Time
+	return func(p *time.Time) any {
+		if p != nil {
+			return *p
+		}
+		now := time.Now().UTC().Truncate(step)
+		for !now.After(last) {
+			select {
+			case <-ctx.Done():
+				// ExecContext or QueryContext will return the cancellation.
+				return nil
+			case <-time.After(time.Until(last.Add(step))):
+				now = time.Now().UTC().Truncate(step)
+			}
+		}
+		last = now
+		return now
+	}
+}
+
 func (c *Client) bulkInsertSuffix(firstQuotedCol string, conflictDoNothing bool, conflictColumns, returningColumns []string) string {
 	if !conflictDoNothing && len(returningColumns) == 0 {
 		return ""
@@ -2065,60 +2097,6 @@ func (c *Client) bulkInsertSuffix(firstQuotedCol string, conflictDoNothing bool,
 		}
 	}
 	return b.String()
-}
-
-// appendSingleRowWhere writes the WHERE clause that limits an UPDATE or DELETE
-// to at most one row matching whereSQL directly into b.
-func (c *Client) appendSingleRowWhere(b *strings.Builder, table, pgPK, sqlitePK string, pgComposite, sqliteComposite bool, whereSQL string) {
-	switch c.dialect {
-	case "postgresql":
-		b.WriteString(" WHERE ")
-		if pgComposite {
-			b.WriteByte('(')
-			b.WriteString(pgPK)
-			b.WriteByte(')')
-		} else {
-			b.WriteString(pgPK)
-		}
-		b.WriteString(" IN (SELECT ")
-		b.WriteString(pgPK)
-		b.WriteString(" FROM ")
-		b.WriteString(table)
-		if whereSQL != "" {
-			b.WriteString(" WHERE ")
-			b.WriteString(whereSQL)
-		}
-		b.WriteString(" LIMIT 1 FOR UPDATE)")
-	case "mysql":
-		if whereSQL != "" {
-			b.WriteString(" WHERE ")
-			b.WriteString(whereSQL)
-		}
-		b.WriteString(" LIMIT 1")
-	case "sqlite":
-		b.WriteString(" WHERE ")
-		if sqliteComposite {
-			b.WriteByte('(')
-			b.WriteString(sqlitePK)
-			b.WriteByte(')')
-		} else {
-			b.WriteString(sqlitePK)
-		}
-		b.WriteString(" IN (SELECT ")
-		b.WriteString(sqlitePK)
-		b.WriteString(" FROM ")
-		b.WriteString(table)
-		if whereSQL != "" {
-			b.WriteString(" WHERE ")
-			b.WriteString(whereSQL)
-		}
-		b.WriteString(" LIMIT 1)")
-	default:
-		if whereSQL != "" {
-			b.WriteString(" WHERE ")
-			b.WriteString(whereSQL)
-		}
-	}
 }
 
 // appendLeafCondition renders a single field predicate directly into b.
@@ -2408,6 +2386,15 @@ func nextPGArrayElem(body string, i int, orig string) (elem string, isNull bool,
 	return elem, isNull, i + 1, false, nil
 }
 
+// Commas inside quoted or escaped elements are data. Keep the exact allocation
+// for simple arrays and bound the initial guess for ambiguous literals.
+func pgArrayCapacity(body string) int {
+	if len(body) > 256 && strings.ContainsAny(body, "\\\"") {
+		body = body[:256]
+	}
+	return strings.Count(body, ",") + 1
+}
+
 func scanPGSlice[T any](dest *[]T, text string, parse func(string) (T, error)) error {
 	body, err := pgArrayBody(text)
 	if err != nil {
@@ -2417,7 +2404,7 @@ func scanPGSlice[T any](dest *[]T, text string, parse func(string) (T, error)) e
 		*dest = make([]T, 0)
 		return nil
 	}
-	out := make([]T, 0, strings.Count(body, ",")+1)
+	out := make([]T, 0, pgArrayCapacity(body))
 	for i := 0; ; {
 		elem, isNull, next, done, err := nextPGArrayElem(body, i, text)
 		if err != nil {
@@ -2518,7 +2505,7 @@ func (s listScanner) Scan(src any) error {
 		list.Set(reflect.MakeSlice(list.Type(), 0, 0))
 		return nil
 	}
-	out := reflect.MakeSlice(list.Type(), 0, strings.Count(body, ",")+1)
+	out := reflect.MakeSlice(list.Type(), 0, pgArrayCapacity(body))
 	elemType := list.Type().Elem()
 	for i := 0; ; {
 		elem, isNull, next, done, err := nextPGArrayElem(body, i, text)
@@ -3389,90 +3376,6 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 		w.line("}")
 	}
 
-	// <lower>CreateInputRow (only needed for wide models with >64 writable columns)
-	if len(mm.writableFields) > 64 {
-		w.str("\nfunc ")
-		w.str(lower)
-		w.str("CreateInputRow(c *Client, d query.")
-		w.str(name)
-		w.line("CreateInput) ([]any, []bool) {")
-		w.str("\tvalues := make([]any, ")
-		w.int(len(mm.writableFields))
-		w.line(")")
-		w.str("\tprovided := make([]bool, ")
-		w.int(len(mm.writableFields))
-		w.line(")")
-		if len(mm.updatedAtFields) > 0 {
-			w.line("\tvar batchNow any")
-		}
-		for i, fm := range mm.writableFields {
-			switch {
-			case fm.isCUID:
-				if fm.field.IsOptional {
-					w.str("\tvalues[")
-					w.int(i)
-					w.str("], provided[")
-					w.int(i)
-					w.str("] = resolveOptCUID(d.")
-					w.str(fm.goName)
-					w.line("), true")
-				} else {
-					w.str("\tvalues[")
-					w.int(i)
-					w.str("], provided[")
-					w.int(i)
-					w.str("] = resolveCUID(d.")
-					w.str(fm.goName)
-					w.line("), true")
-				}
-			case fm.isUpdatedAt:
-				w.str("\tvalues[")
-				w.int(i)
-				w.str("], provided[")
-				w.int(i)
-				w.str("] = resolveUpdatedAtAny(d.")
-				w.str(fm.goName)
-				w.line(", &batchNow), true")
-			case fm.hasDBDefault:
-				w.str("\tif d.")
-				w.str(fm.goName)
-				w.line(" != nil {")
-				w.str("\t\tvalues[")
-				w.int(i)
-				w.str("], provided[")
-				w.int(i)
-				w.str("] = ")
-				if fm.isList {
-					w.str("listValue{dialect: c.dialect, list: *d.")
-					w.str(fm.goName)
-					w.line("}, true")
-				} else {
-					w.str("*d.")
-					w.str(fm.goName)
-					w.line(", true")
-				}
-				w.line("\t}")
-			default:
-				w.str("\tvalues[")
-				w.int(i)
-				w.str("], provided[")
-				w.int(i)
-				w.str("] = ")
-				if fm.isList {
-					w.str("listValue{dialect: c.dialect, list: d.")
-					w.str(fm.goName)
-					w.line("}, true")
-				} else {
-					w.str("d.")
-					w.str(fm.goName)
-					w.line(", true")
-				}
-			}
-		}
-		w.line("\treturn values, provided")
-		w.line("}")
-	}
-
 	// append<Model>Where & append<Model>Condition
 	w.str("\nfunc append")
 	w.str(name)
@@ -3621,42 +3524,49 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 
 	w.str("\nfunc append")
 	w.str(name)
-	w.str("SingleRowWhere(qb *strings.Builder, c *Client, table string, where query.")
+	w.str("SingleRowWhere(qb *strings.Builder, c *Client, where query.")
 	w.str(name)
 	w.line("WhereClause, argIdx *int, args *[]any) error {")
-	if len(mm.uniqueFields) > 0 {
-		w.line("\tif where.Operator == \"=\" {")
-		w.line("\t\tswitch where.Field {")
-		w.str("\t\tcase ")
-		for i, fm := range mm.uniqueFields {
-			if i > 0 {
-				w.str(", ")
-			}
-			w.str(fm.colQuoted)
-		}
-		w.line(":")
-		w.line("\t\t\tqb.WriteString(\" WHERE \")")
-		w.str("\t\t\treturn append")
+	// Equality on a declared unique column can still match multiple rows
+	// with deferred constraints, different collations or implicit conversions.
+	// SQLite integer primary keys have no such ambiguity.
+	if mm.singlePK != nil && isIntScalar(mm.singlePK.field) {
+		w.str("\tif c.dialect == \"sqlite\" && where.Operator == \"=\" && where.Field == ")
+		w.str(mm.singlePK.colQuoted)
+		w.line(" {")
+		w.line("\t\tqb.WriteString(\" WHERE \")")
+		w.str("\t\treturn append")
 		w.str(name)
 		w.line("Condition(qb, c, where, argIdx, args)")
-		w.line("\t\t}")
 		w.line("\t}")
 	}
-	w.line("\tvar whereBuf strings.Builder")
+	w.str("\tprefix := c.pickDialect(")
+	w.str(mm.pgSingleRowPrefix)
+	w.str(", \" WHERE \", ")
+	w.str(mm.sqliteSingleRowPrefix)
+	w.line(")")
+	w.line("\tqb.WriteString(prefix)")
+	hasPK := mm.model.PrimaryKey != nil && len(mm.model.PrimaryKey.Fields) != 0
+	if hasPK {
+		// A deferred primary key can itself be ambiguous inside a transaction.
+		// A second, unlimited scalar lookup raises a cardinality error before
+		// mutation if the selected primary key identifies more than one row.
+		w.line("\tcheckPK := c.tx != nil && c.dialect == \"postgresql\"")
+		w.line("\tif checkPK {")
+		w.line("\t\tqb.WriteString(strings.TrimPrefix(prefix, \" WHERE \"))")
+		w.line("\t}")
+	}
 	w.str("\tif err := append")
 	w.str(name)
-	w.line("Condition(&whereBuf, c, where, argIdx, args); err != nil {")
+	w.line("Condition(qb, c, where, argIdx, args); err != nil {")
 	w.line("\t\treturn err")
 	w.line("\t}")
-	w.str("\tc.appendSingleRowWhere(qb, table, ")
-	w.str(mm.pgPKQuoted)
-	w.str(", ")
-	w.str(mm.sqlitePKQuoted)
-	w.str(", ")
-	w.str(strconv.FormatBool(mm.pgPKComposite))
-	w.str(", ")
-	w.str(strconv.FormatBool(mm.sqlitePKComposite))
-	w.line(", whereBuf.String())")
+	w.line("\tqb.WriteString(c.pickDialect(\" LIMIT 1 FOR UPDATE)\", \" LIMIT 1\", \" LIMIT 1)\"))")
+	if hasPK {
+		w.line("\tif checkPK {")
+		w.line("\t\tqb.WriteByte(')')")
+		w.line("\t}")
+	}
 	w.line("\treturn nil")
 	w.line("}")
 
@@ -4726,7 +4636,11 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 		w.line("UpdatedAt(sets)")
 	}
 	w.line("\tvar qb strings.Builder")
-	w.line("\tqb.Grow(160)")
+	w.line("\tif a.client.dialect == \"postgresql\" {")
+	w.line("\t\tqb.Grow(" + strconv.Itoa(160+len(mm.pgColumnsCSVQuoted)) + ")")
+	w.line("\t} else {")
+	w.line("\t\tqb.Grow(160)")
+	w.line("\t}")
 	w.str("\ttable := quoted")
 	w.str(name)
 	w.line("Table(a.client)")
@@ -4743,7 +4657,7 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\t}")
 	w.str("\tif err := append")
 	w.str(name)
-	w.line("SingleRowWhere(&qb, a.client, table, where, &argIdx, &args); err != nil {")
+	w.line("SingleRowWhere(&qb, a.client, where, &argIdx, &args); err != nil {")
 	w.str("\t\treturn nil, fmt.Errorf(\"")
 	w.str(name)
 	w.line(".UpdateOne: %w\", err)")
@@ -4974,7 +4888,11 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(", error) {")
 	w.line("\tvar qb strings.Builder")
-	w.line("\tqb.Grow(128)")
+	w.line("\tif a.client.dialect == \"postgresql\" {")
+	w.line("\t\tqb.Grow(" + strconv.Itoa(128+len(mm.pgColumnsCSVQuoted)) + ")")
+	w.line("\t} else {")
+	w.line("\t\tqb.Grow(128)")
+	w.line("\t}")
 	w.str("\ttable := quoted")
 	w.str(name)
 	w.line("Table(a.client)")
@@ -4983,7 +4901,7 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\targs := make([]any, 0, 2)")
 	w.str("\tif err := append")
 	w.str(name)
-	w.line("SingleRowWhere(&qb, a.client, table, where, &argIdx, &args); err != nil {")
+	w.line("SingleRowWhere(&qb, a.client, where, &argIdx, &args); err != nil {")
 	w.str("\t\treturn nil, fmt.Errorf(\"")
 	w.str(name)
 	w.line(".DeleteOne: %w\", err)")
@@ -5211,19 +5129,48 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("}")
 }
 
+func emitBulkKeyTime(w *codeWriter, fm *fieldMeta) {
+	nt := fm.field.NativeType
+	if nt != nil && len(nt.Args) == 1 {
+		if precision, err := strconv.Atoi(nt.Args[0]); err == nil && precision >= 0 && precision <= 6 {
+			w.line("\ttime" + fm.goName + " := bulkKeyTime(ctx, time.Second/1" + strings.Repeat("0", precision) + ")")
+			return
+		}
+	}
+	// The default MySQL mapping is DATETIME(3). Explicit DATETIME and
+	// TIMESTAMP without precision use whole seconds.
+	mysql := "time.Millisecond"
+	if nt != nil && (nt.Name == "DateTime" || nt.Name == "Timestamp") {
+		mysql = "time.Second"
+	}
+	step := "step" + fm.goName
+	w.line("\t" + step + " := time.Microsecond")
+	w.line("\tif c.dialect == \"mysql\" {")
+	w.line("\t\t" + step + " = " + mysql)
+	w.line("\t}")
+	w.line("\ttime" + fm.goName + " := bulkKeyTime(ctx, " + step + ")")
+}
+
 // emitBulkCreateEachBatch emits a streaming batch generator for BulkCreate
 // that writes directly from CreateInput structs into a reused SQL builder and
 // argument slice, avoiding intermediate [][]any / [][]bool per-row allocations.
 func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 	name := mm.model.Name
-	lower := mm.lowerName
 	wCount := len(mm.writableFields)
 
 	w.str("\nfunc (b ")
 	w.str(name)
-	w.line("CreateManyBuilder) eachBatch(returningColumns []string, fn func(q string, args []any) error) error {")
+	w.line("CreateManyBuilder) eachBatch(ctx context.Context, returningColumns []string, fn func(q string, args []any) error) error {")
 	w.line("\tc := b.action.client")
-	if len(mm.updatedAtFields) > 0 && wCount > 0 && wCount <= 64 {
+	sharedTime := false
+	for _, fm := range mm.updatedAtFields {
+		if !fm.keyTimestamp {
+			sharedTime = true
+			continue
+		}
+		emitBulkKeyTime(w, fm)
+	}
+	if sharedTime {
 		w.line("\tvar batchNow any")
 	}
 	if wCount == 0 {
@@ -5322,9 +5269,24 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 		w.line("\t\trows := make([][]any, len(b.data))")
 		w.line("\t\tprovided := make([][]bool, len(b.data))")
 		w.line("\t\tfor i, d := range b.data {")
-		w.str("\t\t\trows[i], provided[i] = ")
-		w.str(lower)
-		w.line("CreateInputRow(c, d)")
+		w.line("\t\t\tvalues := make([]any, " + strconv.Itoa(wCount) + ")")
+		w.line("\t\t\tset := make([]bool, " + strconv.Itoa(wCount) + ")")
+		for i, fm := range mm.writableFields {
+			idx := strconv.Itoa(i)
+			assign := "values[" + idx + "], set[" + idx + "] = "
+			if fm.hasDBDefault && !fm.isCUID && !fm.isUpdatedAt {
+				value := "*d." + fm.goName
+				if fm.isList {
+					value = "listValue{dialect: c.dialect, list: " + value + "}"
+				}
+				w.line("\t\t\tif d." + fm.goName + " != nil {")
+				w.line("\t\t\t\t" + assign + value + ", true")
+				w.line("\t\t\t}")
+			} else {
+				w.line("\t\t\t" + assign + bulkRequiredArgExpr(fm, "c.dialect") + ", true")
+			}
+		}
+		w.line("\t\t\trows[i], provided[i] = values, set")
 		w.line("\t\t}")
 		w.str("\t\tcolumns := []string{")
 		w.str(mm.writableColNamesCSV)
@@ -5399,6 +5361,8 @@ func bulkRequiredArgExpr(fm *fieldMeta, dialectExpr string) string {
 			return "resolveOptCUID(d." + fm.goName + ")"
 		}
 		return "resolveCUID(d." + fm.goName + ")"
+	case fm.keyTimestamp:
+		return "time" + fm.goName + "(d." + fm.goName + ")"
 	case fm.isUpdatedAt:
 		return "resolveUpdatedAtAny(d." + fm.goName + ", &batchNow)"
 	case fm.isList:

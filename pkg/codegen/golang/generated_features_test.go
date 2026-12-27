@@ -350,19 +350,19 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 		{"postgresql", func(c *client.Client) error {
 			_, err := c.Account.UpdateOne(ctx, query.Account.Tenant.Equals("t1"), query.Account.Note.Set("n"))
 			return err
-		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE \"id\" IN (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"tenant\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
+		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE (\"id\") = (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"tenant\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
 		{"postgresql", func(c *client.Client) error {
 			_, err := c.Event.UpdateOne(ctx, query.Event.Name.Equals("dup"), query.Event.N.Set(9))
 			return err
-		}, "UPDATE \"events\" SET \"n\" = $1 WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM \"events\" WHERE \"name\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"name\", \"n\""},
+		}, "UPDATE \"events\" SET \"n\" = $1 WHERE (tableoid, ctid) = (SELECT tableoid, ctid FROM \"events\" WHERE \"name\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"name\", \"n\""},
 		{"postgresql", func(c *client.Client) error {
 			_, err := c.Account.DeleteOne(ctx, query.Account.Tenant.Equals("t1"))
 			return err
-		}, "DELETE FROM \"audit\".\"accounts\" WHERE \"id\" IN (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"tenant\" = $1 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
+		}, "DELETE FROM \"audit\".\"accounts\" WHERE (\"id\") = (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"tenant\" = $1 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
 		{"postgresql", func(c *client.Client) error {
 			_, err := c.Event.DeleteOne(ctx, query.Event.Name.Equals("dup"))
 			return err
-		}, "DELETE FROM \"events\" WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM \"events\" WHERE \"name\" = $1 LIMIT 1 FOR UPDATE) RETURNING \"name\", \"n\""},
+		}, "DELETE FROM \"events\" WHERE (tableoid, ctid) = (SELECT tableoid, ctid FROM \"events\" WHERE \"name\" = $1 LIMIT 1 FOR UPDATE) RETURNING \"name\", \"n\""},
 		{"mysql", func(c *client.Client) error {
 			_, err := c.Account.UpdateOne(ctx, query.Account.Tenant.Equals("t1"), query.Account.Note.Set("n"))
 			return err
@@ -374,30 +374,30 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 		{"sqlite", func(c *client.Client) error {
 			_, err := c.Account.UpdateOne(ctx, query.Account.Tenant.Equals("t1"), query.Account.Note.Set("n"))
 			return err
-		}, "UPDATE \"accounts\" SET \"note\" = ? WHERE \"id\" IN (SELECT \"id\" FROM \"accounts\" WHERE \"tenant\" = ? LIMIT 1) RETURNING \"id\","},
+		}, "UPDATE \"accounts\" SET \"note\" = ? WHERE (\"id\") = (SELECT \"id\" FROM \"accounts\" WHERE \"tenant\" = ? LIMIT 1) RETURNING \"id\","},
 		{"sqlite", func(c *client.Client) error {
 			_, err := c.Event.DeleteOne(ctx, query.Event.Name.Equals("dup"))
 			return err
-		}, "DELETE FROM \"events\" WHERE rowid IN (SELECT rowid FROM \"events\" WHERE \"name\" = ? LIMIT 1) RETURNING \"name\", \"n\""},
-		// Single-column global unique keys skip the redundant subquery and write WHERE directly.
+		}, "DELETE FROM \"events\" WHERE (rowid) = (SELECT rowid FROM \"events\" WHERE \"name\" = ? LIMIT 1) RETURNING \"name\", \"n\""},
+		// A PostgreSQL unique key can be deferred. Always lock just one target.
 		{"postgresql", func(c *client.Client) error {
 			_, err := c.Account.UpdateOne(ctx, query.Account.Id.Equals(7), query.Account.Note.Set("n"))
 			return err
-		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE \"id\" = $2 RETURNING \"id\","},
+		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE (\"id\") = (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"id\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
 		{"postgresql", func(c *client.Client) error {
 			_, err := c.Account.DeleteOne(ctx, query.Account.Code.Equals("c1"))
 			return err
-		}, "DELETE FROM \"audit\".\"accounts\" WHERE \"code\" = $1 RETURNING \"id\","},
+		}, "DELETE FROM \"audit\".\"accounts\" WHERE (\"id\") = (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"code\" = $1 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
 		{"sqlite", func(c *client.Client) error {
 			_, err := c.Account.UpdateOne(ctx, query.Account.Id.Equals(7), query.Account.Note.Set("n"))
 			return err
 		}, "UPDATE \"accounts\" SET \"note\" = ? WHERE \"id\" = ? RETURNING \"id\","},
-		// Partial unique indexes (nickname) must NOT take the direct-WHERE fast path.
+		// Partial unique indexes also use the single-row guard.
 		{"postgresql", func(c *client.Client) error {
 			nick := "a"
 			_, err := c.Account.UpdateOne(ctx, query.Account.Nickname.Equals(&nick), query.Account.Note.Set("n"))
 			return err
-		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE \"id\" IN (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"nickname\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
+		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE (\"id\") = (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"nickname\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
 	}
 	for _, tt := range tests {
 		c := openFeatureClient(t, tt.dialect)
@@ -735,6 +735,20 @@ func roundTripList[T any](t *testing.T, dialect string, in []T) []T {
 		t.Fatalf("%s Scan(%#v): %v", dialect, v, err)
 	}
 	return out
+}
+
+func TestPGArrayQuotedCommasDoNotInflateCapacity(t *testing.T) {
+	// Test both the specialized string decoder and the named-type fallback.
+	type label string
+	text := strings.Repeat(",", 1<<20)
+	plain := roundTripList(t, "postgresql", []string{text})
+	named := roundTripList(t, "postgresql", []label{label(text)})
+	if len(plain) != 1 || plain[0] != text || len(named) != 1 || string(named[0]) != text {
+		t.Fatal("quoted element did not round trip")
+	}
+	if cap(plain) > 512 || cap(named) > 512 {
+		t.Fatalf("one element reserved %d / %d slots", cap(plain), cap(named))
+	}
 }
 
 func TestListCodecRoundTrips(t *testing.T) {
@@ -1227,7 +1241,7 @@ func TestSQLiteFastPathsNoAliasingOrRegressions(t *testing.T) {
 		t.Fatalf("FindFirst miss error = %v, want sql.ErrNoRows", err)
 	}
 
-	// UpdateOne & DeleteOne unique-key direct-WHERE fast path: hit and (nil, nil) miss.
+	// UpdateOne & DeleteOne unique-key predicates: hit and (nil, nil) miss.
 	upd, err := c.Account.UpdateOne(ctx, query.Account.Id.Equals(rows[0].Id), query.Account.Note.Set("updated-by-pk"))
 	if err != nil || upd == nil || upd.Note == nil || *upd.Note != "updated-by-pk" {
 		t.Fatalf("UpdateOne by PK = %#v, %v", upd, err)
