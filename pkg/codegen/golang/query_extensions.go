@@ -165,7 +165,12 @@ func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, a
 		if !guard || c.dialect == "mysql" {
 			return fmt.Errorf("excluded comparison requires PostgreSQL or SQLite UpsertOneIf")
 		}
-		b.WriteString("gco_target." + field + " " + w.Operator + "." + field)
+		b.WriteString("gco_target.")
+		b.WriteString(field)
+		b.WriteByte(' ')
+		b.WriteString(w.Operator)
+		b.WriteByte('.')
+		b.WriteString(field)
 		return nil
 	}
 	if guard && c.dialect != "mysql" {
@@ -190,31 +195,38 @@ func appendExcluded(b *strings.Builder, c *Client, col query.ExcludedColumn, all
 	return nil
 }
 
-func conflictColumns[W predicateType](c *Client, clause W, quote func(*Client, string) (string, error)) ([]string, error) {
+func appendConflictCols[W predicateType](qb *strings.Builder, c *Client, clause W, quote func(*Client, string) (string, error), cols *[]string, n *int) error {
 	w := predicateData(clause)
 	if w.Field == "__AND__" {
 		subs, ok := w.Value.([]W)
 		if !ok || len(subs) == 0 {
-			return nil, fmt.Errorf("UpsertOne: AND where clause needs equality clauses")
+			return fmt.Errorf("UpsertOne: AND where clause needs equality clauses")
 		}
-		cols := make([]string, 0, len(subs))
 		for _, sub := range subs {
-			fields, err := conflictColumns(c, sub, quote)
-			if err != nil {
-				return nil, err
+			if err := appendConflictCols(qb, c, sub, quote, cols, n); err != nil {
+				return err
 			}
-			cols = append(cols, fields...)
 		}
-		return cols, nil
+		return nil
 	}
 	if w.Operator != "=" || strings.HasPrefix(w.Field, "__") {
-		return nil, fmt.Errorf("UpsertOne: expected equality on a unique key")
+		return fmt.Errorf("UpsertOne: expected equality on a unique key")
 	}
 	field, err := quote(c, w.Field)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return []string{field}, nil
+	if cols != nil {
+		*cols = append(*cols, field)
+	}
+	if qb != nil {
+		if *n > 0 {
+			qb.WriteString(", ")
+		}
+		*n++
+		qb.WriteString(field)
+	}
+	return nil
 }
 
 type setData struct {
@@ -237,14 +249,61 @@ func assignmentField(s setData) string {
 }
 
 func sameKeyValue(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	a, b = driverArg(a), driverArg(b)
+	if a == nil || b == nil {
+		return false
+	}
+	switch a.(type) {
+	case string, int64, uint64, bool:
+		return a == b
+	}
 	x, y := reflect.Indirect(reflect.ValueOf(a)), reflect.Indirect(reflect.ValueOf(b))
 	// A typed nil slice (for example []byte(nil)) can bind SQL NULL.
 	return x.IsValid() && y.IsValid() && !(x.Kind() == reflect.Slice && x.IsNil()) && reflect.DeepEqual(x.Interface(), y.Interface())
 }
 
+func checkUpsertColumn[S setType](field string, val any, create, update []S, conditional bool) error {
+	found := false
+	for _, value := range create {
+		s := setData(value)
+		if s.Field != field {
+			continue
+		}
+		if found || !sameKeyValue(s.Value, val) {
+			return fmt.Errorf("create must match the conflict key %s", field)
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("missing conflict column %s in create", field)
+	}
+	for _, value := range update {
+		s := setData(value)
+		// Legacy MySQL UpsertOne accepts the same key on both sides.
+		if assignmentField(s) == field && (conditional || !sameKeyValue(val, s.Value)) {
+			return fmt.Errorf("cannot update conflict column %s", field)
+		}
+	}
+	return nil
+}
+
 // Check the actual key values as well as the fields. An unrelated unique
 // constraint must never redirect an update. Use raw, mapped column names.
 func checkUpsertTarget[W predicateType, S setType](where W, create, update []S, conditional bool, keys [][]string) error {
+	if w := predicateData(where); w.Field != "__AND__" {
+		if err := checkUpsertColumn(w.Field, w.Value, create, update, conditional); err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if len(key) == 1 && key[0] == w.Field {
+				return nil
+			}
+		}
+		return fmt.Errorf("expected a global unique key")
+	}
 	var target []string
 	var visit func(W) error
 	visit = func(clause W) error {
@@ -262,28 +321,7 @@ func checkUpsertTarget[W predicateType, S setType](where W, create, update []S, 
 			return nil
 		}
 		target = append(target, w.Field)
-		found := false
-		for _, value := range create {
-			s := setData(value)
-			if s.Field != w.Field {
-				continue
-			}
-			if found || !sameKeyValue(s.Value, w.Value) {
-				return fmt.Errorf("create must match the conflict key %s", w.Field)
-			}
-			found = true
-		}
-		if !found {
-			return fmt.Errorf("missing conflict column %s in create", w.Field)
-		}
-		for _, value := range update {
-			s := setData(value)
-			// Legacy MySQL UpsertOne accepts the same key on both sides.
-			if assignmentField(s) == w.Field && (conditional || !sameKeyValue(w.Value, s.Value)) {
-				return fmt.Errorf("cannot update conflict column %s", w.Field)
-			}
-		}
-		return nil
+		return checkUpsertColumn(w.Field, w.Value, create, update, conditional)
 	}
 	if err := visit(where); err != nil {
 		return err
@@ -297,23 +335,23 @@ func checkUpsertTarget[W predicateType, S setType](where W, create, update []S, 
 	return fmt.Errorf("expected a global unique key")
 }
 
-func upsertGuard[W predicateType, S setType](c *Client, condition W, create int, update []S, quote func(*Client, string) (string, error), encode func(*Client, string, any) any) (string, []any, error) {
-	if len(update) == 0 {
-		return "", nil, fmt.Errorf("UpsertOneIf requires update fields")
+func checkUpsertIf(dialect string, updateLen int) error {
+	if updateLen == 0 {
+		return fmt.Errorf("UpsertOneIf requires update fields")
 	}
-	switch c.dialect {
-	case "postgresql", "sqlite", "mysql":
-	default:
-		return "", nil, fmt.Errorf("UpsertOneIf unsupported on %s", c.dialect)
+	if dialect != "postgresql" && dialect != "sqlite" && dialect != "mysql" {
+		return fmt.Errorf("UpsertOneIf unsupported on %s", dialect)
+	}
+	return nil
+}
+
+func upsertGuard[W predicateType](c *Client, condition W, updateLen int, quote func(*Client, string) (string, error), encode func(*Client, string, any) any) (string, []any, error) {
+	if err := checkUpsertIf(c.dialect, updateLen); err != nil {
+		return "", nil, err
 	}
 	var b strings.Builder
 	var args []any
-	idx := create
-	for _, set := range update {
-		if _, excluded := setData(set).Value.(query.ExcludedColumn); !excluded {
-			idx++
-		}
-	}
+	var idx int
 	if err := appendPredicate(&b, c, condition, &idx, &args, quote, encode, true); err != nil {
 		return "", nil, fmt.Errorf("UpsertOneIf: %w", err)
 	}

@@ -70,11 +70,43 @@ import (
 )
 
 var (
-	benchTime      = time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
-	accountCols    = []string{"id", "email", "name", "score", "tags", "created_at", "updated_at"}
-	accountRow1    = [][]driver.Value{{"c0001", "ada@example.com", "Ada", int64(42), "{\"go\",\"orm\",\"pg\"}", benchTime, benchTime}}
-	accountRows100 = makeAccountRows(100)
+	benchTime               = time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	accountCols             = []string{"id", "email", "name", "score", "tags", "created_at", "updated_at"}
+	accountRow1             = [][]driver.Value{{"c0001", "ada@example.com", "Ada", int64(42), "{\"go\",\"orm\",\"pg\"}", benchTime, benchTime}}
+	accountRows100          = makeAccountRows(100)
+	mysqlAccountRow1        = [][]driver.Value{{"c0001", "ada@example.com", "Ada", int64(42), []byte("[\"go\",\"orm\",\"mysql\"]"), benchTime, benchTime}}
+	mysqlAccountRows100     = makeMySQLAccountRows(100, false)
+	mysqlAccountRows100Text = makeMySQLAccountRows(100, true)
+	groupRows50             = makeGroupRows(50)
 )
+
+func makeMySQLAccountRows(n int, textTime bool) [][]driver.Value {
+	rows := make([][]driver.Value, n)
+	var ts any = benchTime
+	if textTime {
+		ts = []byte("2026-12-27 10:00:00.123")
+	}
+	for i := range rows {
+		rows[i] = []driver.Value{
+			fmt.Sprintf("c%04d", i),
+			fmt.Sprintf("user%d@example.com", i),
+			"Ada",
+			int64(i),
+			[]byte("[\"go\",\"orm\",\"mysql\"]"),
+			ts,
+			ts,
+		}
+	}
+	return rows
+}
+
+func makeGroupRows(n int) [][]driver.Value {
+	rows := make([][]driver.Value, n)
+	for i := range rows {
+		rows[i] = []driver.Value{fmt.Sprintf("g%02d", i), int64(i), int64(3), float64(6)}
+	}
+	return rows
+}
 
 func makeAccountRows(n int) [][]driver.Value {
 	rows := make([][]driver.Value, n)
@@ -98,9 +130,15 @@ func (benchDriver) Open(name string) (driver.Conn, error) { return benchConn{mod
 
 type benchConn struct{ mode string }
 
-func (benchConn) Prepare(string) (driver.Stmt, error) { return nil, nil }
-func (benchConn) Close() error                        { return nil }
-func (benchConn) Begin() (driver.Tx, error)           { return nil, nil }
+type benchTx struct{}
+
+func (benchTx) Commit() error   { return nil }
+func (benchTx) Rollback() error { return nil }
+
+func (benchConn) Prepare(string) (driver.Stmt, error)                         { return nil, nil }
+func (benchConn) Close() error                                                { return nil }
+func (benchConn) Begin() (driver.Tx, error)                                   { return benchTx{}, nil }
+func (benchConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) { return benchTx{}, nil }
 
 func (c benchConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	switch c.mode {
@@ -108,8 +146,22 @@ func (c benchConn) QueryContext(_ context.Context, q string, _ []driver.NamedVal
 		return &benchRows{cols: []string{"count", "sum", "max"}, rows: [][]driver.Value{{int64(2), float64(12), int64(9)}}}, nil
 	case "group":
 		return &benchRows{cols: []string{"email", "score", "count", "sum"}, rows: [][]driver.Value{{"a", int64(2), int64(3), float64(6)}}}, nil
+	case "group50":
+		return &benchRows{cols: []string{"email", "score", "count", "sum"}, rows: groupRows50}, nil
 	case "100":
 		return &benchRows{cols: accountCols, rows: accountRows100}, nil
+	case "mysql_100":
+		return &benchRows{cols: accountCols, rows: mysqlAccountRows100}, nil
+	case "mysql_100_text":
+		return &benchRows{cols: accountCols, rows: mysqlAccountRows100Text}, nil
+	case "mysql_1":
+		if strings.HasPrefix(q, "SELECT 1 ") {
+			return &benchRows{cols: []string{"1"}, rows: [][]driver.Value{{int64(1)}}}, nil
+		}
+		if strings.HasPrefix(q, "SELECT (") {
+			return &benchRows{cols: []string{"allowed"}, rows: [][]driver.Value{{true}}}, nil
+		}
+		return &benchRows{cols: accountCols, rows: mysqlAccountRow1}, nil
 	}
 	return &benchRows{cols: accountCols, rows: accountRow1}, nil
 }
@@ -396,6 +448,170 @@ func BenchmarkGeneratedUpsertOneIf(b *testing.B) {
 			[]query.AccountSetClause{f.Score.SetExcluded()}, f.Score.LtExcluded())
 		if err != nil || !ok || row == nil {
 			b.Fatal(row, ok, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLFindMany100Rows(b *testing.B) {
+	c := openBenchClient(b, "mysql_100", "mysql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rows, err := c.Account.Query().
+			Where(query.Account.Score.Gte(10)).
+			OrderBy(query.Account.CreatedAt.Desc()).
+			Take(100).
+			Do(ctx)
+		if err != nil || len(rows) != 100 {
+			b.Fatalf("len=%d err=%v", len(rows), err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLFindMany100RowsTextTime(b *testing.B) {
+	c := openBenchClient(b, "mysql_100_text", "mysql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rows, err := c.Account.Query().
+			Where(query.Account.Score.Gte(10)).
+			Take(100).
+			Do(ctx)
+		if err != nil || len(rows) != 100 {
+			b.Fatalf("len=%d err=%v", len(rows), err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLCreateOne(b *testing.B) {
+	c := openBenchClient(b, "mysql_1", "mysql")
+	ctx := context.Background()
+	tags := []string{"go", "orm", "mysql"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.Create().
+			Set(
+				query.Account.Email.Set("ada@example.com"),
+				query.Account.Name.Set("Ada"),
+				query.Account.Tags.Set(tags),
+			).
+			Do(ctx)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLBulkCreate1000(b *testing.B) {
+	c := openBenchClient(b, "mysql_1", "mysql")
+	ctx := context.Background()
+	inputs := make([]query.AccountCreateInput, 1000)
+	score := 5
+	for i := range inputs {
+		inputs[i] = query.AccountCreateInput{
+			Id:    fmt.Sprintf("id_%d", i),
+			Email: fmt.Sprintf("u%d@example.com", i),
+			Score: &score,
+			Tags:  []string{"a", "b"},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.Account.BulkCreate(inputs).BatchSize(500).Do(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLUpdateOne(b *testing.B) {
+	c := openBenchClient(b, "mysql_1", "mysql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.Account.Update().
+			Where(query.Account.Id.Equals("c0001")).
+			Set(query.Account.Name.Set("Ada Lovelace")).
+			Do(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLUpsertOne(b *testing.B) {
+	c := openBenchClient(b, "mysql_1", "mysql")
+	ctx := context.Background()
+	tags := []string{"go", "orm"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.UpsertOne(ctx,
+			query.Account.Email.Equals("ada@example.com"),
+			[]query.AccountSetClause{
+				query.Account.Id.Set("c0001"),
+				query.Account.Email.Set("ada@example.com"),
+				query.Account.Name.Set("Ada"),
+				query.Account.Tags.Set(tags),
+			},
+			[]query.AccountSetClause{
+				query.Account.Name.Set("Ada Lovelace"),
+			},
+		)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLUpsertOneIf(b *testing.B) {
+	c := openBenchClient(b, "mysql_1", "mysql")
+	ctx := context.Background()
+	f := query.Account
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, ok, err := c.Account.UpsertOneIf(ctx, f.Email.Equals("ada@example.com"),
+			[]query.AccountSetClause{f.Id.Set("c0001"), f.Email.Set("ada@example.com"), f.Score.Set(42)},
+			[]query.AccountSetClause{f.Score.Set(43)}, f.Score.Lt(43))
+		if err != nil || !ok || row == nil {
+			b.Fatal(row, ok, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedMySQLFindManyIn128(b *testing.B) {
+	c := openBenchClient(b, "mysql_1", "mysql")
+	ctx := context.Background()
+	ids := make([]string, 128)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("c%04d", i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rows, err := c.Account.Query().
+			Where(query.Account.Id.In(ids...)).
+			Do(ctx)
+		if err != nil || len(rows) != 1 {
+			b.Fatalf("len=%d err=%v", len(rows), err)
+		}
+	}
+}
+
+func BenchmarkGeneratedGroupBy50Rows(b *testing.B) {
+	c := openBenchClient(b, "group50", "mysql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rows, err := c.Account.GroupBy(ctx, []string{query.AccountEmailColumn, query.AccountScoreColumn},
+			query.AccountAggregateOption{Fn: "SUM", Field: query.AccountScoreColumn})
+		if err != nil || len(rows) != 50 {
+			b.Fatalf("len=%d err=%v", len(rows), err)
 		}
 	}
 }

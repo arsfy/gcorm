@@ -60,39 +60,58 @@ func upsertKeyLiterals(m *ir.Model) string {
 
 // Keep the locking protocol identical in the emitter and template paths.
 const mysqlUpsertHelpers = `
+var mysqlReadCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+
 // MySQL's ON DUPLICATE KEY UPDATE can select a different unique key. Lock
 // the requested row and read the result in the same transaction instead.
 func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, dest ...any) (bool, error) {
 	var skipped bool
 	var conflict error
-	run := func(tx *Client) error {
-		lookup := "SELECT " + columns + " FROM " + table + " WHERE " + predicate + " LIMIT 1 FOR UPDATE"
-		read := func() error {
-			return tx.executor.QueryRowContext(ctx, lookup, keyArgs...).Scan(dest...)
-		}
-		// The filter belongs in the projection. Putting it in WHERE would
-		// confuse a rejected update with a missing key and attempt an insert.
+	where := " WHERE " + predicate + " LIMIT 1"
+	fromWhere := " FROM " + table + where
+	var lockQ, updateQ string
+	readQ := "SELECT " + columns + fromWhere
+	var guardExecArgs, updateExecArgs []any
+
+	if guard != "" {
+		lockQ = "SELECT (" + guard + ") IS TRUE" + fromWhere + " FOR UPDATE"
+		guardExecArgs = make([]any, len(guardArgs)+len(keyArgs))
+		copy(guardExecArgs, guardArgs)
+		copy(guardExecArgs[len(guardArgs):], keyArgs)
+	} else if update != "" {
+		lockQ = "SELECT 1" + fromWhere + " FOR UPDATE"
+	} else {
+		readQ += " FOR UPDATE"
+	}
+	if update != "" {
+		updateQ = "UPDATE " + table + " SET " + update + where
+		updateExecArgs = make([]any, len(updateArgs)+len(keyArgs))
+		copy(updateExecArgs, updateArgs)
+		copy(updateExecArgs[len(updateArgs):], keyArgs)
+	}
+
+	run := func(state *clientTx) error {
+		exec := state.sqlTx
 		var err error
-		if guard == "" {
-			err = read()
-		} else {
-			q := "SELECT (" + guard + ") IS TRUE FROM " + table + " WHERE " + predicate + " LIMIT 1 FOR UPDATE"
+		if guard != "" {
 			var allowed bool
-			err = tx.executor.QueryRowContext(ctx, q, append(guardArgs, keyArgs...)...).Scan(&allowed)
+			err = exec.QueryRowContext(ctx, lockQ, guardExecArgs...).Scan(&allowed)
 			if err == nil && !allowed {
 				skipped = true
 				return nil
 			}
+		} else if update != "" {
+			var one int
+			err = exec.QueryRowContext(ctx, lockQ, keyArgs...).Scan(&one)
+		} else {
+			err = exec.QueryRowContext(ctx, readQ, keyArgs...).Scan(dest...)
 		}
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if conflict != nil {
 				return c.dbError(conflict)
 			}
-			if _, err := tx.executor.ExecContext(ctx, insert, createArgs...); err != nil {
-				// Concurrent first inserts may race for the same key.
-				// Recheck only after rolling back our own transaction. Never
-				// replay a caller's transaction or retry an ambiguous commit.
+			if _, err := exec.ExecContext(ctx, insert, createArgs...); err != nil {
 				if c.tx == nil && mysqlInsertConflict(err) {
 					conflict = err
 					return err
@@ -104,27 +123,25 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 		case update == "":
 			return nil
 		default:
-			q := "UPDATE " + table + " SET " + update + " WHERE " + predicate + " LIMIT 1"
-			if _, err := tx.executor.ExecContext(ctx, q, append(updateArgs, keyArgs...)...); err != nil {
+			if _, err := exec.ExecContext(ctx, updateQ, updateExecArgs...); err != nil {
 				return c.dbError(err)
 			}
 		}
-		return c.dbError(read())
+		return c.dbError(exec.QueryRowContext(ctx, readQ, keyArgs...).Scan(dest...))
 	}
-	// Avoid taking gap locks for missing keys. Inside an existing Tx,
-	// TxWithOptions uses a savepoint and preserves the caller's isolation.
-	opts := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
-	err := c.TxWithOptions(ctx, opts, run)
+	err := c.runTx(ctx, mysqlReadCommitted, run)
 	if conflict != nil && ctx.Err() == nil {
-		err = c.TxWithOptions(ctx, opts, run)
+		err = c.runTx(ctx, mysqlReadCommitted, run)
 	} else if conflict != nil {
 		err = c.dbError(conflict)
 	}
 	return !skipped && err == nil, err
 }
 
-// Read the driver's error number without requiring a MySQL dependency.
 func mysqlInsertConflict(err error) bool {
+	if err == nil {
+		return false
+	}
 	v := reflect.Indirect(reflect.ValueOf(err))
 	if v.Kind() != reflect.Struct || v.Type().Name() != "MySQLError" {
 		return false

@@ -81,6 +81,11 @@ func (p generationPlan) emitHelpers(w *codeWriter) {
 	w.str(listValueType)
 	if p.scanLists() {
 		w.str(listScanHelpers)
+		if p.lists {
+			w.str(listScanFastHelpers)
+		} else {
+			w.str(listScanFastStub)
+		}
 		w.str(arrayElementHelper)
 	}
 	w.str(timeHelpers)

@@ -510,6 +510,38 @@ func (c *Client) placeholder(n int) string {
 	return "?"
 }
 
+func driverArg(v any) any {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int16:
+		return int64(x)
+	case *string:
+		if x != nil {
+			return *x
+		}
+		return nil
+	case *int:
+		if x != nil {
+			return int64(*x)
+		}
+		return nil
+	case *int64:
+		if x != nil {
+			return *x
+		}
+		return nil
+	case *bool:
+		if x != nil {
+			return *x
+		}
+		return nil
+	}
+	return v
+}
+
 func (c *Client) quoteIdentifier(name string) string {
 	if c.dialect == "mysql" {
 		quote := string(rune(96))
@@ -1354,6 +1386,12 @@ func (c *Client) Tx(ctx context.Context, fn func(tx *Client) error) error {
 // with opts (isolation level, read-only). When called on an active transaction
 // client, it opens a nested SAVEPOINT instead.
 func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Client) error) error {
+	return c.runTx(ctx, opts, func(state *clientTx) error {
+		return fn(c.withTx(state))
+	})
+}
+
+func (c *Client) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*clientTx) error) error {
 	if c.tx != nil {
 		return c.savepointTx(ctx, fn)
 	}
@@ -1361,20 +1399,14 @@ func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func
 	if err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
-
-	txClient := c.withTx(&clientTx{sqlTx: sqlTx, readOnly: opts != nil && opts.ReadOnly})
+	state := &clientTx{sqlTx: sqlTx, readOnly: opts != nil && opts.ReadOnly}
 	completed := false
-
 	defer func() {
 		if !completed {
 			_ = sqlTx.Rollback()
 		}
-		if p := recover(); p != nil {
-			panic(p)
-		}
 	}()
-
-	if err := fn(txClient); err != nil {
+	if err := fn(state); err != nil {
 		completed = true
 		_ = sqlTx.Rollback()
 		return err
@@ -1392,7 +1424,7 @@ func (c *Client) withTx(state *clientTx) *Client {
 }
 
 // savepointTx runs fn inside a SAVEPOINT of the enclosing transaction.
-func (c *Client) savepointTx(ctx context.Context, fn func(tx *Client) error) (err error) {
+func (c *Client) savepointTx(ctx context.Context, fn func(*clientTx) error) (err error) {
 	spID := c.tx.savepoints.Add(1)
 	name := fmt.Sprintf("gco_sp_%d", spID)
 	if _, err := c.tx.sqlTx.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
@@ -1414,7 +1446,7 @@ func (c *Client) savepointTx(ctx context.Context, fn func(tx *Client) error) (er
 		_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+name)
 	}()
 
-	if err := fn(c.withTx(c.tx)); err != nil {
+	if err := fn(c.tx); err != nil {
 		return err
 	}
 	if _, err := c.tx.sqlTx.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
@@ -2320,20 +2352,20 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 	}
-	conflictCols, err := conflictColumns(a.client, where, quote{{$model.Name}}Field)
-	if err != nil { return nil, err }
-	var guard string
-	var guardArgs []any
+	var conflictCols []string
+	if err := appendConflictCols(nil, a.client, where, quote{{$model.Name}}Field, &conflictCols, nil); err != nil { return nil, err }
 	if condition != nil || a.client.dialect == "mysql" {
 		if err := checkUpsertTarget(where, create, update, condition != nil, {{upsertKeys $model}}); err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 		}
 	}
-	if condition != nil {
-		guard, guardArgs, err = upsertGuard(a.client, *condition, len(create), update, quote{{$model.Name}}Field, encode{{$model.Name}}Value)
-		if err != nil { return nil, err }
-	}
 	if a.client.dialect == "mysql" {
+		var guard string
+		var guardArgs []any
+		if condition != nil {
+			guard, guardArgs, err = upsertGuard(a.client, *condition, len(update), quote{{$model.Name}}Field, encode{{$model.Name}}Value)
+			if err != nil { return nil, err }
+		}
 		predicate, keyArgs, err := build{{$model.Name}}Where(a.client, []query.{{$model.Name}}WhereClause{where}, &argIdx)
 		if err != nil { return nil, err }
 		var item model.{{$model.Name}}
@@ -2344,13 +2376,19 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 		if !applied { return nil, nil }
 		return &item, nil
 	}
+	if condition != nil {
+		if err := checkUpsertIf(a.client.dialect, len(update)); err != nil { return nil, err }
+	}
 	args = append(args, updateArgs...)
 {{upsertIndexGuard $model}}	q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
 	if len(update) > 0 {
 		q += " UPDATE SET " + updateSQL
 		if condition != nil {
-			q += " WHERE " + guard
-			args = append(args, guardArgs...)
+			var gb strings.Builder
+			if err := appendPredicate(&gb, a.client, *condition, &argIdx, &args, quote{{$model.Name}}Field, encode{{$model.Name}}Value, true); err != nil {
+				return nil, fmt.Errorf("UpsertOneIf: %w", err)
+			}
+			q += " WHERE " + gb.String()
 		}
 	} else {
 		q += " NOTHING"

@@ -522,6 +522,24 @@ func TestUpsertConflictTargets(t *testing.T) {
 		}
 	})
 
+	t.Run("mysql non-empty update uses SELECT 1 existence lock", func(t *testing.T) {
+		c := openFeatureClient(t, "mysql")
+		if _, err := c.Account.UpsertOne(ctx, query.Account.Code.Equals("k1"),
+			[]query.AccountSetClause{query.Account.Code.Set("k1"), query.Account.Tenant.Set("t"), query.Account.Email.Set("e")},
+			[]query.AccountSetClause{query.Account.Note.Set("v2")}); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("error = %v, want wrapped sql.ErrNoRows on empty capture rows", err)
+		}
+		stmts := captured()
+		if len(stmts) != 3 || !strings.HasPrefix(stmts[0].query, "SELECT 1 FROM ") ||
+			!strings.HasSuffix(stmts[0].query, " LIMIT 1 FOR UPDATE") ||
+			!strings.HasPrefix(stmts[1].query, "INSERT INTO ") ||
+			!strings.HasPrefix(stmts[2].query, "SELECT ") ||
+			!strings.HasSuffix(stmts[2].query, " LIMIT 1") ||
+			strings.HasSuffix(stmts[2].query, " FOR UPDATE") {
+			t.Fatalf("unexpected mysql update upsert statements: %+v", stmts)
+		}
+	})
+
 	t.Run("mysql validates key before writing", func(t *testing.T) {
 		c := openFeatureClient(t, "mysql")
 		create := []query.AccountSetClause{query.Account.Code.Set("k1"), query.Account.Tenant.Set("t"), query.Account.Email.Set("e")}
@@ -795,11 +813,19 @@ func TestErrorHandlerWrapsDatabaseErrors(t *testing.T) {
 const listCodecInternalTestSource = `package client
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"fmt"
+	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"example.com/gentest/gen/query"
 )
 
 func roundTripList[T any](t *testing.T, dialect string, in []T) []T {
@@ -834,6 +860,9 @@ func TestListCodecRoundTrips(t *testing.T) {
 	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
 		if got := roundTripList(t, dialect, []string{"plain", "tags", "go-orm"}); !reflect.DeepEqual(got, []string{"plain", "tags", "go-orm"}) {
 			t.Errorf("%s plain strings = %#v", dialect, got)
+		}
+		if got := roundTripList(t, dialect, []string{"中文", "go-🚀", "plain"}); !reflect.DeepEqual(got, []string{"中文", "go-🚀", "plain"}) {
+			t.Errorf("%s utf8 strings = %#v", dialect, got)
 		}
 		if got := roundTripList(t, dialect, []string{"a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ", "a<b&c>d"}); !reflect.DeepEqual(got, []string{"a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ", "a<b&c>d"}) {
 			t.Errorf("%s strings = %#v", dialect, got)
@@ -903,6 +932,231 @@ func TestListScannerParsesPostgresOutput(t *testing.T) {
 	if err := (listScanner{dialect: "postgresql", dest: &notSlice}).Scan("{}"); err == nil || !strings.Contains(err.Error(), "pointer to a slice") {
 		t.Fatalf("non-slice destination error = %v", err)
 	}
+}
+
+func TestJSONListFastScannerAndWallTimeEdgeCases(t *testing.T) {
+	var strs []string
+	if err := (listScanner{dialect: "mysql", dest: &strs}).Scan([]byte(" [ \"a\" , null , \"b\" ] ")); err != nil || !reflect.DeepEqual(strs, []string{"a", "", "b"}) {
+		t.Fatalf("mysql json strings with null = %#v, %v", strs, err)
+	}
+	if err := (listScanner{dialect: "mysql", dest: &strs}).Scan([]byte("[]")); err != nil || strs == nil || len(strs) != 0 {
+		t.Fatalf("mysql json empty = %#v, %v", strs, err)
+	}
+	var ints []int64
+	if err := (listScanner{dialect: "mysql", dest: &ints}).Scan([]byte("[1, null, -42]")); err != nil || !reflect.DeepEqual(ints, []int64{1, 0, -42}) {
+		t.Fatalf("mysql json ints with null = %#v, %v", ints, err)
+	}
+	var bools []bool
+	if err := (listScanner{dialect: "mysql", dest: &bools}).Scan([]byte("[true, null, false]")); err != nil || !reflect.DeepEqual(bools, []bool{true, false, false}) {
+		t.Fatalf("mysql json bools with null = %#v, %v", bools, err)
+	}
+	for _, bad := range []string{"[\"open", "[1, \"bad\"]", "not-json"} {
+		var out []int
+		if err := (listScanner{dialect: "mysql", dest: &out}).Scan([]byte(bad)); err == nil {
+			t.Errorf("mysql invalid json %q should fail, got %#v", bad, out)
+		}
+	}
+
+	got, err := parseScannedTime([]byte("2026-12-27 10:00:00.123"))
+	want := time.Date(2026, 12, 27, 10, 0, 0, 123000000, time.UTC)
+	if err != nil || !got.Equal(want) {
+		t.Fatalf("parseScannedTime mysql text = %v, %v", got, err)
+	}
+	gotTZ, err := parseScannedTime("2026-12-27T12:00:00+02:00")
+	if err != nil || gotTZ.UTC().Hour() != 10 {
+		t.Fatalf("parseScannedTime tz = %v, %v", gotTZ, err)
+	}
+	for _, bad := range []string{"2026-02-30 10:00:00", "2026-12-27 10:00:00.", "2026-13-01 00:00:00"} {
+		if ts, err := parseScannedTime([]byte(bad)); err == nil {
+			t.Errorf("parseScannedTime(%q) should fail, got %v", bad, ts)
+		}
+	}
+}
+
+func TestPostgresFastPathRegressions(t *testing.T) {
+	// 1. Pooled CUID generator: concurrent uniqueness across multiple buffer refills.
+	const workers, perWorker = 8, 128
+	ch := make(chan string, workers*perWorker)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				ch <- newCUID()
+			}
+		}()
+	}
+	wg.Wait()
+	close(ch)
+	seen := make(map[string]struct{}, workers*perWorker)
+	for id := range ch {
+		if len(id) != 25 || id[0] != 'c' {
+			t.Fatalf("unexpected CUID format: %q", id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate CUID generated: %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+
+	// 2. FindUnique PK fast path across PostgreSQL, SQLite, and MySQL.
+	for _, tc := range []struct {
+		dialect string
+		want    string
+	}{
+		{"postgresql", "FROM \"audit\".\"accounts\" WHERE \"id\" = $1 LIMIT 1"},
+		{"sqlite", "FROM \"accounts\" WHERE \"id\" = ? LIMIT 1"},
+		{"mysql", "FROM " + string(rune(96)) + "accounts" + string(rune(96)) + " WHERE " + string(rune(96)) + "id" + string(rune(96)) + " = ? LIMIT 1"},
+	} {
+		var gotQuery string
+		var gotArgs []driver.Value
+		db := sql.OpenDB(&stubRowsConnector{
+			onQuery: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+				gotQuery = q
+				gotArgs = make([]driver.Value, len(args))
+				for i, a := range args {
+					gotArgs[i] = a.Value
+				}
+				return &stubRows{}, nil
+			},
+		})
+		defer db.Close()
+		c := New(db, WithDialect(tc.dialect))
+		_, _ = c.Account.FindUnique(context.Background(), query.Account.Id.Equals(42))
+		if !strings.Contains(gotQuery, tc.want) {
+			t.Fatalf("%s FindUnique PK query = %q, want substring %q", tc.dialect, gotQuery, tc.want)
+		}
+		if len(gotArgs) != 1 || gotArgs[0] != int64(42) {
+			t.Fatalf("%s FindUnique PK args = %#v, want [int64(42)]", tc.dialect, gotArgs)
+		}
+	}
+
+	// 3. optStringScanner: NULL, string, owned []byte copy, and non-string fallback.
+	var sp *string
+	raw := []byte("owned")
+	if err := (optStringScanner{&sp}).Scan(raw); err != nil || sp == nil || *sp != "owned" {
+		t.Fatalf("optStringScanner([]byte) = %v, %v", sp, err)
+	}
+	raw[0] = 'X'
+	if *sp != "owned" {
+		t.Fatalf("optStringScanner aliased source []byte: got %q", *sp)
+	}
+	if err := (optStringScanner{&sp}).Scan(nil); err != nil || sp != nil {
+		t.Fatalf("optStringScanner(nil) = %v, %v", sp, err)
+	}
+	if err := (optStringScanner{&sp}).Scan(int64(99)); err != nil || sp == nil || *sp != "99" {
+		t.Fatalf("optStringScanner(int64) = %v, %v", sp, err)
+	}
+
+	// 4. appendValuesPlaceholders fast path (1..16) and fallback (>16).
+	for _, n := range []int{1, 9, 10, 16, 17} {
+		for _, dialect := range []string{"postgresql", "mysql"} {
+			c := &Client{dialect: dialect}
+			var b strings.Builder
+			c.appendValuesPlaceholders(&b, n)
+			var want strings.Builder
+			want.WriteString(") VALUES (")
+			for i := 1; i <= n; i++ {
+				if i > 1 {
+					want.WriteString(", ")
+				}
+				if dialect == "postgresql" {
+					want.WriteString(fmt.Sprintf("$%d", i))
+				} else {
+					want.WriteByte('?')
+				}
+			}
+			want.WriteByte(')')
+			if b.String() != want.String() {
+				t.Fatalf("%s appendValuesPlaceholders(%d) = %q, want %q", dialect, n, b.String(), want.String())
+			}
+		}
+	}
+
+	// 5. driverArg native value coercion.
+	sVal, iVal, i64Val, bVal := "hi", 7, int64(9), true
+	var nilStr *string
+	var nilInt *int
+	if driverArg(int(5)) != int64(5) || driverArg(int16(3)) != int64(3) || driverArg(int32(4)) != int64(4) {
+		t.Fatal("driverArg did not coerce integer scalars to int64")
+	}
+	if driverArg(&sVal) != "hi" || driverArg(nilStr) != nil || driverArg(&iVal) != int64(7) || driverArg(nilInt) != nil || driverArg(&i64Val) != int64(9) || driverArg(&bVal) != true {
+		t.Fatal("driverArg pointer handling mismatch")
+	}
+
+	// 6. Hoisted Raw[T] scanRowsToStructs: multi-row non-NULL -> NULL -> non-NULL without aliasing.
+	db := sql.OpenDB(&stubRowsConnector{
+		onQuery: func(string, []driver.NamedValue) (driver.Rows, error) {
+			return &stubRows{
+				cols: []string{"id", "note", "tags"},
+				rows: [][]driver.Value{
+					{"r1", "alice", "{\"a\",\"b\"}"},
+					{"r2", nil, nil},
+					{"r3", "bob", "{\"c\"}"},
+				},
+			}, nil
+		},
+	})
+	defer db.Close()
+	c := New(db, WithDialect("postgresql"))
+	type rawRow struct {
+		ID   string   ` + "`db:\"id\"`" + `
+		Note *string  ` + "`db:\"note\"`" + `
+		Tags []string ` + "`db:\"tags\"`" + `
+	}
+	gotRows, err := Raw[rawRow](context.Background(), c, "SELECT id, note, tags FROM t")
+	if err != nil || len(gotRows) != 3 {
+		t.Fatalf("Raw[rawRow] = %#v, %v", gotRows, err)
+	}
+	if gotRows[0].Note == nil || *gotRows[0].Note != "alice" || !reflect.DeepEqual(gotRows[0].Tags, []string{"a", "b"}) {
+		t.Fatalf("row 0 = %#v", gotRows[0])
+	}
+	if gotRows[1].Note != nil || gotRows[1].Tags != nil {
+		t.Fatalf("row 1 should have nil Note and Tags, got %#v", gotRows[1])
+	}
+	if gotRows[2].Note == nil || *gotRows[2].Note != "bob" || !reflect.DeepEqual(gotRows[2].Tags, []string{"c"}) {
+		t.Fatalf("row 2 = %#v", gotRows[2])
+	}
+	if gotRows[0].Note == gotRows[2].Note {
+		t.Fatal("row 0 and row 2 aliased the same *string pointer")
+	}
+}
+
+type stubRowsConnector struct {
+	onQuery func(string, []driver.NamedValue) (driver.Rows, error)
+}
+
+func (c *stubRowsConnector) Connect(context.Context) (driver.Conn, error) { return stubConn{c.onQuery}, nil }
+func (c *stubRowsConnector) Driver() driver.Driver                        { return nil }
+
+type stubConn struct {
+	onQuery func(string, []driver.NamedValue) (driver.Rows, error)
+}
+
+func (stubConn) Prepare(string) (driver.Stmt, error) { return nil, io.EOF }
+func (stubConn) Close() error                        { return nil }
+func (stubConn) Begin() (driver.Tx, error)           { return nil, io.EOF }
+func (c stubConn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.onQuery(q, args)
+}
+
+type stubRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *stubRows) Columns() []string { return r.cols }
+func (r *stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+
 }
 
 func TestNewCUIDIsUnique(t *testing.T) {

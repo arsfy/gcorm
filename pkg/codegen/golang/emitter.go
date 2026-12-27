@@ -120,6 +120,10 @@ type modelMeta struct {
 	pgSelectFromQuoted     string // Go constant expression for `SELECT "c1", ... FROM "t"` (or `"s"."t"`)
 	sqliteSelectFromQuoted string // Go constant expression for `SELECT "c1", ... FROM "t"`
 	mySelectFromQuoted     string // Go constant expression for "SELECT `c1`, ... FROM `t`"
+	pgPKWhereQuoted        string // Go string literal for ` WHERE "pk" = $1 LIMIT 1`
+	sqlitePKWhereQuoted    string // Go string literal for ` WHERE "pk" = ? LIMIT 1`
+	myPKWhereQuoted        string // Go string literal for " WHERE `pk` = ? LIMIT 1"
+	pgSelectLen            int
 	pgInsertPrefixQuoted   string // Go string literal of `INSERT INTO "t" ("w1", ...) VALUES `
 	myInsertPrefixQuoted   string // Go string literal of "INSERT INTO `t` (`w1`, ...) VALUES "
 	firstMyWritableQuoted  string // Go string literal of first writable MySQL quoted column
@@ -286,20 +290,27 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 			scanDestsClient.WriteByte('}')
 		case fm.isDateTime:
 			if fm.field.IsOptional {
-				scanDests.WriteString("optTimeScanner{dest: ")
+				scanDests.WriteString("optTimeScanner{")
 				scanDests.WriteString(ref)
 				scanDests.WriteByte('}')
-				scanDestsClient.WriteString("optTimeScanner{dest: ")
+				scanDestsClient.WriteString("optTimeScanner{")
 				scanDestsClient.WriteString(ref)
 				scanDestsClient.WriteByte('}')
 			} else {
-				scanDests.WriteString("timeScanner{dest: ")
+				scanDests.WriteString("timeScanner{")
 				scanDests.WriteString(ref)
 				scanDests.WriteByte('}')
-				scanDestsClient.WriteString("timeScanner{dest: ")
+				scanDestsClient.WriteString("timeScanner{")
 				scanDestsClient.WriteString(ref)
 				scanDestsClient.WriteByte('}')
 			}
+		case fm.isString && fm.field.IsOptional:
+			scanDests.WriteString("optStringScanner{")
+			scanDests.WriteString(ref)
+			scanDests.WriteByte('}')
+			scanDestsClient.WriteString("optStringScanner{")
+			scanDestsClient.WriteString(ref)
+			scanDestsClient.WriteByte('}')
 		default:
 			scanDests.WriteString(ref)
 			scanDestsClient.WriteString(ref)
@@ -309,9 +320,17 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 	mm.myColumnsCSVQuoted = strconv.Quote(myCols.String())
 	// Factor projections into constants. Go folds the concatenations at
 	// compile time, preserving a single literal on the read path.
-	mm.pgSelectFromQuoted = "\"SELECT \"+pg" + m.Name + "Columns+" + strconv.Quote(" FROM "+pgTable)
-	mm.sqliteSelectFromQuoted = "\"SELECT \"+pg" + m.Name + "Columns+" + strconv.Quote(" FROM "+barePGTable)
-	mm.mySelectFromQuoted = "\"SELECT \"+my" + m.Name + "Columns+" + strconv.Quote(" FROM "+myTable)
+	mm.pgSelectFromQuoted = "\"SELECT \" + pg" + m.Name + "Columns + " + strconv.Quote(" FROM "+pgTable)
+	mm.sqliteSelectFromQuoted = "\"SELECT \" + pg" + m.Name + "Columns + " + strconv.Quote(" FROM "+barePGTable)
+	mm.mySelectFromQuoted = "\"SELECT \" + my" + m.Name + "Columns + " + strconv.Quote(" FROM "+myTable)
+	mm.pgSelectLen = len("SELECT ") + pgCols.Len() + len(" FROM ") + len(pgTable)
+	if mm.singlePK != nil && !mm.singlePK.isList {
+		pgPKCol := quotePGIdent(mm.singlePK.colName)
+		myPKCol := quoteMySQLIdent(mm.singlePK.colName)
+		mm.pgPKWhereQuoted = strconv.Quote(" WHERE " + pgPKCol + " = $1 LIMIT 1")
+		mm.sqlitePKWhereQuoted = strconv.Quote(" WHERE " + pgPKCol + " = ? LIMIT 1")
+		mm.myPKWhereQuoted = strconv.Quote(" WHERE " + myPKCol + " = ? LIMIT 1")
+	}
 	mm.scalarColNamesCSV = scalarQuoted.String()
 	mm.scanDests = scanDests.String()
 	mm.scanDestsClient = scanDestsClient.String()
@@ -1327,15 +1346,33 @@ func (c *Client) buildBulkInsert(table string, columns []string, rows [][]any, p
 
 // clientCUIDHelpers is emitted only when at least one model uses @default(cuid()).
 const clientCUIDHelpers = `
+type cuidRandBuf struct {
+	buf [512]byte
+	pos int
+}
+
 var (
 	cuidCounter     atomic.Uint32
 	cuidFingerprint = newCUIDFingerprint()
+	cuidRandPool    = sync.Pool{New: func() any { return &cuidRandBuf{pos: 512} }}
 )
 
 const cuidBlockSize = 36 * 36 * 36 * 36
 
 func init() {
-	cuidCounter.Store(cuidRandomUint32())
+	cuidCounter.Store(uint32(cuidRandomUint64()))
+}
+
+func cuidRandomUint64() uint64 {
+	b := cuidRandPool.Get().(*cuidRandBuf)
+	if b.pos+8 > len(b.buf) {
+		_, _ = cryptorand.Read(b.buf[:])
+		b.pos = 0
+	}
+	v := binary.BigEndian.Uint64(b.buf[b.pos : b.pos+8])
+	b.pos += 8
+	cuidRandPool.Put(b)
+	return v
 }
 
 // newCUID returns a 25-character collision-resistant id in the cuid layout:
@@ -1343,10 +1380,9 @@ func init() {
 func newCUID() string {
 	var out [25]byte
 	var tmp [16]byte
-	var rnd [8]byte
-	_, _ = cryptorand.Read(rnd[:])
-	r1 := binary.BigEndian.Uint32(rnd[0:4])
-	r2 := binary.BigEndian.Uint32(rnd[4:8])
+	rnd := cuidRandomUint64()
+	r1 := uint32(rnd >> 32)
+	r2 := uint32(rnd)
 	out[0] = 'c'
 	writeCUIDPad(out[1:9], strconv.AppendInt(tmp[:0], time.Now().UnixMilli(), 36))
 	writeCUIDPad(out[9:13], strconv.AppendUint(tmp[:0], uint64(cuidCounter.Add(1)%cuidBlockSize), 36))
@@ -1367,12 +1403,6 @@ func writeCUIDPad(dst, src []byte) {
 		dst[i] = '0'
 	}
 	copy(dst[pad:], src)
-}
-
-func cuidRandomUint32() uint32 {
-	var buf [4]byte
-	_, _ = cryptorand.Read(buf[:])
-	return binary.BigEndian.Uint32(buf[:])
 }
 
 func newCUIDFingerprint() string {
@@ -1518,6 +1548,14 @@ func (v listValue) Value() (driver.Value, error) {
 			return formatIntArray(xs, '[', ']'), nil
 		case []int16:
 			return formatIntArray(xs, '[', ']'), nil
+		case []bool:
+			return formatDelimArray(xs, '[', ']', 6, func(b *strings.Builder, flag bool) {
+				if flag {
+					b.WriteString("true")
+				} else {
+					b.WriteString("false")
+				}
+			}), nil
 		}
 	}
 	rv := reflect.ValueOf(v.list)
@@ -1591,15 +1629,11 @@ func WithDialect(d string) Option {
 	return func(c *Client) { c.dialect = d }
 }
 
-// WithErrorHandler installs a hook applied to every database error the client
-// returns (query, exec, scan, and transaction errors). The hook may classify or
-// replace the error, for example with a dialect's ClassifyError; returning nil
-// keeps the original error. Client errors still wrap the result with %w.
+// WithErrorHandler installs a hook applied to database errors returned by the client.
 func WithErrorHandler(handler func(error) error) Option {
 	return func(c *Client) { c.errorHandler = handler }
 }
 
-// dbError applies the configured error handler to a database error.
 func (c *Client) dbError(err error) error {
 	if err == nil || c.errorHandler == nil {
 		return err
@@ -1624,24 +1658,21 @@ func (c *Client) DB() *sql.DB {
 	return c.db
 }
 
-var pgPlaceholders = [65]string{
+var pgPlaceholders = [33]string{
 	"", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "$16",
 	"$17", "$18", "$19", "$20", "$21", "$22", "$23", "$24", "$25", "$26", "$27", "$28", "$29", "$30", "$31", "$32",
-	"$33", "$34", "$35", "$36", "$37", "$38", "$39", "$40", "$41", "$42", "$43", "$44", "$45", "$46", "$47", "$48",
-	"$49", "$50", "$51", "$52", "$53", "$54", "$55", "$56", "$57", "$58", "$59", "$60", "$61", "$62", "$63", "$64",
 }
 
-// placeholder returns the parameter placeholder for the nth parameter (1-based).
-// appendPlaceholder writes the dialect-specific placeholder without allocating.
+// appendPlaceholder writes a SQL placeholder.
 func (c *Client) appendPlaceholder(b *strings.Builder, n int) {
 	if c.dialect == "postgresql" {
 		if n > 0 && n < len(pgPlaceholders) {
 			b.WriteString(pgPlaceholders[n])
 			return
 		}
-		b.WriteByte('$')
 		var num [20]byte
-		b.Write(strconv.AppendInt(num[:0], int64(n), 10))
+		num[0] = '$'
+		b.Write(strconv.AppendInt(num[:1], int64(n), 10))
 		return
 	}
 	b.WriteByte('?')
@@ -1676,6 +1707,58 @@ func writePair(b *strings.Builder, s1, s2 string) {
 	b.WriteString(s1)
 	b.WriteString(s2)
 }
+
+func driverArg(v any) any {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int16:
+		return int64(x)
+	case *string:
+		if x != nil {
+			return *x
+		}
+		return nil
+	case *int:
+		if x != nil {
+			return int64(*x)
+		}
+		return nil
+	case *int64:
+		if x != nil {
+			return *x
+		}
+		return nil
+	case *bool:
+		if x != nil {
+			return *x
+		}
+		return nil
+	}
+	return v
+}
+
+type optStringScanner struct{ dest **string }
+
+func (s optStringScanner) Scan(src any) error {
+	if src == nil {
+		*s.dest = nil
+		return nil
+	}
+	var v string
+	switch x := src.(type) {
+	case string:
+		v = x
+	case []byte:
+		v = string(x)
+	default:
+		v = fmt.Sprint(x)
+	}
+	*s.dest = &v
+	return nil
+}
 `
 
 const aggregateExpression = `
@@ -1689,15 +1772,30 @@ func appendAggExpr(b *strings.Builder, fn, field string) {
 `
 
 const orderingHelpers = `
-func validOrderDirection(dir string) (string, error) {
-	if dir == "ASC" || dir == "DESC" {
-		return dir, nil
+func appendOrderBy[T ~struct{ Field, Direction string }](qb *strings.Builder, c *Client, orderBys []T, quote func(*Client, string) (string, error)) error {
+	if len(orderBys) == 0 {
+		return nil
 	}
-	upper := strings.ToUpper(dir)
-	if upper != "ASC" && upper != "DESC" {
-		return "", fmt.Errorf("invalid order direction %q", dir)
+	qb.WriteString(" ORDER BY ")
+	for i, option := range orderBys {
+		ob := struct{ Field, Direction string }(option)
+		if i > 0 {
+			qb.WriteString(", ")
+		}
+		field, err := quote(c, ob.Field)
+		if err != nil {
+			return err
+		}
+		dir := ob.Direction
+		if dir != "ASC" && dir != "DESC" {
+			if dir = strings.ToUpper(dir); dir != "ASC" && dir != "DESC" {
+				return fmt.Errorf("invalid order direction %q", ob.Direction)
+			}
+		}
+		writePair(qb, field, " ")
+		qb.WriteString(dir)
 	}
-	return upper, nil
+	return nil
 }
 
 func appendLimitOffset(b *strings.Builder, dialect string, take int, hasTake bool, skip int, hasSkip bool) {
@@ -1720,8 +1818,26 @@ func appendLimitOffset(b *strings.Builder, dialect string, take int, hasTake boo
 	}
 }
 
+const (
+	pgValuesPrefix = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16"
+	qValuesPrefix  = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+)
+
 func (c *Client) appendValuesPlaceholders(b *strings.Builder, n int) {
 	b.WriteString(") VALUES (")
+	if n > 0 && n <= 16 {
+		if c.dialect == "postgresql" {
+			end := 4*n - 2
+			if n > 9 {
+				end = 34 + 5*(n-9)
+			}
+			b.WriteString(pgValuesPrefix[:end])
+		} else {
+			b.WriteString(qValuesPrefix[:3*n-2])
+		}
+		b.WriteByte(')')
+		return
+	}
 	for i := 1; i <= n; i++ {
 		if i > 1 {
 			b.WriteString(", ")
@@ -1747,7 +1863,6 @@ func (c *Client) quoteIdentifier(name string) string {
 	return "\"" + strings.ReplaceAll(name, "\"", "\"\"") + "\""
 }
 
-// maxBindParams is the bind-parameter limit of one statement.
 func (c *Client) maxBindParams() int {
 	if c.dialect == "sqlite" {
 		return 32766
@@ -1755,8 +1870,6 @@ func (c *Client) maxBindParams() int {
 	return 65535
 }
 
-// bulkRowsPerStatement clamps a requested batch size so that rows of the given
-// width stay within the dialect's bind-parameter limit.
 func (c *Client) bulkRowsPerStatement(requested, width int) int {
 	limit := c.maxBindParams()
 	if width > 0 {
@@ -1804,14 +1917,14 @@ func (c *Client) sqliteBulkBatches(n int, table string, cols []string, batchSize
 			} else {
 				args = args[:0]
 			}
+			qb.WriteByte('(')
 			for r := start; r < end; r++ {
 				if r > start {
-					qb.WriteString(", ")
+					qb.WriteString("), (")
 				}
-				qb.WriteByte('(')
 				args = writeRow(&qb, args, r, mask)
-				qb.WriteByte(')')
 			}
+			qb.WriteByte(')')
 			qb.WriteString(suffix)
 			if err := fn(qb.String(), args); err != nil {
 				return err
@@ -1826,21 +1939,25 @@ func (c *Client) standardBulkBatches(n, wCount int, prefix, suffix string, batch
 	perStatement := c.bulkRowsPerStatement(batchSize, wCount)
 	var qb strings.Builder
 	args := make([]any, 0, min(n, perStatement)*wCount)
+	perCol := 7
+	if c.dialect == "mysql" {
+		perCol = 5
+	}
 	for start := 0; start < n; start += perStatement {
 		end := min(start+perStatement, n)
 		argIdx := 0
 		args = args[:0]
 		qb.Reset()
-		qb.Grow(len(prefix) + (end-start)*(wCount*5+4) + len(suffix))
+		qb.Grow(len(prefix) + (end-start)*(wCount*perCol+4) + len(suffix))
 		qb.WriteString(prefix)
+		qb.WriteByte('(')
 		for r := start; r < end; r++ {
 			if r > start {
-				qb.WriteString(", ")
+				qb.WriteString("), (")
 			}
-			qb.WriteByte('(')
 			argIdx, args = writeRow(&qb, argIdx, args, r)
-			qb.WriteByte(')')
 		}
+		qb.WriteByte(')')
 		qb.WriteString(suffix)
 		if err := fn(qb.String(), args); err != nil {
 			return err
@@ -1998,11 +2115,28 @@ func appendSQLiteVal(qb *strings.Builder, args []any, first bool, v any) ([]any,
 }
 
 func (c *Client) appendBulkVal(qb *strings.Builder, comma bool, argIdx int, args []any, v any) (int, []any) {
-	if comma {
-		qb.WriteString(", ")
-	}
 	argIdx++
-	c.appendPlaceholder(qb, argIdx)
+	if c.dialect == "postgresql" {
+		var buf [16]byte
+		i := len(buf)
+		for n := argIdx; n > 0; n /= 10 {
+			i--
+			buf[i] = byte('0' + n%10)
+		}
+		i--
+		buf[i] = '$'
+		if comma {
+			i -= 2
+			buf[i], buf[i+1] = ',', ' '
+		}
+		qb.Write(buf[i:])
+		return argIdx, append(args, v)
+	}
+	if comma {
+		qb.WriteString(", ?")
+	} else {
+		qb.WriteByte('?')
+	}
 	return argIdx, append(args, v)
 }
 `
@@ -2088,8 +2222,6 @@ func (c *Client) bulkInsertSuffix(firstQuotedCol string, conflictDoNothing bool,
 `
 
 const predicateHelpers = `
-// appendLeafCondition renders a single field predicate directly into b.
-// Only whitelisted operators are accepted.
 func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operator string, value any, encode func(*Client, string, any) any, argIdx *int, args *[]any) error {
 	switch operator {
 	case "=", "!=", "<>", "<", "<=", ">", ">=":
@@ -2101,6 +2233,8 @@ func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operat
 		encoded := value
 		if encode != nil {
 			encoded = encode(c, rawField, value)
+		} else {
+			encoded = driverArg(value)
 		}
 		if _, isList := encoded.(listValue); isList && c.dialect == "mysql" {
 			b.WriteString("CAST(")
@@ -2141,6 +2275,12 @@ func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operat
 			}
 			return nil
 		}
+		if cap(*args)-len(*args) < len(vals) {
+			grown := make([]any, len(*args), len(*args)+len(vals))
+			copy(grown, *args)
+			*args = grown
+		}
+		b.Grow(len(field) + len(operator) + len(vals)*4 + 4)
 		b.WriteString(field)
 		b.WriteByte(' ')
 		b.WriteString(operator)
@@ -2153,6 +2293,8 @@ func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operat
 			encoded := v
 			if encode != nil {
 				encoded = encode(c, rawField, v)
+			} else {
+				encoded = driverArg(v)
 			}
 			if _, isList := encoded.(listValue); isList && c.dialect == "mysql" {
 				b.WriteString("CAST(")
@@ -2292,27 +2434,36 @@ func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fiel
 		return fmt.Errorf("%s: %w", op, c.dbError(err))
 	}
 	defer rows.Close()
+	groupVals := make([]any, len(fields))
+	aggDest := make([]any, len(fns))
+	scanDest := make([]any, 0, len(fields)+1+len(fns))
+	for i := range fields {
+		scanDest = append(scanDest, &groupVals[i])
+	}
+	var count int64
+	scanDest = append(scanDest, &count)
+	for i, fn := range fns {
+		aggDest[i] = newAggregateDest(fn)
+		scanDest = append(scanDest, aggDest[i])
+	}
 	for rows.Next() {
-		group := make(map[string]any)
-		avg := make(map[string]*float64)
-		sum := make(map[string]*float64)
-		minVals := make(map[string]any)
-		maxVals := make(map[string]any)
-		var count int64
-		groupVals := make([]any, len(fields))
-		scanDest := make([]any, 0, len(fields)+1+len(fns))
-		for i := range fields {
-			scanDest = append(scanDest, &groupVals[i])
-		}
-		scanDest = append(scanDest, &count)
-		aggDest := make([]any, len(fns))
+		clear(groupVals)
+		count = 0
 		for i, fn := range fns {
-			aggDest[i] = newAggregateDest(fn)
-			scanDest = append(scanDest, aggDest[i])
+			if fn == "AVG" || fn == "SUM" {
+				*aggDest[i].(*sql.NullFloat64) = sql.NullFloat64{}
+			} else {
+				*aggDest[i].(*any) = nil
+			}
 		}
 		if err := rows.Scan(scanDest...); err != nil {
 			return fmt.Errorf("%s scan: %w", op, c.dbError(err))
 		}
+		group := make(map[string]any, len(fields))
+		avg := make(map[string]*float64)
+		sum := make(map[string]*float64)
+		minVals := make(map[string]any)
+		maxVals := make(map[string]any)
 		for i, f := range fields {
 			v := groupVals[i]
 			if b, ok := v.([]byte); ok {
@@ -2437,6 +2588,92 @@ func pgArrayCapacity(body string) int {
 	return strings.Count(body, ",") + 1
 }
 
+func sliceDest(v any) (reflect.Value, error) {
+	d := reflect.ValueOf(v)
+	if d.Kind() != reflect.Pointer || d.Elem().Kind() != reflect.Slice {
+		return reflect.Value{}, fmt.Errorf("list scan: destination must be a pointer to a slice, got %T", v)
+	}
+	return d.Elem(), nil
+}
+
+func (s listScanner) Scan(src any) error {
+	if src == nil {
+		list, err := sliceDest(s.dest)
+		if err != nil {
+			return err
+		}
+		list.Set(reflect.Zero(list.Type()))
+		return nil
+	}
+	var text string
+	var raw []byte
+	switch x := src.(type) {
+	case string:
+		text = x
+	case []byte:
+		raw = x
+		text = string(x)
+	default:
+		return fmt.Errorf("list scan: unsupported source type %T", src)
+	}
+	if handled, err := scanListFast(s.dialect, s.dest, text); handled {
+		return err
+	}
+	if s.dialect != "postgresql" {
+		list, err := sliceDest(s.dest)
+		if err != nil {
+			return err
+		}
+		if raw == nil {
+			raw = []byte(text)
+		}
+		out := reflect.New(list.Type())
+		if err := json.Unmarshal(raw, out.Interface()); err != nil {
+			return fmt.Errorf("list scan: %w", err)
+		}
+		list.Set(out.Elem())
+		return nil
+	}
+	list, err := sliceDest(s.dest)
+	if err != nil {
+		return err
+	}
+	body, err := pgArrayBody(text)
+	if err != nil {
+		return err
+	}
+	if body == "" {
+		list.Set(reflect.MakeSlice(list.Type(), 0, 0))
+		return nil
+	}
+	out := reflect.MakeSlice(list.Type(), 0, pgArrayCapacity(body))
+	elemType := list.Type().Elem()
+	for i := 0; ; {
+		elem, isNull, next, done, err := nextPGArrayElem(body, i, text)
+		if err != nil {
+			return err
+		}
+		v := reflect.New(elemType).Elem()
+		if !isNull {
+			if err := setPGArrayElement(v, elem); err != nil {
+				return err
+			}
+		}
+		out = reflect.Append(out, v)
+		if done {
+			list.Set(out)
+			return nil
+		}
+		i = next
+	}
+}
+`
+
+const listScanFastStub = `
+func scanListFast(string, any, string) (bool, error) { return false, nil }
+`
+
+const listScanFastHelpers = `
 func scanPGSlice[T any](dest *[]T, text string, parse func(string) (T, error)) error {
 	body, err := pgArrayBody(text)
 	if err != nil {
@@ -2477,53 +2714,118 @@ func scanPGIntSlice[T ~int | ~int16 | ~int32 | ~int64](dest *[]T, text string, b
 	})
 }
 
-// Scan implements sql.Scanner.
-func (s listScanner) Scan(src any) error {
-	if src == nil {
-		dest := reflect.ValueOf(s.dest)
-		if dest.Kind() != reflect.Pointer || dest.Elem().Kind() != reflect.Slice {
-			return fmt.Errorf("list scan: destination must be a pointer to a slice, got %T", s.dest)
-		}
-		dest.Elem().Set(reflect.Zero(dest.Elem().Type()))
-		return nil
+func scanJSONSlice[T any](dest *[]T, text string, quoted bool, parse func(string) (T, bool)) bool {
+	s := strings.TrimSpace(text)
+	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
+		return false
 	}
-	var text string
-	switch x := src.(type) {
-	case string:
-		text = x
-	case []byte:
-		text = string(x)
-	default:
-		return fmt.Errorf("list scan: unsupported source type %T", src)
+	body := strings.TrimSpace(s[1 : len(s)-1])
+	if body == "" {
+		*dest = make([]T, 0)
+		return true
 	}
-	if s.dialect != "postgresql" {
-		dest := reflect.ValueOf(s.dest)
-		if dest.Kind() != reflect.Pointer || dest.Elem().Kind() != reflect.Slice {
-			return fmt.Errorf("list scan: destination must be a pointer to a slice, got %T", s.dest)
+	out := make([]T, 0, pgArrayCapacity(body))
+	for i := 0; ; {
+		for i < len(body) && body[i] <= ' ' {
+			i++
 		}
-		list := dest.Elem()
-		out := reflect.New(list.Type())
-		if err := json.Unmarshal([]byte(text), out.Interface()); err != nil {
-			return fmt.Errorf("list scan: %w", err)
+		var zero T
+		if i+4 <= len(body) && body[i:i+4] == "null" && (i+4 == len(body) || body[i+4] == ',' || body[i+4] <= ' ') {
+			out = append(out, zero)
+			i += 4
+		} else if quoted {
+			if i >= len(body) || body[i] != '"' {
+				return false
+			}
+			i++
+			start := i
+			for i < len(body) && body[i] != '"' {
+				if body[i] == '\\' || body[i] < 0x20 || body[i] >= 0x80 {
+					return false
+				}
+				i++
+			}
+			if i >= len(body) {
+				return false
+			}
+			v, _ := parse(body[start:i])
+			out = append(out, v)
+			i++
+		} else {
+			start := i
+			for i < len(body) && body[i] != ',' && body[i] > ' ' {
+				i++
+			}
+			if i == start {
+				return false
+			}
+			v, ok := parse(body[start:i])
+			if !ok {
+				return false
+			}
+			out = append(out, v)
 		}
-		list.Set(out.Elem())
-		return nil
+		for i < len(body) && body[i] <= ' ' {
+			i++
+		}
+		if i >= len(body) {
+			*dest = out
+			return true
+		}
+		if body[i] != ',' {
+			return false
+		}
+		i++
 	}
-	switch d := s.dest.(type) {
+}
+
+func scanJSONIntSlice[T ~int | ~int16 | ~int32 | ~int64](dest *[]T, text string, bits int) bool {
+	return scanJSONSlice(dest, text, false, func(tok string) (T, bool) {
+		n, err := strconv.ParseInt(tok, 10, bits)
+		return T(n), err == nil
+	})
+}
+
+func scanListFast(dialect string, dest any, text string) (bool, error) {
+	if dialect != "postgresql" {
+		switch d := dest.(type) {
+		case *[]string:
+			return scanJSONSlice(d, text, true, func(tok string) (string, bool) { return tok, true }), nil
+		case *[]int:
+			return scanJSONIntSlice(d, text, strconv.IntSize), nil
+		case *[]int64:
+			return scanJSONIntSlice(d, text, 64), nil
+		case *[]int32:
+			return scanJSONIntSlice(d, text, 32), nil
+		case *[]int16:
+			return scanJSONIntSlice(d, text, 16), nil
+		case *[]float64:
+			return scanJSONSlice(d, text, false, func(tok string) (float64, bool) {
+				f, err := strconv.ParseFloat(tok, 64)
+				return f, err == nil
+			}), nil
+		case *[]bool:
+			return scanJSONSlice(d, text, false, func(tok string) (bool, bool) {
+				return tok == "true", tok == "true" || tok == "false"
+			}), nil
+		}
+		return false, nil
+	}
+	switch d := dest.(type) {
 	case *[]string:
-		return scanPGSlice(d, text, func(elem string) (string, error) { return elem, nil })
+		return true, scanPGSlice(d, text, func(elem string) (string, error) { return elem, nil })
 	case *[]int:
-		return scanPGIntSlice(d, text, strconv.IntSize)
+		return true, scanPGIntSlice(d, text, strconv.IntSize)
 	case *[]int64:
-		return scanPGIntSlice(d, text, 64)
+		return true, scanPGIntSlice(d, text, 64)
 	case *[]int32:
-		return scanPGIntSlice(d, text, 32)
+		return true, scanPGIntSlice(d, text, 32)
 	case *[]int16:
-		return scanPGIntSlice(d, text, 16)
+		return true, scanPGIntSlice(d, text, 16)
 	case *[]float64:
-		return scanPGSlice(d, text, func(elem string) (float64, error) { return strconv.ParseFloat(elem, 64) })
+		return true, scanPGSlice(d, text, func(elem string) (float64, error) { return strconv.ParseFloat(elem, 64) })
 	case *[]bool:
-		return scanPGSlice(d, text, func(elem string) (bool, error) {
+		return true, scanPGSlice(d, text, func(elem string) (bool, error) {
 			switch strings.ToLower(elem) {
 			case "t", "true":
 				return true, nil
@@ -2534,45 +2836,11 @@ func (s listScanner) Scan(src any) error {
 			}
 		})
 	}
-	dest := reflect.ValueOf(s.dest)
-	if dest.Kind() != reflect.Pointer || dest.Elem().Kind() != reflect.Slice {
-		return fmt.Errorf("list scan: destination must be a pointer to a slice, got %T", s.dest)
-	}
-	list := dest.Elem()
-	body, err := pgArrayBody(text)
-	if err != nil {
-		return err
-	}
-	if body == "" {
-		list.Set(reflect.MakeSlice(list.Type(), 0, 0))
-		return nil
-	}
-	out := reflect.MakeSlice(list.Type(), 0, pgArrayCapacity(body))
-	elemType := list.Type().Elem()
-	for i := 0; ; {
-		elem, isNull, next, done, err := nextPGArrayElem(body, i, text)
-		if err != nil {
-			return err
-		}
-		v := reflect.New(elemType).Elem()
-		if !isNull {
-			if err := setPGArrayElement(v, elem); err != nil {
-				return err
-			}
-		}
-		out = reflect.Append(out, v)
-		if done {
-			list.Set(out)
-			return nil
-		}
-		i = next
-	}
+	return false, nil
 }
 `
 
 const timeHelpers = `
-// timeScanner scans a non-optional DateTime column into *time.Time without
-// heap-allocating the scanner wrapper (single-pointer direct interface).
 type timeScanner struct{ dest *time.Time }
 
 func (s timeScanner) Scan(src any) error {
@@ -2587,7 +2855,6 @@ func (s timeScanner) Scan(src any) error {
 	return nil
 }
 
-// optTimeScanner scans an optional DateTime column into **time.Time.
 type optTimeScanner struct{ dest **time.Time }
 
 func (s optTimeScanner) Scan(src any) error {
@@ -2616,14 +2883,58 @@ var scannedTimeLayouts = []string{
 	"2006-01-02",
 }
 
+func dec2(a, b byte) int {
+	x, y := a-'0', b-'0'
+	if x > 9 || y > 9 {
+		return -1
+	}
+	return int(x)*10 + int(y)
+}
+
+func parseWallTime[S ~string | ~[]byte](s S) (time.Time, bool) {
+	n := len(s)
+	if n < 19 || n > 29 || (s[10] != ' ' && s[10] != 'T') || s[4] != '-' || s[7] != '-' || s[13] != ':' || s[16] != ':' {
+		return time.Time{}, false
+	}
+	y1, y2, mon, day := dec2(s[0], s[1]), dec2(s[2], s[3]), dec2(s[5], s[6]), dec2(s[8], s[9])
+	hr, mn, sc := dec2(s[11], s[12]), dec2(s[14], s[15]), dec2(s[17], s[18])
+	if y1 < 0 || y2 < 0 || mon < 1 || mon > 12 || day < 1 || day > 31 || hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 59 {
+		return time.Time{}, false
+	}
+	nsec := 0
+	if n > 19 {
+		if s[19] != '.' || n == 20 {
+			return time.Time{}, false
+		}
+		for i, scale := 20, 100000000; i < n; i, scale = i+1, scale/10 {
+			d := s[i] - '0'
+			if d > 9 {
+				return time.Time{}, false
+			}
+			nsec += int(d) * scale
+		}
+	}
+	t := time.Date(y1*100+y2, time.Month(mon), day, hr, mn, sc, nsec, time.UTC)
+	if day > 28 && (int(t.Month()) != mon || t.Day() != day) {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
 func parseScannedTime(src any) (time.Time, error) {
 	var text string
 	switch x := src.(type) {
 	case time.Time:
 		return x, nil
 	case string:
+		if t, ok := parseWallTime(x); ok {
+			return t, nil
+		}
 		text = x
 	case []byte:
+		if t, ok := parseWallTime(x); ok {
+			return t, nil
+		}
 		text = string(x)
 	case int64:
 		return time.Unix(x, 0).UTC(), nil
@@ -2631,6 +2942,9 @@ func parseScannedTime(src any) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("time scan: unsupported source type %T", src)
 	}
 	text = strings.TrimSpace(text)
+	if t, ok := parseWallTime(text); ok {
+		return t, nil
+	}
 	for _, layout := range scannedTimeLayouts {
 		if t, err := time.Parse(layout, text); err == nil {
 			return t, nil
@@ -2638,27 +2952,18 @@ func parseScannedTime(src any) (time.Time, error) {
 	}
 	return time.Time{}, fmt.Errorf("time scan: invalid timestamp %q", text)
 }
-
-var pgTimeLayouts = []string{
-	"2006-01-02 15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05.999999999Z07",
-	"2006-01-02 15:04:05.999999999",
-	time.RFC3339Nano,
-	"2006-01-02",
-}
 `
 
 const arrayElementHelper = `
 func setPGArrayElement(dst reflect.Value, text string) error {
 	switch p := dst.Addr().Interface().(type) {
 	case *time.Time:
-		for _, layout := range pgTimeLayouts {
-			if t, err := time.Parse(layout, text); err == nil {
-				*p = t
-				return nil
-			}
+		t, err := parseScannedTime(text)
+		if err != nil {
+			return fmt.Errorf("list scan: invalid timestamp %q", text)
 		}
-		return fmt.Errorf("list scan: invalid timestamp %q", text)
+		*p = t
+		return nil
 	case *json.RawMessage:
 		*p = json.RawMessage(text)
 		return nil
@@ -2747,15 +3052,12 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 const rawHelpers = `
 var (
 	sqlScannerType = reflect.TypeFor[sql.Scanner]()
-	timeType       = reflect.TypeFor[time.Time]()
-	timePtrType    = reflect.TypeFor[*time.Time]()
 	rawStructCache sync.Map
 )
 
 type rawFieldInfo struct {
 	index  int
 	isList bool
-	isTime bool
 }
 
 func rawStructFields(typ reflect.Type) map[string]rawFieldInfo {
@@ -2779,7 +3081,6 @@ func rawStructFields(typ reflect.Type) map[string]rawFieldInfo {
 		info := rawFieldInfo{
 			index:  i,
 			isList: ft.Kind() == reflect.Slice && ft.Elem().Kind() != reflect.Uint8 && !reflect.PointerTo(ft).Implements(sqlScannerType),
-			isTime: ft == timeType || ft == timePtrType,
 		}
 		if dbName != "" {
 			fields[dbName] = info
@@ -2806,44 +3107,32 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 	}
 
 	fieldByColumn := rawStructFields(typ)
-	colPlan := make([]rawFieldInfo, len(cols))
-	for i, col := range cols {
-		if info, ok := fieldByColumn[col]; ok {
-			colPlan[i] = info
-		} else {
-			colPlan[i].index = -1
-		}
-	}
-
 	results := []T{}
 	dest := make([]any, len(cols))
+	var item, zero T
 	var discard any
-	for rows.Next() {
-		var item T
-		value := reflect.ValueOf(&item).Elem()
-		for i, info := range colPlan {
-			if info.index >= 0 {
-				field := value.Field(info.index)
-				if field.CanAddr() {
-					ptr := field.Addr().Interface()
-					if info.isList {
-						dest[i] = listScanner{dialect: dialect, dest: ptr}
-					} else if info.isTime {
-						if p, ok := ptr.(*time.Time); ok {
-							dest[i] = timeScanner{dest: p}
-						} else if p, ok := ptr.(**time.Time); ok {
-							dest[i] = optTimeScanner{dest: p}
-						} else {
-							dest[i] = ptr
-						}
-					} else {
-						dest[i] = ptr
-					}
-					continue
+	value := reflect.ValueOf(&item).Elem()
+	for i, col := range cols {
+		dest[i] = &discard
+		if info, ok := fieldByColumn[col]; ok {
+			if field := value.Field(info.index); field.CanAddr() {
+				ptr := field.Addr().Interface()
+				if info.isList {
+					dest[i] = listScanner{dialect: dialect, dest: ptr}
+				} else if p, ok := ptr.(*time.Time); ok {
+					dest[i] = timeScanner{dest: p}
+				} else if p, ok := ptr.(**time.Time); ok {
+					dest[i] = optTimeScanner{dest: p}
+				} else if p, ok := ptr.(**string); ok {
+					dest[i] = optStringScanner{p}
+				} else {
+					dest[i] = ptr
 				}
 			}
-			dest[i] = &discard
 		}
+	}
+	for rows.Next() {
+		item = zero
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
@@ -2973,7 +3262,7 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		}
 		w.line("\t\"strconv\"")
 		w.line("\t\"strings\"")
-		if p.Raw {
+		if p.Raw || p.cuid {
 			w.line("\t\"sync\"")
 		}
 	}
@@ -3106,6 +3395,13 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("// with opts (isolation level, read-only). When called on an active transaction")
 	w.line("// client, it opens a nested SAVEPOINT instead.")
 	w.line("func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Client) error) error {")
+	w.line("\treturn c.runTx(ctx, opts, func(state *clientTx) error {")
+	w.line("\t\treturn fn(c.withTx(state))")
+	w.line("\t})")
+	w.line("}")
+
+	w.line("")
+	w.line("func (c *Client) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*clientTx) error) error {")
 	w.line("\tif c.tx != nil {")
 	w.line("\t\treturn c.savepointTx(ctx, fn)")
 	w.line("\t}")
@@ -3117,20 +3413,14 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		w.line("\t\treturn err")
 	}
 	w.line("\t}")
-	w.line("")
-	w.line("\ttxClient := c.withTx(&clientTx{sqlTx: sqlTx, readOnly: opts != nil && opts.ReadOnly})")
+	w.line("\tstate := &clientTx{sqlTx: sqlTx, readOnly: opts != nil && opts.ReadOnly}")
 	w.line("\tcompleted := false")
-	w.line("")
 	w.line("\tdefer func() {")
 	w.line("\t\tif !completed {")
 	w.line("\t\t\t_ = sqlTx.Rollback()")
 	w.line("\t\t}")
-	w.line("\t\tif p := recover(); p != nil {")
-	w.line("\t\t\tpanic(p)")
-	w.line("\t\t}")
 	w.line("\t}()")
-	w.line("")
-	w.line("\tif err := fn(txClient); err != nil {")
+	w.line("\tif err := fn(state); err != nil {")
 	w.line("\t\tcompleted = true")
 	w.line("\t\t_ = sqlTx.Rollback()")
 	w.line("\t\treturn err")
@@ -3162,7 +3452,7 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 
 	w.line("")
 	w.line("// savepointTx runs fn inside a SAVEPOINT of the enclosing transaction.")
-	w.line("func (c *Client) savepointTx(ctx context.Context, fn func(tx *Client) error) (err error) {")
+	w.line("func (c *Client) savepointTx(ctx context.Context, fn func(*clientTx) error) (err error) {")
 	w.line("\tspID := c.tx.savepoints.Add(1)")
 	w.line("\tname := fmt.Sprintf(\"gco_sp_%d\", spID)")
 	w.line("\tif _, err := c.tx.sqlTx.ExecContext(ctx, \"SAVEPOINT \"+name); err != nil {")
@@ -3191,7 +3481,7 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("\t\t}")
 	w.line("\t\t_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, \"RELEASE SAVEPOINT \"+name)")
 	w.line("\t}()")
-	w.line("\tif err := fn(c.withTx(c.tx)); err != nil {")
+	w.line("\tif err := fn(c.tx); err != nil {")
 	w.line("\t\treturn err")
 	w.line("\t}")
 	w.line("\tif _, err := c.tx.sqlTx.ExecContext(ctx, \"RELEASE SAVEPOINT \"+name); err != nil {")
@@ -3267,6 +3557,11 @@ func emitModelSQL(w *codeWriter, mm *modelMeta, p generationPlan) (string, strin
 
 	w.line("\nconst pg" + name + "Columns = " + mm.pgColumnsCSVQuoted)
 	w.line("const my" + name + "Columns = " + mm.myColumnsCSVQuoted)
+	w.line("const pg" + name + "Select = " + mm.pgSelectFromQuoted)
+	w.line("const my" + name + "Select = " + mm.mySelectFromQuoted)
+	if mm.model.Schema != "" {
+		w.line("const sqlite" + name + "Select = " + mm.sqliteSelectFromQuoted)
+	}
 
 	// quoted<Model>Columns
 	w.str("\nfunc quoted")
@@ -3343,16 +3638,24 @@ func emitModelSQL(w *codeWriter, mm *modelMeta, p generationPlan) (string, strin
 			w.str(fm.colQuoted)
 		}
 		w.line(":")
-		w.line("\t\tif v != nil && reflect.TypeOf(v).Kind() == reflect.Slice {")
+		w.line("\t\tswitch v.(type) {")
+		w.line("\t\tcase nil:")
+		w.line("\t\t\treturn v")
+		w.line("\t\tcase []string, []int, []int64, []int32, []int16, []float64, []bool:")
 		w.line("\t\t\treturn listValue{dialect: c.dialect, list: v}")
+		w.line("\t\tdefault:")
+		w.line("\t\t\tif reflect.TypeOf(v).Kind() == reflect.Slice {")
+		w.line("\t\t\t\treturn listValue{dialect: c.dialect, list: v}")
+		w.line("\t\t\t}")
 		w.line("\t\t}")
 		w.line("\t}")
-		w.line("\treturn v")
+		w.line("\treturn driverArg(v)")
 		w.line("}")
 	}
 
 	// fill<Model>CUIDs (only emitted when model has cuid() or @updatedAt fields)
 	if mm.hasAutoFill {
+		autoExtra := len(mm.cuidFields) + len(mm.updatedAtFields)
 		w.str("\nfunc fill")
 		w.str(name)
 		w.str("CUIDs(sets []query.")
@@ -3369,9 +3672,12 @@ func emitModelSQL(w *codeWriter, mm *modelMeta, p generationPlan) (string, strin
 			w.str(fm.colQuoted)
 			w.line(") {")
 			w.line("\t\tif !copied {")
-			w.str("\t\t\tout = append([]query.")
+			w.str("\t\t\tout = make([]query.")
 			w.str(name)
-			w.line("SetClause(nil), sets...)")
+			w.str("SetClause, len(sets), len(sets)+")
+			w.int(autoExtra)
+			w.line(")")
+			w.line("\t\t\tcopy(out, sets)")
 			w.line("\t\t\tcopied = true")
 			w.line("\t\t}")
 			w.str("\t\tout = append(out, query.")
@@ -3388,9 +3694,12 @@ func emitModelSQL(w *codeWriter, mm *modelMeta, p generationPlan) (string, strin
 			w.str(fm.colQuoted)
 			w.line(") {")
 			w.line("\t\tif !copied {")
-			w.str("\t\t\tout = append([]query.")
+			w.str("\t\t\tout = make([]query.")
 			w.str(name)
-			w.line("SetClause(nil), sets...)")
+			w.str("SetClause, len(sets), len(sets)+")
+			w.int(autoExtra)
+			w.line(")")
+			w.line("\t\t\tcopy(out, sets)")
 			w.line("\t\t\tcopied = true")
 			w.line("\t\t}")
 			w.str("\t\tout = append(out, query.")
@@ -3412,28 +3721,52 @@ func emitModelSQL(w *codeWriter, mm *modelMeta, p generationPlan) (string, strin
 		w.str("SetClause) []query.")
 		w.str(name)
 		w.line("SetClause {")
-		w.line("\tout := sets")
-		w.line("\tcopied := false")
-		for _, fm := range mm.updatedAtFields {
+		if len(mm.updatedAtFields) == 1 {
+			fm := mm.updatedAtFields[0]
 			w.str("\tif !has")
 			w.str(name)
-			w.str("Set(out, ")
+			w.str("Set(sets, ")
 			w.str(fm.colQuoted)
 			w.line(") {")
-			w.line("\t\tif !copied {")
-			w.str("\t\t\tout = append([]query.")
+			w.str("\t\tout := make([]query.")
 			w.str(name)
-			w.line("SetClause(nil), sets...)")
-			w.line("\t\t\tcopied = true")
-			w.line("\t\t}")
-			w.str("\t\tout = append(out, query.")
+			w.line("SetClause, len(sets)+1)")
+			w.line("\t\tcopy(out, sets)")
+			w.str("\t\tout[len(sets)] = query.")
 			w.str(name)
 			w.str("SetClause{Field: ")
 			w.str(fm.colQuoted)
-			w.line(", Value: time.Now().UTC()})")
+			w.line(", Value: time.Now().UTC()}")
+			w.line("\t\treturn out")
 			w.line("\t}")
+			w.line("\treturn sets")
+		} else {
+			w.line("\tout := sets")
+			w.line("\tcopied := false")
+			for _, fm := range mm.updatedAtFields {
+				w.str("\tif !has")
+				w.str(name)
+				w.str("Set(out, ")
+				w.str(fm.colQuoted)
+				w.line(") {")
+				w.line("\t\tif !copied {")
+				w.str("\t\t\tout = make([]query.")
+				w.str(name)
+				w.str("SetClause, len(sets), len(sets)+")
+				w.int(len(mm.updatedAtFields))
+				w.line(")")
+				w.line("\t\t\tcopy(out, sets)")
+				w.line("\t\t\tcopied = true")
+				w.line("\t\t}")
+				w.str("\t\tout = append(out, query.")
+				w.str(name)
+				w.str("SetClause{Field: ")
+				w.str(fm.colQuoted)
+				w.line(", Value: time.Now().UTC()})")
+				w.line("\t}")
+			}
+			w.line("\treturn out")
 		}
-		w.line("\treturn out")
 		w.line("}")
 	}
 
@@ -3524,7 +3857,7 @@ func emitModelSQL(w *codeWriter, mm *modelMeta, p generationPlan) (string, strin
 		w.str(name)
 		w.line("Value(c, s.Field, s.Value))")
 	} else {
-		w.line("\t\t*args = append(*args, s.Value)")
+		w.line("\t\t*args = append(*args, driverArg(s.Value))")
 	}
 	w.line("\t}")
 	w.line("\treturn nil")
@@ -4103,21 +4436,11 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.str(name)
 	w.line("OrderByClause, take int, hasTake bool, skip int, hasSkip bool, lock rowLock, includes int) (string, []any, error) {")
 	w.line("\tvar qb strings.Builder")
-	w.line("\tqb.Grow(128)")
+	w.line("\tqb.Grow(" + strconv.Itoa(mm.pgSelectLen+64) + ")")
 	if mm.model.Schema == "" {
-		w.str("\tqb.WriteString(a.client.pickQuote(")
-		w.str(mm.pgSelectFromQuoted)
-		w.str(", ")
-		w.str(mm.mySelectFromQuoted)
-		w.line("))")
+		w.line("\tqb.WriteString(a.client.pickQuote(pg" + name + "Select, my" + name + "Select))")
 	} else {
-		w.str("\tqb.WriteString(a.client.pickDialect(")
-		w.str(mm.pgSelectFromQuoted)
-		w.str(", ")
-		w.str(mm.mySelectFromQuoted)
-		w.str(", ")
-		w.str(mm.sqliteSelectFromQuoted)
-		w.line("))")
+		w.line("\tqb.WriteString(a.client.pickDialect(pg" + name + "Select, my" + name + "Select, sqlite" + name + "Select))")
 	}
 	w.line("\targIdx := 0")
 	w.line("\tvar args []any")
@@ -4129,25 +4452,8 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
 	w.line("\t\treturn \"\", nil, err")
 	w.line("\t}")
-	w.line("\tif len(orderBys) > 0 {")
-	w.line("\t\tqb.WriteString(\" ORDER BY \")")
-	w.line("\t\tfor i, ob := range orderBys {")
-	w.line("\t\t\tif i > 0 {")
-	w.line("\t\t\t\tqb.WriteString(\", \")")
-	w.line("\t\t\t}")
-	w.str("\t\t\tfield, err := quote")
-	w.str(name)
-	w.line("Field(a.client, ob.Field)")
-	w.line("\t\t\tif err != nil {")
-	w.line("\t\t\t\treturn \"\", nil, err")
-	w.line("\t\t\t}")
-	w.line("\t\t\tdirection, err := validOrderDirection(ob.Direction)")
-	w.line("\t\t\tif err != nil {")
-	w.line("\t\t\t\treturn \"\", nil, err")
-	w.line("\t\t\t}")
-	w.line("\t\t\twritePair(&qb, field, \" \")")
-	w.line("\t\t\tqb.WriteString(direction)")
-	w.line("\t\t}")
+	w.line("\tif err := appendOrderBy(&qb, a.client, orderBys, quote" + name + "Field); err != nil {")
+	w.line("\t\treturn \"\", nil, err")
 	w.line("\t}")
 	w.line("\tappendLimitOffset(&qb, a.client.dialect, take, hasTake, skip, hasSkip)")
 	if p.Locking {
@@ -4235,7 +4541,7 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 
 	w.str("\nfunc (a ")
 	w.str(name)
-	w.str("Actions) queryOne(ctx context.Context, op, q string, args []any) (*model.")
+	w.str("Actions) queryOne(ctx context.Context, op, q string, notFoundNil bool, args ...any) (*model.")
 	w.str(name)
 	w.line(", error) {")
 	w.str("\tvar item model.")
@@ -4243,6 +4549,9 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.str("\tif err := a.client.executor.QueryRowContext(ctx, q, args...).Scan(")
 	w.str(mm.scanDestsClient)
 	w.line("); err != nil {")
+	w.line("\t\tif notFoundNil && errors.Is(err, sql.ErrNoRows) {")
+	w.line("\t\t\treturn nil, nil")
+	w.line("\t\t}")
 	w.line("\t\treturn nil, fmt.Errorf(\"%s: %w\", op, a.client.dbError(err))")
 	w.line("\t}")
 	w.line("\treturn &item, nil")
@@ -4257,17 +4566,7 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.str("\t\twritePair(qb, \" RETURNING \", quoted")
 	w.str(name)
 	w.line("Columns(a.client))")
-	w.str("\t\tvar item model.")
-	w.line(name)
-	w.str("\t\tif err := a.client.executor.QueryRowContext(ctx, qb.String(), args...).Scan(")
-	w.str(mm.scanDestsClient)
-	w.line("); err != nil {")
-	w.line("\t\t\tif errors.Is(err, sql.ErrNoRows) {")
-	w.line("\t\t\t\treturn nil, nil")
-	w.line("\t\t\t}")
-	w.line("\t\t\treturn nil, fmt.Errorf(\"%s: %w\", op, a.client.dbError(err))")
-	w.line("\t\t}")
-	w.line("\t\treturn &item, nil")
+	w.line("\t\treturn a.queryOne(ctx, op, qb.String(), true, args...)")
 	w.line("\t}")
 	w.line("\tif _, err := a.client.executor.ExecContext(ctx, qb.String(), args...); err != nil {")
 	w.line("\t\treturn nil, fmt.Errorf(\"%s: %w\", op, a.client.dbError(err))")
@@ -4309,7 +4608,7 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.line("\t}")
 	w.str("\treturn a.queryOne(ctx, \"")
 	w.str(name)
-	w.line(".FindFirst\", q, args)")
+	w.line(".FindFirst\", q, false, args...)")
 	w.line("}")
 }
 
@@ -4360,11 +4659,11 @@ func emitIncludes(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 		w.line("\t\t\t}")
 		w.str("\t\t\trelated, err := a.client.")
 		w.str(inc.RemoteModel)
-		w.str(".FindMany(ctx, query.")
+		w.str(".findMany(ctx, []query.")
 		w.str(inc.RemoteModel)
-		w.str("WhereClause{Field: ")
+		w.str("WhereClause{{Field: ")
 		w.quoted(inc.RemoteCol)
-		w.line(", Operator: \"IN\", Value: keys})")
+		w.line(", Operator: \"IN\", Value: keys}}, nil, nil, 0, false, 0, false, 0)")
 		w.line("\t\t\tif err != nil {")
 		w.line("\t\t\t\treturn err")
 		w.line("\t\t\t}")
@@ -4491,22 +4790,23 @@ func emitModelLookups(w *codeWriter, mm *modelMeta) {
 	w.str("WhereClause) (*model.")
 	w.str(name)
 	w.line(", error) {")
+	if mm.pgPKWhereQuoted != "" {
+		sqliteSel := "pg" + name + "Select"
+		if mm.model.Schema != "" {
+			sqliteSel = "sqlite" + name + "Select"
+		}
+		w.str("\tif where.Operator == \"=\" && where.Field == ")
+		w.str(mm.singlePK.colQuoted)
+		w.line(" {")
+		w.line("\t\treturn a.queryOne(ctx, \"" + name + ".FindUnique\", a.client.pickDialect(pg" + name + "Select+" + mm.pgPKWhereQuoted + ", my" + name + "Select+" + mm.myPKWhereQuoted + ", " + sqliteSel + "+" + mm.sqlitePKWhereQuoted + "), false, driverArg(where.Value))")
+		w.line("\t}")
+	}
 	w.line("\tvar qb strings.Builder")
-	w.line("\tqb.Grow(128)")
+	w.line("\tqb.Grow(" + strconv.Itoa(mm.pgSelectLen+48) + ")")
 	if mm.model.Schema == "" {
-		w.str("\tqb.WriteString(a.client.pickQuote(")
-		w.str(mm.pgSelectFromQuoted)
-		w.str(", ")
-		w.str(mm.mySelectFromQuoted)
-		w.line("))")
+		w.line("\tqb.WriteString(a.client.pickQuote(pg" + name + "Select, my" + name + "Select))")
 	} else {
-		w.str("\tqb.WriteString(a.client.pickDialect(")
-		w.str(mm.pgSelectFromQuoted)
-		w.str(", ")
-		w.str(mm.mySelectFromQuoted)
-		w.str(", ")
-		w.str(mm.sqliteSelectFromQuoted)
-		w.line("))")
+		w.line("\tqb.WriteString(a.client.pickDialect(pg" + name + "Select, my" + name + "Select, sqlite" + name + "Select))")
 	}
 	w.line("\tqb.WriteString(\" WHERE \")")
 	w.line("\targIdx := 0")
@@ -4521,7 +4821,7 @@ func emitModelLookups(w *codeWriter, mm *modelMeta) {
 	w.line("\tqb.WriteString(\" LIMIT 1\")")
 	w.str("\treturn a.queryOne(ctx, \"")
 	w.str(name)
-	w.line(".FindUnique\", qb.String(), args)")
+	w.line(".FindUnique\", qb.String(), false, args...)")
 	w.line("}")
 }
 
@@ -4551,7 +4851,7 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 		w.line("CUIDs(sets)")
 	}
 	w.line("\tvar qb strings.Builder")
-	w.line("\tqb.Grow(128)")
+	w.line("\tqb.Grow(" + strconv.Itoa(len(mm.pgTableQuoted)+len(mm.pgColumnsCSVQuoted)+96) + ")")
 	w.str("\twritePair(&qb, \"INSERT INTO \", quoted")
 	w.str(name)
 	w.line("Table(a.client))")
@@ -4575,7 +4875,7 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 		w.str(name)
 		w.line("Value(a.client, s.Field, s.Value)")
 	} else {
-		w.line("\t\tvals[i] = s.Value")
+		w.line("\t\tvals[i] = driverArg(s.Value)")
 	}
 	w.line("\t}")
 	w.line("\ta.client.appendValuesPlaceholders(&qb, len(sets))")
@@ -4585,7 +4885,7 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 	w.line("Columns(a.client))")
 	w.str("\t\treturn a.queryOne(ctx, \"")
 	w.str(name)
-	w.line(".CreateOne\", qb.String(), vals)")
+	w.line(".CreateOne\", qb.String(), false, vals...)")
 	w.line("\t}")
 	w.line("\tres, err := a.client.executor.ExecContext(ctx, qb.String(), vals...)")
 	w.line("\tif err != nil {")
@@ -4660,15 +4960,10 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 		w.line("UpdatedAt(sets)")
 	}
 	w.line("\tvar qb strings.Builder")
-	w.line("\tif a.client.dialect == \"postgresql\" {")
-	w.line("\t\tqb.Grow(" + strconv.Itoa(160+len(mm.pgColumnsCSVQuoted)) + ")")
-	w.line("\t} else {")
-	w.line("\t\tqb.Grow(160)")
-	w.line("\t}")
-	w.str("\ttable := quoted")
+	w.line("\tqb.Grow(" + strconv.Itoa(160+len(mm.pgColumnsCSVQuoted)) + ")")
+	w.str("\twritePair(&qb, \"UPDATE \", quoted")
 	w.str(name)
-	w.line("Table(a.client)")
-	w.line("\twritePair(&qb, \"UPDATE \", table)")
+	w.line("Table(a.client))")
 	w.line("\tqb.WriteString(\" SET \")")
 	w.line("\targIdx := 0")
 	w.line("\targs := make([]any, 0, len(sets)+2)")
@@ -4742,7 +5037,9 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 
 func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) {
 	name := mm.model.Name
+	lower := mm.lowerName
 	hasLists := len(mm.listFields) > 0
+	w.line("\nvar " + lower + "UpsertKeys = " + upsertKeyLiterals(mm.model))
 	// UpsertOne
 	w.str("\n// UpsertOne creates or updates a single ")
 	w.str(name)
@@ -4788,7 +5085,7 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	}
 	w.line("\targIdx := len(create)")
 	w.line("\tvar qb strings.Builder")
-	w.line("\tqb.Grow(192)")
+	w.line("\tqb.Grow(" + strconv.Itoa(len(mm.pgTableQuoted)+len(mm.pgColumnsCSVQuoted)+160) + ")")
 	w.str("\twritePair(&qb, \"INSERT INTO \", quoted")
 	w.str(name)
 	w.line("Table(a.client))")
@@ -4796,7 +5093,7 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.line("\t\tqb.WriteString(\" AS gco_target\")")
 	w.line("\t}")
 	w.line("\tqb.WriteString(\" (\")")
-	w.line("\targs := make([]any, 0, len(create)+len(update))")
+	w.line("\targs := make([]any, 0, len(create)+len(update)+2)")
 	w.line("\tfor i, s := range create {")
 	w.line("\t\tif i > 0 {")
 	w.line("\t\t\tqb.WriteString(\", \")")
@@ -4815,28 +5112,27 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 		w.str(name)
 		w.line("Value(a.client, s.Field, s.Value))")
 	} else {
-		w.line("\t\targs = append(args, s.Value)")
+		w.line("\t\targs = append(args, driverArg(s.Value))")
 	}
 	w.line("\t}")
 	w.line("\ta.client.appendValuesPlaceholders(&qb, len(create))")
-	w.line("\tconflictCols, err := conflictColumns(a.client, where, quote" + name + "Field)")
-	w.line("\tif err != nil {")
-	w.line("\t\treturn nil, err")
-	w.line("\t}")
-	w.line("\tvar guard string")
-	w.line("\tvar guardArgs []any")
-	w.line("\tif condition != nil || a.client.dialect == \"mysql\" {")
-	w.line("\t\tif err := checkUpsertTarget(where, create, update, condition != nil, " + upsertKeyLiterals(mm.model) + "); err != nil {")
-	w.line("\t\t\treturn nil, fmt.Errorf(\"" + name + ".UpsertOne: %w\", err)")
-	w.line("\t\t}")
-	w.line("\t}")
-	w.line("\tif condition != nil {")
-	w.line("\t\tguard, guardArgs, err = upsertGuard(a.client, *condition, len(create), update, quote" + name + "Field, " + encodeFn + ")")
-	w.line("\t\tif err != nil {")
+	idxGuard := upsertIndexGuard(mm.model)
+	w.line("\tif a.client.dialect == \"mysql\" {")
+	w.line("\t\tif err := appendConflictCols(nil, a.client, where, quote" + name + "Field, nil, nil); err != nil {")
 	w.line("\t\t\treturn nil, err")
 	w.line("\t\t}")
-	w.line("\t}")
-	w.line("\tif a.client.dialect == \"mysql\" {")
+	w.line("\t\tif err := checkUpsertTarget(where, create, update, condition != nil, " + lower + "UpsertKeys); err != nil {")
+	w.line("\t\t\treturn nil, fmt.Errorf(\"" + name + ".UpsertOne: %w\", err)")
+	w.line("\t\t}")
+	w.line("\t\tvar guard string")
+	w.line("\t\tvar guardArgs []any")
+	w.line("\t\tif condition != nil {")
+	w.line("\t\t\tvar err error")
+	w.line("\t\t\tguard, guardArgs, err = upsertGuard(a.client, *condition, len(update), quote" + name + "Field, " + encodeFn + ")")
+	w.line("\t\t\tif err != nil {")
+	w.line("\t\t\t\treturn nil, err")
+	w.line("\t\t\t}")
+	w.line("\t\t}")
 	w.line("\t\tvar ub strings.Builder")
 	w.line("\t\tupdateArgs := make([]any, 0, len(update))")
 	w.str("\t\tif err := append")
@@ -4868,14 +5164,25 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.line("\t\t}")
 	w.line("\t\treturn &item, nil")
 	w.line("\t}")
-	w.str(upsertIndexGuard(mm.model))
 	w.line("\tqb.WriteString(\" ON CONFLICT (\")")
-	w.line("\tfor i, col := range conflictCols {")
-	w.line("\t\tif i > 0 {")
-	w.line("\t\t\tqb.WriteString(\", \")")
-	w.line("\t\t}")
-	w.line("\t\tqb.WriteString(col)")
+	w.line("\tvar conflictN int")
+	if idxGuard != "" {
+		w.line("\tvar conflictCols []string")
+		w.line("\tif err := appendConflictCols(&qb, a.client, where, quote" + name + "Field, &conflictCols, &conflictN); err != nil {")
+	} else {
+		w.line("\tif err := appendConflictCols(&qb, a.client, where, quote" + name + "Field, nil, &conflictN); err != nil {")
+	}
+	w.line("\t\treturn nil, err")
 	w.line("\t}")
+	w.line("\tif condition != nil {")
+	w.line("\t\tif err := checkUpsertTarget(where, create, update, true, " + lower + "UpsertKeys); err != nil {")
+	w.line("\t\t\treturn nil, fmt.Errorf(\"" + name + ".UpsertOne: %w\", err)")
+	w.line("\t\t}")
+	w.line("\t\tif err := checkUpsertIf(a.client.dialect, len(update)); err != nil {")
+	w.line("\t\t\treturn nil, err")
+	w.line("\t\t}")
+	w.line("\t}")
+	w.str(idxGuard)
 	w.line("\tif len(update) > 0 {")
 	w.line("\t\tqb.WriteString(\") DO UPDATE SET \")")
 	w.str("\t\tif err := append")
@@ -4886,8 +5193,10 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.line(".UpsertOne: %w\", err)")
 	w.line("\t\t}")
 	w.line("\t\tif condition != nil {")
-	w.line("\t\t\twritePair(&qb, \" WHERE \", guard)")
-	w.line("\t\t\targs = append(args, guardArgs...)")
+	w.line("\t\t\tqb.WriteString(\" WHERE \")")
+	w.line("\t\t\tif err := appendPredicate(&qb, a.client, *condition, &argIdx, &args, quote" + name + "Field, " + encodeFn + ", true); err != nil {")
+	w.line("\t\t\t\treturn nil, fmt.Errorf(\"UpsertOneIf: %w\", err)")
+	w.line("\t\t\t}")
 	w.line("\t\t}")
 	w.line("\t} else {")
 	w.line("\t\tqb.WriteString(\") DO NOTHING\")")
@@ -4938,15 +5247,10 @@ func emitDeleteAndCount(w *codeWriter, mm *modelMeta) {
 	w.str(name)
 	w.line(", error) {")
 	w.line("\tvar qb strings.Builder")
-	w.line("\tif a.client.dialect == \"postgresql\" {")
-	w.line("\t\tqb.Grow(" + strconv.Itoa(128+len(mm.pgColumnsCSVQuoted)) + ")")
-	w.line("\t} else {")
-	w.line("\t\tqb.Grow(128)")
-	w.line("\t}")
-	w.str("\ttable := quoted")
+	w.line("\tqb.Grow(" + strconv.Itoa(128+len(mm.pgColumnsCSVQuoted)) + ")")
+	w.str("\twritePair(&qb, \"DELETE FROM \", quoted")
 	w.str(name)
-	w.line("Table(a.client)")
-	w.line("\twritePair(&qb, \"DELETE FROM \", table)")
+	w.line("Table(a.client))")
 	w.line("\targIdx := 0")
 	w.line("\targs := make([]any, 0, 2)")
 	w.str("\tif err := append")
@@ -5228,7 +5532,7 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 			}
 		}
 		w.line("\t\tmaskAt := func(r int) uint64 {")
-		w.line("\t\t\td := b.data[r]")
+		w.line("\t\t\td := &b.data[r]")
 		w.str("\t\t\tmask := uint64(")
 		w.str(strconv.FormatUint(alwaysMask, 10))
 		w.line(")")
@@ -5249,7 +5553,7 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 		w.line("\t\t\treturn mask")
 		w.line("\t\t}")
 		w.line("\t\twriteRow := func(qb *strings.Builder, args []any, r int, mask uint64) []any {")
-		w.line("\t\t\td := b.data[r]")
+		w.line("\t\t\td := &b.data[r]")
 		w.line("\t\t\tfirst := true")
 		for i, fm := range mm.writableFields {
 			if fm.hasDBDefault && !fm.isCUID && !fm.isUpdatedAt {
@@ -5257,15 +5561,8 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 				w.int(i)
 				w.line(") != 0 {")
 				w.str("\t\t\t\targs, first = appendSQLiteVal(qb, args, first, ")
-				if fm.isList {
-					w.str("listValue{dialect: \"sqlite\", list: *d.")
-					w.str(fm.goName)
-					w.line("})")
-				} else {
-					w.str("*d.")
-					w.str(fm.goName)
-					w.line(")")
-				}
+				w.str(bulkDefaultArgExpr(fm, "\"sqlite\""))
+				w.line(")")
 				w.line("\t\t\t}")
 			} else {
 				w.str("\t\t\targs, first = appendSQLiteVal(qb, args, first, ")
@@ -5326,7 +5623,7 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 	w.str(mm.firstMyWritableQuoted)
 	w.line(", b.conflictDoNothing, b.conflictColumns, returningColumns)")
 	w.line("\treturn c.standardBulkBatches(len(b.data), " + strconv.Itoa(wCount) + ", prefix, suffix, b.batchSize, func(qb *strings.Builder, argIdx int, args []any, r int) (int, []any) {")
-	w.line("\t\td := b.data[r]")
+	w.line("\t\td := &b.data[r]")
 	for i, fm := range mm.writableFields {
 		comma := "false"
 		if i > 0 {
@@ -5345,15 +5642,8 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 			w.str("\t\t\targIdx, args = c.appendBulkVal(qb, ")
 			w.str(comma)
 			w.str(", argIdx, args, ")
-			if fm.isList {
-				w.str("listValue{dialect: c.dialect, list: *d.")
-				w.str(fm.goName)
-				w.line("})")
-			} else {
-				w.str("*d.")
-				w.str(fm.goName)
-				w.line(")")
-			}
+			w.str(bulkDefaultArgExpr(fm, "c.dialect"))
+			w.line(")")
 			w.line("\t\t}")
 		} else {
 			w.str("\t\targIdx, args = c.appendBulkVal(qb, ")
@@ -5366,6 +5656,19 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 	w.line("\t\treturn argIdx, args")
 	w.line("\t}, fn)")
 	w.line("}")
+}
+
+func bulkDefaultArgExpr(fm *fieldMeta, dialectExpr string) string {
+	switch {
+	case fm.isList:
+		return "listValue{dialect: " + dialectExpr + ", list: *d." + fm.goName + "}"
+	case fm.field.Type == ir.FieldKindScalar && (fm.field.ScalarType == "Int" || fm.field.ScalarType == "SmallInt"):
+		return "int64(*d." + fm.goName + ")"
+	case fm.field.Type == ir.FieldKindEnum:
+		return "string(*d." + fm.goName + ")"
+	default:
+		return "*d." + fm.goName
+	}
 }
 
 func bulkRequiredArgExpr(fm *fieldMeta, dialectExpr string) string {
@@ -5381,6 +5684,12 @@ func bulkRequiredArgExpr(fm *fieldMeta, dialectExpr string) string {
 		return "resolveUpdatedAtAny(d." + fm.goName + ", &batchNow)"
 	case fm.isList:
 		return "listValue{dialect: " + dialectExpr + ", list: d." + fm.goName + "}"
+	case fm.createGoType == "int" || fm.createGoType == "int16":
+		return "int64(d." + fm.goName + ")"
+	case fm.field.Type == ir.FieldKindEnum && !strings.HasPrefix(fm.createGoType, "*"):
+		return "string(d." + fm.goName + ")"
+	case fm.createGoType == "*string" || fm.createGoType == "*int" || fm.createGoType == "*int64" || fm.createGoType == "*bool":
+		return "driverArg(d." + fm.goName + ")"
 	default:
 		return "d." + fm.goName
 	}
