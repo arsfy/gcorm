@@ -36,7 +36,7 @@ func main() {
 	case "init":
 		err = initcmd.Run(os.Args[2:])
 	case "generate":
-		err = generate.Run(os.Args[2:])
+		err = generate.RunWithVersion(os.Args[2:], currentVersion())
 	case "fmt":
 		err = gcofmt.Run(os.Args[2:])
 	case "validate":
