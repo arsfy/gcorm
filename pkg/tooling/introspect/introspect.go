@@ -258,7 +258,7 @@ func DetectProvider(dsn string) string {
 	switch {
 	case strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://"):
 		return "postgresql"
-	case strings.HasPrefix(lower, "mysql://") || strings.Contains(lower, "@tcp(") || strings.Contains(lower, "@unix("):
+	case schemautil.IsMySQLDSN(dsn):
 		return "mysql"
 	case strings.HasPrefix(lower, "sqlite://") || strings.HasPrefix(lower, "file:") ||
 		strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".sqlite"):
@@ -292,6 +292,10 @@ func writeExternalIndex(b *strings.Builder, provider, name, warning string) {
 // schema the tables were read from. A PostgreSQL schema other than public is
 // written to the datasource block so the generated schema keeps targeting it.
 func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, enums []EnumInfo) string {
+	return renderSchema(provider, dbSchema, tables, enums, newSchemaNames(tables, enums))
+}
+
+func renderSchema(provider, dbSchema string, tables []TableInfo, enums []EnumInfo, names *schemaNames) string {
 	var b strings.Builder
 
 	b.WriteString(fmt.Sprintf("datasource db {\n  provider = %q\n  url      = env(\"DATABASE_URL\")\n", provider))
@@ -300,8 +304,6 @@ func GenerateSchemaForDatasource(provider, dbSchema string, tables []TableInfo, 
 	}
 	b.WriteString("}\n\n")
 	b.WriteString("generator client {\n  provider = \"gco-go\"\n  output   = \"./gen\"\n}\n")
-
-	names := newSchemaNames(tables, enums)
 
 	for _, enum := range enums {
 		writeEnum(&b, enum, names.enums[enum.Name])

@@ -24,6 +24,8 @@ func TestDetectProvider(t *testing.T) {
 		{"postgres://user:pass@host/db", "postgresql"},
 		{"mysql://user:pass@tcp(host)/db", "mysql"},
 		{"user:pass@tcp(host:3306)/db", "mysql"},
+		{"tcp(127.0.0.1:3306)/db", "mysql"},
+		{"unix(/tmp/mysql.sock)/db", "mysql"},
 		{"user:pass@unix(/tmp/mysql.sock)/db", "mysql"},
 		{"sqlite:///path/to/db.sqlite", "sqlite"},
 		{"file:test.db", "sqlite"},
@@ -956,6 +958,26 @@ func TestRejectMissingIntrospectionPaths(t *testing.T) {
 	} {
 		if err := Run(args); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Fatalf("%q: %v", args, err)
+		}
+	}
+}
+
+func TestProjectReservesSQLNamesAndFiltersSeedDependencies(t *testing.T) {
+	model := func(table string) *ir.Model {
+		return &ir.Model{Name: table, DBName: table, Fields: []*ir.Field{{Name: "id", ScalarType: "Int", IsID: true}}}
+	}
+	live := &ir.Schema{Live: true, Models: []*ir.Model{model("count"), model("initial"), model("notes")},
+		Functions: []*ir.Function{{Name: "Count", Schema: "public", DBName: "count_notes", Language: "sql", Returns: "integer", Body: "SELECT 1"}}}
+	prior := &ir.Schema{Models: []*ir.Model{{Name: "Note", DBName: "notes"}}, Seeds: []*ir.Seed{{
+		Name: "Initial", Mode: "Once", Source: "seed.sql", DependsOn: []string{"Note", "Missing", "Count"},
+	}}}
+	source := GenerateProject("postgresql", "public", live, prior)
+	if err := writeProject(t.TempDir(), source, map[string][]byte{"seed.sql": []byte("INSERT INTO notes VALUES(1);")}); err != nil {
+		t.Fatalf("%s\n%v", source, err)
+	}
+	for _, want := range []string{"model Count2", "model Initial2", "dependsOn = [Note, Count]", `cannot reconstruct dependency "Missing" of Initial`} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("missing %q:\n%s", want, source)
 		}
 	}
 }

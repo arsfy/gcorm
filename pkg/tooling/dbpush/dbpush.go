@@ -43,7 +43,18 @@ type transactionalRunner interface {
 // IntrospectDatabase exposes the live-database reflection used by db push so
 // the introspect CLI and schema push always observe the same database shape.
 func IntrospectDatabase(ctx context.Context, db *sql.DB, provider string, target *ir.Schema, dsn string) (*ir.Schema, error) {
-	live, err := introspectDatabase(ctx, db, provider, target, dsn)
+	var runner sqlRunner = db
+	if provider == "postgresql" {
+		// Deparse live expressions and probe their declarations on the same
+		// connection with the project's search path, just as a preview does.
+		tx, err := beginPushTransaction(ctx, db, provider, target, dsn, Options{DryRun: true})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		runner = tx
+	}
+	live, err := introspectDatabase(ctx, runner, provider, target, dsn)
 	if err == nil && provider == "postgresql" && target != nil {
 		for _, m := range live.Models {
 			schema := m.Schema
@@ -292,8 +303,8 @@ func pushTransactional(ctx context.Context, db transactionalRunner, provider str
 	return pushTransactionalPhase(ctx, db, provider, targetSchema, schemaHash, dsn, opts, checkForeignKeys, nil)
 }
 
-// beginPushTransaction starts a locked push transaction. PostgreSQL resolves
-// unqualified names in the default schema and then in public.
+// beginPushTransaction sets the PostgreSQL search path for both previews
+// and writes. Only writes acquire the project lock and create schemas.
 func beginPushTransaction(ctx context.Context, db transactionalRunner, provider string, targetSchema *ir.Schema, dsn string, opts Options) (*sql.Tx, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -301,7 +312,7 @@ func beginPushTransaction(ctx context.Context, db transactionalRunner, provider 
 	}
 	// Serialize creation of the default namespace too. Once planning and
 	// execution must share a lock regardless of the structural lock option.
-	if !opts.DisableLock || (targetSchema != nil && len(targetSchema.Seeds) > 0) {
+	if !opts.DryRun && (!opts.DisableLock || (targetSchema != nil && len(targetSchema.Seeds) > 0)) {
 		if err := lockPushTransaction(ctx, tx, provider); err != nil {
 			tx.Rollback()
 			return nil, err
@@ -311,9 +322,11 @@ func beginPushTransaction(ctx context.Context, db transactionalRunner, provider 
 		defaultSchema := resolveSchemaName(targetSchema, dsn)
 		// PostgreSQL skips missing schemas in search_path, so objects for a
 		// missing default schema would silently land in public. Create it.
-		if err := schemautil.EnsurePostgresNamespace(ctx, tx, defaultSchema); err != nil {
-			tx.Rollback()
-			return nil, err
+		if !opts.DryRun {
+			if err := schemautil.EnsurePostgresNamespace(ctx, tx, defaultSchema); err != nil {
+				tx.Rollback()
+				return nil, err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, postgresSearchPathSQL(defaultSchema)); err != nil {
 			tx.Rollback()
@@ -332,7 +345,7 @@ func beginPushTransaction(ctx context.Context, db transactionalRunner, provider 
 func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provider string, targetSchema *ir.Schema, schemaHash, dsn string, opts pushOptions, checkForeignKeys bool, committed *Result) (*Result, error) {
 	var tx *sql.Tx
 	var runner sqlRunner = db
-	if !opts.DryRun {
+	if !opts.DryRun || provider == "postgresql" {
 		var err error
 		tx, err = beginPushTransaction(ctx, db, provider, targetSchema, dsn, opts.Options)
 		if err != nil {
@@ -356,7 +369,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 		return nil, cs.Err
 	}
 	if provider == "postgresql" {
-		cs, err = dropEquivalentPostgresIndexRebuilds(ctx, db, tx, cs, targetSchema)
+		cs, err = dropEquivalentPostgresIndexRebuilds(ctx, tx, cs, targetSchema)
 		if err != nil {
 			return nil, err
 		}
@@ -773,38 +786,7 @@ func isPostgresURL(rawURL string) bool {
 }
 
 func normalizeMySQLURL(rawURL string) (string, error) {
-	if strings.Contains(rawURL, "@tcp(") || strings.Contains(rawURL, "@unix(") {
-		return rawURL, nil
-	}
-
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return "", fmt.Errorf("parse mysql connection URL: invalid syntax")
-	}
-	if parsedURL.Scheme == "" || parsedURL.Scheme != "mysql" {
-		return rawURL, nil
-	}
-
-	user := parsedURL.User.Username()
-	password, hasPassword := parsedURL.User.Password()
-	auth := user
-	if hasPassword {
-		auth += ":" + password
-	}
-	if auth != "" {
-		auth += "@"
-	}
-
-	host := parsedURL.Host
-	if host == "" {
-		host = "localhost:3306"
-	}
-	dbName := strings.TrimPrefix(parsedURL.Path, "/")
-	query := parsedURL.RawQuery
-	if query != "" {
-		query = "?" + query
-	}
-	return fmt.Sprintf("%stcp(%s)/%s%s", auth, host, dbName, query), nil
+	return schemautil.MySQLDSN(rawURL)
 }
 
 func normalizeSQLiteURL(rawURL string) (string, error) {

@@ -401,3 +401,23 @@ func TestHashFiles(t *testing.T) {
 		assertHashShape(t, HashFiles(map[string][]byte{"a.gcorm": []byte("x")}))
 	})
 }
+
+func TestLoadFromConfigSymlinkWithTrailingSeparator(t *testing.T) {
+	dir := writeSchemaDir(t, map[string]string{"schema.gcorm": validSchema})
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := writeConfig(t, "migrationDir: migrations\n")
+	before, err := LoadFromConfig(link, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := LoadFromConfig(link+string(filepath.Separator), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Hash != before.Hash {
+		t.Fatalf("schema hash changed: %s vs %s", after.Hash, before.Hash)
+	}
+}

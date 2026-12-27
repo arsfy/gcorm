@@ -568,3 +568,13 @@ func TestPostgresMigrationURLSchema(t *testing.T) {
 		t.Fatalf("schema option resolved to %q: %v", name, err)
 	}
 }
+
+func TestPostgresMigrationEnumCRLFWithReviewComment(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	p.exec("CREATE TYPE tier AS ENUM ('a')")
+	script := "-- REVIEW REQUIRED\n" + requiresCommitStartComment + "\nALTER TYPE tier ADD VALUE 'b';\n" + requiresCommitEndComment + "\nCREATE TABLE items (level tier DEFAULT 'b');"
+	if err := applyMigrationSQL(t.Context(), p.db, "postgresql", strings.ReplaceAll(script, "\n", "\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	p.check("b", "INSERT INTO items DEFAULT VALUES RETURNING level::text")
+}

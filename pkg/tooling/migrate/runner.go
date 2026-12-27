@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -349,7 +348,7 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 	}
 
 	// SQLite table rebuilds control their transaction and PRAGMAs.
-	if scriptManagesOwnTx(script, stmts) || dialect == "mysql" {
+	if scriptManagesOwnTx(stmts) || dialect == "mysql" {
 		conn, err := db.Conn(ctx)
 		if err != nil {
 			return err
@@ -377,10 +376,7 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 	return tx.Commit()
 }
 
-func scriptManagesOwnTx(script string, stmts []string) bool {
-	if strings.HasPrefix(strings.TrimSpace(script), requiresCommitStartComment) {
-		return true
-	}
+func scriptManagesOwnTx(stmts []string) bool {
 	for _, s := range stmts {
 		upper := strings.ToUpper(strings.TrimSpace(s))
 		if strings.HasPrefix(upper, "BEGIN") || strings.HasPrefix(upper, "PRAGMA FOREIGN_KEYS") {
@@ -522,37 +518,7 @@ func isWordChar(c byte) bool {
 }
 
 func normalizeMySQLMigrateURL(raw string) (string, error) {
-	if !strings.HasPrefix(strings.ToLower(raw), "mysql://") {
-		return raw, nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("invalid mysql URL")
-	}
-	var b strings.Builder
-	if u.User != nil {
-		b.WriteString(u.User.Username())
-		if pw, ok := u.User.Password(); ok {
-			b.WriteByte(':')
-			b.WriteString(pw)
-		}
-		b.WriteByte('@')
-	}
-	host := u.Host
-	if host == "" {
-		host = "localhost:3306"
-	}
-	b.WriteString("tcp(")
-	b.WriteString(host)
-	b.WriteString(")")
-	dbName := strings.TrimPrefix(u.Path, "/")
-	b.WriteByte('/')
-	b.WriteString(dbName)
-	if u.RawQuery != "" {
-		b.WriteByte('?')
-		b.WriteString(u.RawQuery)
-	}
-	return b.String(), nil
+	return schemautil.MySQLDSN(raw)
 }
 
 func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
@@ -561,7 +527,7 @@ func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 		switch {
 		case strings.HasPrefix(connURL, "postgres://"), strings.HasPrefix(connURL, "postgresql://"):
 			p = "postgresql"
-		case strings.HasPrefix(connURL, "mysql://"), strings.Contains(connURL, "@tcp("), strings.Contains(connURL, "@unix("):
+		case schemautil.IsMySQLDSN(connURL):
 			p = "mysql"
 		case strings.HasPrefix(connURL, "file:"), strings.HasPrefix(connURL, "sqlite:"):
 			p = "sqlite"

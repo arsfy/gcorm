@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
@@ -75,15 +74,7 @@ ORDER BY ns.nspname,t.relname,c.conname`, postgresTextArray(schemas))
 	// types. Probe only differences and batch all candidates for a table.
 	tx, ok := db.(*sql.Tx)
 	if !ok {
-		runner, ok := db.(transactionalRunner)
-		if !ok {
-			return fmt.Errorf("CHECK comparison requires a transaction")
-		}
-		tx, err = runner.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
+		return fmt.Errorf("CHECK comparison requires a transaction")
 	}
 	for _, p := range probes {
 		if err := probeChecks(ctx, tx, p.table, p.live, p.target); err != nil {
@@ -105,16 +96,24 @@ func probeChecks(ctx context.Context, tx *sql.Tx, table string, live map[string]
 			err = e
 		}
 	}()
-	var b strings.Builder
-	fmt.Fprintf(&b, "CREATE TEMP TABLE gco_check_probe (LIKE %s", table)
-	for name, expr := range target {
-		fmt.Fprintf(&b, ", CONSTRAINT %s CHECK (%s)", quotePostgresIdent(name), expr)
-	}
-	b.WriteByte(')')
-	if _, err := tx.ExecContext(ctx, b.String()); err != nil {
-		// A new column referenced by a changed check may not exist yet.
-		// Keep the change subject to review and let the real ALTER validate it.
+	if _, err := tx.ExecContext(ctx, "CREATE TEMP TABLE gco_check_probe (LIKE "+table+")"); err != nil {
 		return nil
+	}
+	for name, expr := range target {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT gco_check_one"); err != nil {
+			return err
+		}
+		// A changed check may need a new column. Keep that change for review
+		// without losing the deparsed definitions of its siblings.
+		stmt := fmt.Sprintf("ALTER TABLE pg_temp.gco_check_probe ADD CONSTRAINT %s CHECK (%s)", quotePostgresIdent(name), expr)
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_check_one"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT gco_check_one"); err != nil {
+			return err
+		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT conname,pg_catalog.pg_get_expr(conbin,conrelid)
  FROM pg_catalog.pg_constraint WHERE conrelid='pg_temp.gco_check_probe'::regclass AND contype='c'`)

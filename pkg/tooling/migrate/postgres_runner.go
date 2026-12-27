@@ -34,12 +34,11 @@ func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, local
 	s := &migrationSession{migrationRunner: db, close: func() {}}
 	if dialect == "postgresql" {
 		var ns string
-		for _, m := range locals {
+		for i, m := range locals {
 			name := schemautil.PostgresNamespace(m.Manifest.SchemaSnapshot)
-			if name == "" {
-				continue
-			}
-			if ns != "" && ns != name {
+			// An implicit namespace uses the connection's search_path and
+			// cannot safely be replaced with a later explicit namespace.
+			if i > 0 && ns != name {
 				return nil, fmt.Errorf("migration %s changes the default PostgreSQL schema from %q to %q; move migration history explicitly", m.ID, ns, name)
 			}
 			ns = name
@@ -105,7 +104,8 @@ func lockDeployment(ctx context.Context, db *sql.DB, namespace string) (*sql.Con
 func postgresScript(src string) ([]string, int, error) {
 	var statements []string
 	start, commit := -1, 0
-	prelude := strings.HasPrefix(strings.TrimSpace(src), requiresCommitStartComment)
+	first, second, _ := strings.Cut(requiresCommitStartComment, "\n")
+	sawFirst, prelude := false, false
 	finish := func(end int) {
 		if start < 0 {
 			return
@@ -115,6 +115,12 @@ func postgresScript(src string) ([]string, int, error) {
 	}
 	err := pgsql.Scan(src, func(t pgsql.Token) error {
 		if t.Comment {
+			if start < 0 && len(statements) == 0 {
+				if sawFirst && t.Text == second {
+					prelude = true
+				}
+				sawFirst = t.Text == first
+			}
 			if prelude && start < 0 && t.Text == requiresCommitEndComment {
 				commit = len(statements)
 				prelude = false
@@ -150,7 +156,7 @@ func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mar
 	}
 	// Leave hand-written transaction boundaries intact. Generated DO and
 	// function bodies are single statements and never enter this branch.
-	if scriptManagesOwnTx("", statements) {
+	if scriptManagesOwnTx(statements) {
 		if err := exec(conn, statements); err != nil {
 			_, _ = conn.ExecContext(ctx, "ROLLBACK")
 			return err

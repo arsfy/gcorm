@@ -193,6 +193,7 @@ func DiscoverSchemaFiles(roots []string) ([]string, error) {
 // filepath.Walk (which uses Lstat and does not follow symlinks) descends
 // into it. Non-symlink or unresolvable roots are returned unchanged.
 func resolveSymlinkRoot(root string) string {
+	root = filepath.Clean(root)
 	info, err := os.Lstat(root)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return root

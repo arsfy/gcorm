@@ -31,20 +31,10 @@ type postgresIndexRebuild struct {
 // so each candidate is created on an empty TEMP copy of its table inside a
 // savepoint and compared through pg_get_indexdef. Nothing persists: the
 // savepoint is always rolled back.
-func dropEquivalentPostgresIndexRebuilds(ctx context.Context, db transactionalRunner, tx *sql.Tx, cs *migrate.Changeset, target *ir.Schema) (*migrate.Changeset, error) {
+func dropEquivalentPostgresIndexRebuilds(ctx context.Context, tx *sql.Tx, cs *migrate.Changeset, target *ir.Schema) (*migrate.Changeset, error) {
 	rebuilds := postgresIndexRebuildCandidates(cs, target)
 	if len(rebuilds) == 0 {
 		return cs, nil
-	}
-
-	runner := tx
-	if runner == nil {
-		probeTx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, fmt.Errorf("begin index probe transaction: %w", err)
-		}
-		defer probeTx.Rollback()
-		runner = probeTx
 	}
 
 	gen := migrate.DDLGenerator{Dialect: "postgresql", Schema: target}
@@ -63,7 +53,7 @@ func dropEquivalentPostgresIndexRebuilds(ctx context.Context, db transactionalRu
 	for _, key := range tables {
 		group := byTable[key]
 		first := cs.Changes[group[0].add]
-		if err := probePostgresTableIndexes(ctx, runner, gen, cs, first.Schema, first.Model, group, equivalent); err != nil {
+		if err := probePostgresTableIndexes(ctx, tx, gen, cs, first.Schema, first.Model, group, equivalent); err != nil {
 			return nil, err
 		}
 	}
@@ -172,7 +162,7 @@ WHERE ix.indexrelid = pg_catalog.to_regclass($1)`, qualifiedName).Scan(&unique, 
 }
 
 // postgresIndexRebuildCandidates finds DropIndex/AddIndex pairs for the same
-// index on a table whose columns are otherwise left alone by the changeset.
+// index on a table whose existing columns are left alone by the changeset.
 func postgresIndexRebuildCandidates(cs *migrate.Changeset, target *ir.Schema) []postgresIndexRebuild {
 	if cs == nil {
 		return nil
@@ -200,7 +190,7 @@ func postgresIndexRebuildCandidates(cs *migrate.Changeset, target *ir.Schema) []
 	return out
 }
 
-// postgresIndexProbeUnsafeTables lists tables whose columns change in this
+// postgresIndexProbeUnsafeTables lists tables whose existing columns change in this
 // push. Probing them against the current columns could hide a rebuild the new
 // column definitions require.
 func postgresIndexProbeUnsafeTables(cs *migrate.Changeset, target *ir.Schema) map[string]bool {
@@ -208,7 +198,7 @@ func postgresIndexProbeUnsafeTables(cs *migrate.Changeset, target *ir.Schema) ma
 	changedEnums := make(map[string]bool)
 	for _, c := range cs.Changes {
 		switch c.Type {
-		case migrate.AlterType, migrate.DropColumn, migrate.RenameColumn, migrate.AddColumn,
+		case migrate.AlterType, migrate.DropColumn, migrate.RenameColumn,
 			migrate.SetTableSchema, migrate.RenameTable, migrate.DropTable, migrate.CreateTable:
 			unsafe[postgresTableKey(c.Schema, c.Model)] = true
 		case migrate.AlterEnum, migrate.RenameEnum, migrate.DropEnum, migrate.CreateEnum:

@@ -208,3 +208,17 @@ func TestTriggerReferenceDiff(t *testing.T) {
 		t.Fatal(cs.Changes)
 	}
 }
+
+func TestTriggerDownUsesExactDroppedTable(t *testing.T) {
+	a := &ir.Model{Name: "First", DBName: "comment", Schema: "s1", Triggers: []*ir.Trigger{{Name: "audit", Timing: "AFTER", Event: "INSERT", Body: "RETURN NEW;"}}}
+	b := &ir.Model{Name: "Second", DBName: "comment", Schema: "s2"}
+	g := DDLGenerator{Dialect: "postgresql"}
+	down := g.GenerateDown(Diff(testSchema(a, b), testSchema(b)))
+	if !strings.Contains(down, "restore table") || strings.Contains(down, "CREATE TRIGGER") {
+		t.Fatal(down)
+	}
+	down = g.GenerateDown(Diff(testSchema(a), testSchema(b)))
+	if !strings.Contains(down, `CREATE TRIGGER "audit"`) || !strings.Contains(down, `ON "s1"."comment"`) {
+		t.Fatal(down)
+	}
+}

@@ -245,8 +245,10 @@ func TestPostgresMigrationNamespaceRestore(t *testing.T) {
 		t.Fatal(current, err)
 	}
 	p.check(path, "SHOW search_path")
-	if _, err := openMigrationSession(ctx, p.db, "postgresql", []localMigration{local(p.base), local(name)}); err == nil || !strings.Contains(err.Error(), "default PostgreSQL schema") {
-		t.Fatal(err)
+	for _, pair := range [][2]string{{p.base, name}, {"", name}, {name, ""}} {
+		if _, err := openMigrationSession(ctx, p.db, "postgresql", []localMigration{local(pair[0]), local(pair[1])}); err == nil || !strings.Contains(err.Error(), "default PostgreSQL schema") {
+			t.Fatal(pair, err)
+		}
 	}
 }
 
@@ -292,5 +294,22 @@ seed Fill {
 	once := Diff(compile("Once", "one.sql", initial), compile("Once", "one.sql", edited))
 	if once.Err == nil || !strings.Contains(once.Err.Error(), "new logical ID") || g.GenerateUp(once) != "" {
 		t.Fatalf("changed Once seed accepted: %+v", once)
+	}
+}
+
+func TestPostgresScriptEnumMarkers(t *testing.T) {
+	script := requiresCommitStartComment + "\nALTER TYPE tier ADD VALUE 'b';\n" + requiresCommitEndComment + "\nINSERT INTO t VALUES ('b');"
+	for _, prefix := range []string{"", "-- REVIEW REQUIRED\n/* note */\n"} {
+		for _, nl := range []string{"\n", "\r\n"} {
+			statements, commit, err := postgresScript(strings.ReplaceAll(prefix+script, "\n", nl))
+			if err != nil || len(statements) != 2 || commit != 1 {
+				t.Fatal(statements, commit, err)
+			}
+		}
+	}
+	for _, src := range []string{"SELECT 1;\n" + script, "SELECT $$" + script + "$$;\n" + requiresCommitEndComment} {
+		if _, commit, err := postgresScript(src); err != nil || commit != 0 {
+			t.Fatal(commit, err)
+		}
 	}
 }

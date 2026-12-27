@@ -718,3 +718,44 @@ func TestRejectsMalformedDatasource(t *testing.T) {
 		requireErrors(t, r, want)
 	}
 }
+
+func TestPostgresIndexOwnershipDefaultScope(t *testing.T) {
+	for _, settings := range []string{"", "  schemas = [\"public\",\"inbox\"]\n"} {
+		src := datasourceBlock("postgresql", settings) + `
+model First {
+ id Int @id
+ @@index([id],name:"shared")
+}
+model Second {
+ id Int @id
+ @@schema("public")
+ @@unmanagedIndex("shared")
+}`
+		requireErrors(t, validateSource(t, src), "conflicts with a managed index or key")
+		requireErrors(t, validateSource(t, strings.Replace(src, `@@unmanagedIndex("shared")`, `@@index([id],name:"shared")`, 1)), "duplicate index name")
+		requireErrors(t, validateSource(t, strings.Replace(src, `@@unmanagedIndex("shared")`, `@@unmanagedIndex("First_pkey")`, 1)), "conflicts with a managed index or key")
+		requireNoErrors(t, validateSource(t, strings.Replace(src, `@@schema("public")`, `@@schema("inbox")`, 1)))
+	}
+}
+
+func TestIndexSQLBoundaries(t *testing.T) {
+	validate := func(kind, option, name, sql string) *ValidationResult {
+		attr := ast.Attribute{Name: kind, IsModelLevel: true, Args: []ast.AttributeArg{
+			posArg(arrayLit(ident("email"))), namedArg("name", strLit(name)), namedArg(option, strLit(sql)),
+		}}
+		return Validate(&ast.Document{Models: []ast.ModelDecl{mkModel("User", []ast.FieldDecl{mkField("email", "String")}, attr)}})
+	}
+	for _, tc := range []struct{ kind, option string }{{"index", "where"}, {"index", "expression"}, {"unique", "expression"}} {
+		for _, expr := range []string{" ", "email\x00", "email -- x", "email /*x*/", "email;", "'open", "(email", "email)"} {
+			if !validate(tc.kind, tc.option, "by_email", expr).HasErrors() {
+				t.Errorf("accepted @@%s %s %q", tc.kind, tc.option, expr)
+			}
+		}
+		requireNoErrors(t, validate(tc.kind, tc.option, "by_email", "email <> ';--'"))
+		if tc.option == "expression" {
+			for _, name := range []string{"bad\x00name", "bad\nname", strings.Repeat("界", 22)} {
+				requireErrors(t, validate(tc.kind, tc.option, name, "lower(email)"), "explicit non-empty name")
+			}
+		}
+	}
+}

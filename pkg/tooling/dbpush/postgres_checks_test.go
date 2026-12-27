@@ -98,3 +98,51 @@ model Entry {
 	_, err := p.db.Exec("INSERT INTO entry VALUES(1,-1)")
 	requirePGError(t, err, "23514", "manual")
 }
+
+func TestPostgresPreviewUsesProjectNamespaceAndIsolatesProbes(t *testing.T) {
+	p := openPostgresPushDB(t)
+	p.db.SetMaxOpenConns(1)
+	const body = `model Item {
+ id Int @id
+ kind String
+ at DateTime @db.Timestamp(6)
+ @@check(name:"valid_kind",expression:"kind IN ('a','b')")
+ @@check(name:"valid_id",expression:"id > 0")
+ @@unique([at], name:"idx_at", where:"at > '2020-01-01'")
+}`
+	// The embedded pool points at p.base, while the project uses a different schema.
+	src := strings.Replace(p.content(body), `url      = "unused"`, `url = "unused"
+ schema = "`+p.base+`_custom"`, 1)
+	push := func(source string, preview, force bool) *Result {
+		t.Helper()
+		res, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(source), DryRun: preview, AllowDestructive: force})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.check(p.base, "SELECT current_schema()")
+		return res
+	}
+	push(src, true, false)
+	p.check("true", "SELECT to_regnamespace('"+p.base+"_custom') IS NULL")
+	push(src, false, false)
+	if r := push(src, true, false); !r.Noop {
+		t.Fatal(r.Statements)
+	}
+	more := strings.Replace(src, "kind String", "kind String\n extra Int?", 1)
+	for _, preview := range []bool{true, false} {
+		r := push(more, preview, false)
+		if r.ChangeCount != 1 || !strings.Contains(strings.Join(r.Statements, " "), "ADD COLUMN") {
+			t.Fatal(r.Statements)
+		}
+	}
+	next := strings.NewReplacer("extra Int?", "extra Int?\n other Int?", "id > 0", "other > 0").Replace(more)
+	for _, preview := range []bool{true, false} {
+		r := push(next, preview, true)
+		if r.ChangeCount != 3 || strings.Contains(strings.Join(r.Statements, " "), "valid_kind") {
+			t.Fatal(r.Statements)
+		}
+	}
+	if r := push(next, true, false); !r.Noop {
+		t.Fatal(r.Statements)
+	}
+}

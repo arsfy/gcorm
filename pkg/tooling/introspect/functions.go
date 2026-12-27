@@ -31,20 +31,38 @@ func GenerateProject(provider, dbSchema string, schema, prior *ir.Schema) string
 		}
 	}
 	enums := enumsFromIR(schema)
-	var b strings.Builder
-	b.WriteString(GenerateSchemaForDatasource(provider, dbSchema, tables, enums))
 	if schema == nil {
-		return b.String()
+		return GenerateSchemaForDatasource(provider, dbSchema, tables, enums)
 	}
-	names := newSchemaNames(tables, enums)
 	known := map[string]bool{}
-	for _, name := range names.models {
-		known[name] = true
-	}
+	var reserved []string
 	for _, f := range schema.Functions {
 		if !f.External && f.Unsupported == "" {
 			known[f.Name] = true
+			reserved = append(reserved, f.Name)
 		}
+	}
+	if prior != nil {
+		for _, seed := range prior.Seeds {
+			reserved = append(reserved, seed.Name)
+		}
+	}
+	names := newSchemaNames(tables, enums, reserved...)
+	for _, name := range names.models {
+		known[name] = true
+	}
+	var b strings.Builder
+	b.WriteString(renderSchema(provider, dbSchema, tables, enums, names))
+	dependencies := func(owner string, declared []string) string {
+		var deps []string
+		for _, name := range declared {
+			if known[name] {
+				deps = append(deps, name)
+			} else {
+				fmt.Fprintf(&b, "\n// WARNING: cannot reconstruct dependency %q of %s without its schema\n", name, owner)
+			}
+		}
+		return strings.Join(deps, ", ")
 	}
 	quote := func(s string) string { return formatter.FormatExpression(ast.StringLiteral{Value: s}) }
 	for _, f := range schema.Functions {
@@ -52,27 +70,20 @@ func GenerateProject(provider, dbSchema string, schema, prior *ir.Schema) string
 			fmt.Fprintf(&b, "\n// WARNING: omitted external or unsupported function %q.%q (%s)\n", f.Schema, f.DBName, f.Unsupported)
 			continue
 		}
-		var params, deps []string
+		var params []string
 		for _, p := range f.Parameters {
 			params = append(params, "param("+quote(p.Name)+", "+quote(p.Type)+")")
-		}
-		for _, name := range f.DependsOn {
-			if known[name] {
-				deps = append(deps, name)
-			} else {
-				fmt.Fprintf(&b, "\n// WARNING: cannot reconstruct dependency %q of %s without its schema\n", name, f.Name)
-			}
 		}
 		body := quote(strings.TrimSpace(f.Body))
 		if prev := original[f.Key()]; prev != nil && prev.Source != "" && migrate.SameFunctionDefinition(prev, f) {
 			body = "sqlFile(" + quote(prev.Source) + ")"
 		}
 		fmt.Fprintf(&b, "\nfunction %s {\n  schema = %s\n  name = %s\n  parameters = [%s]\n  returns = %s\n  language = %s\n  body = %s\n  dependsOn = [%s]\n}\n",
-			f.Name, quote(f.Schema), quote(f.DBName), strings.Join(params, ", "), quote(f.Returns), quote(f.Language), body, strings.Join(deps, ", "))
+			f.Name, quote(f.Schema), quote(f.DBName), strings.Join(params, ", "), quote(f.Returns), quote(f.Language), body, dependencies(f.Name, f.DependsOn))
 	}
 	if prior != nil {
 		for _, seed := range prior.Seeds {
-			fmt.Fprintf(&b, "\nseed %s {\n  mode = %s\n  source = sqlFile(%s)\n  dependsOn = [%s]\n}\n", seed.Name, seed.Mode, quote(seed.Source), strings.Join(seed.DependsOn, ", "))
+			fmt.Fprintf(&b, "\nseed %s {\n  mode = %s\n  source = sqlFile(%s)\n  dependsOn = [%s]\n}\n", seed.Name, seed.Mode, quote(seed.Source), dependencies(seed.Name, seed.DependsOn))
 		}
 	}
 	return b.String()

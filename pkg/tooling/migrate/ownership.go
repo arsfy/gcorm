@@ -132,12 +132,14 @@ func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
 		var live *ir.Index
 		if old != nil {
 			for _, idx := range old.Indexes {
-				if idx.Name == name {
+				if effectiveIndexName("postgresql", old, idx) == name {
 					live = idx
 					break
 				}
 			}
-			if live != nil || (!cs.Old.Live && old.ProtectsIndex(name)) {
+			// Offline snapshots cannot disprove a dependency on a newly
+			// protected external index whose definition is unavailable.
+			if live != nil || !cs.Old.Live {
 				cs.guardIndexColumns(old, target, name, live)
 			}
 		}

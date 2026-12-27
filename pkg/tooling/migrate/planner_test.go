@@ -1897,3 +1897,21 @@ func TestUnmanagedIndexScopeAndUnsupportedDrop(t *testing.T) {
 		t.Fatalf("allowed implicit deletion: %+v", cs)
 	}
 }
+
+func TestOfflineColumnDropDuringIndexHandoff(t *testing.T) {
+	before := testModel("notification", testField("id", "Int"), testField("total", "Int"), testField("extra", "Int"))
+	before.Indexes = []*ir.Index{{Fields: []string{"total"}}}
+	after := testModel("notification", testField("id", "Int"))
+	for _, name := range []string{"idx_notification_total", "by_total"} {
+		after.UnmanagedIndexes = []string{name}
+		cs := Diff(testSchema(before), testSchema(after))
+		if cs.Err == nil || !strings.Contains(cs.Err.Error(), name) {
+			t.Fatalf("%s: %+v", name, cs)
+		}
+	}
+	after.Fields = append(after.Fields, testField("total", "Int"))
+	after.UnmanagedIndexes = []string{"idx_notification_total"}
+	if cs := Diff(testSchema(before), testSchema(after)); cs.Err != nil {
+		t.Fatal(cs.Err)
+	}
+}

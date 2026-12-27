@@ -33,6 +33,9 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) {
 		scope = ""
 	}
 	pg := v.provider == "" || v.provider == "postgresql"
+	if pg && scope == "" {
+		scope = "public"
+	}
 	register := func(pos ast.Position, name string, external bool) {
 		if (pg || v.provider == "sqlite") && sqlname.IsInternalTable(v.provider, name) {
 			v.addError(pos, fmt.Sprintf("index on %s conflicts with reserved GCORM internal table %q", m.Name, name))

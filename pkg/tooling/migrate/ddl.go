@@ -4,6 +4,7 @@ package migrate
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1337,7 +1338,9 @@ func (g DDLGenerator) changeToDown(c Change, cs *Changeset) string {
 		}
 		return strings.Join(statements, "\n\n")
 	case DropTrigger:
-		if cs != nil && findTableModel(cs.Old, c.Schema, c.Model) != nil && findTableModel(cs.New, c.Schema, c.Model) == nil {
+		if slices.ContainsFunc(cs.Changes, func(change Change) bool {
+			return change.Type == DropTable && change.Schema == c.Schema && change.Model == c.Model
+		}) {
 			return fmt.Sprintf("-- WARNING: restore table %s before recreating its trigger %s", g.quoteID(c.Model), g.quoteID(c.Field))
 		}
 		steps := g.createTriggerSteps(c.Schema, c.Model, c.Trigger)

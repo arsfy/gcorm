@@ -15,6 +15,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 
+	"github.com/go-sql-driver/mysql"
 	_ "modernc.org/sqlite"
 )
 
@@ -1680,6 +1681,10 @@ func TestNormalizeMySQLURLEdgeCases(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
+		{name: "prefixed socket", raw: "mysql://user:secret@unix(/tmp/mysql.sock)/app?parseTime=true", want: "user:secret@unix(/tmp/mysql.sock)/app?parseTime=true"},
+		{name: "prefixed tcp", raw: "mysql://user:secret@tcp(host:3306)/app", want: "user:secret@tcp(host:3306)/app"},
+		{name: "anonymous socket", raw: "unix(/tmp/mysql.sock)/app", want: "unix(/tmp/mysql.sock)/app"},
+		{name: "anonymous tcp", raw: "tcp(127.0.0.1:3306)/app", want: "tcp(127.0.0.1:3306)/app"},
 		{name: "unix socket passthrough", raw: "user:secret@unix(/tmp/mysql.sock)/app", want: "user:secret@unix(/tmp/mysql.sock)/app"},
 		{name: "url without credentials or port", raw: "mysql://dbhost/app", want: "tcp(dbhost)/app"},
 		{name: "url without host defaults to localhost", raw: "mysql:///app", want: "tcp(localhost:3306)/app"},
@@ -1700,6 +1705,11 @@ func TestNormalizeMySQLURLEdgeCases(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Fatalf("normalizeMySQLURL(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+			if !strings.HasPrefix(tt.raw, "postgres://") {
+				if _, err := mysql.ParseDSN(got); err != nil {
+					t.Fatalf("driver rejected normalized DSN: %v", err)
+				}
 			}
 		})
 	}

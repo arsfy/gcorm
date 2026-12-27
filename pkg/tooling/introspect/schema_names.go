@@ -46,7 +46,7 @@ type schemaNames struct {
 	backRelations map[string][]backRelationField
 }
 
-func newSchemaNames(tables []TableInfo, enums []EnumInfo) *schemaNames {
+func newSchemaNames(tables []TableInfo, enums []EnumInfo, reserved ...string) *schemaNames {
 	n := &schemaNames{
 		models:        make(map[string]string),
 		fields:        make(map[string]map[string]string),
@@ -55,16 +55,23 @@ func newSchemaNames(tables []TableInfo, enums []EnumInfo) *schemaNames {
 		backRelations: make(map[string][]backRelationField),
 	}
 	usedTypes := make(map[string]bool)
+	for _, name := range reserved {
+		usedTypes[name] = true
+	}
 	for _, scalar := range builtinScalarTypes {
 		usedTypes[scalar] = true
 	}
+	// Preserve logical references before allocating names to new tables.
+	for _, t := range tables {
+		if t.LogicalName != "" {
+			n.models[t.Name] = uniqueName(t.LogicalName, usedTypes)
+		}
+	}
 	usedFields := make(map[string]map[string]bool)
 	for _, t := range tables {
-		name := t.LogicalName
-		if name == "" {
-			name = sanitizeModelName(t.Name)
+		if n.models[t.Name] == "" {
+			n.models[t.Name] = uniqueName(sanitizeModelName(t.Name), usedTypes)
 		}
-		n.models[t.Name] = uniqueName(name, usedTypes)
 		used := make(map[string]bool)
 		usedFields[t.Name] = used
 		n.fields[t.Name] = make(map[string]string)

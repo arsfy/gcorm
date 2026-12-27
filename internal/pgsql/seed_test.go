@@ -21,3 +21,27 @@ DELETE FROM sample WHERE "odd;name" IS NULL; -- end`
 		}
 	}
 }
+
+func TestSeedCommandAfterCTEs(t *testing.T) {
+	for _, name := range []string{"insert", "update", "delete", "merge", "values"} {
+		prefix := "WITH " + name + " AS (SELECT 1) "
+		if _, err := SeedStatements(prefix + "SELECT * FROM " + name); err == nil {
+			t.Errorf("accepted SELECT after CTE %s", name)
+		}
+		if _, err := SeedStatements(prefix + "INSERT INTO t SELECT * FROM " + name); err != nil {
+			t.Errorf("rejected INSERT after CTE %s: %v", name, err)
+		}
+	}
+	for _, prefix := range []string{
+		`WITH values(a) AS NOT MATERIALIZED (SELECT 1), "delete" AS MATERIALIZED (SELECT (2)) `,
+		`WITH RECURSIVE update(id) AS (SELECT 1) SEARCH DEPTH FIRST BY id SET insert CYCLE id SET merge TO true DEFAULT false USING delete `,
+		`WITH RECURSIVE t AS (SELECT 1) CYCLE id, value SET update USING insert, values AS (SELECT 2) `,
+	} {
+		if _, err := SeedStatements(prefix + "SELECT 1"); err == nil {
+			t.Errorf("accepted SELECT after %s", prefix)
+		}
+		if _, err := SeedStatements(prefix + "DELETE FROM t"); err != nil {
+			t.Errorf("%s: %v", prefix, err)
+		}
+	}
+}
