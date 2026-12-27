@@ -84,6 +84,61 @@ func TestBuilderConditional(t *testing.T) {
 	}
 }
 
+func TestBuilderMySQLUpsertCurrentRead(t *testing.T) {
+	if os.Getenv("LEDGER_DRIVER") != "mysql" {
+		t.Skip("requires InnoDB consistent and locking reads")
+	}
+	db, c := openLedger(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	f := query.Ledger0
+	for _, conditional := range []bool{false, true} {
+		for _, exists := range []bool{false, true} {
+			t.Run(fmt.Sprintf("conditional=%t/exists=%t", conditional, exists), func(t *testing.T) {
+				if _, err := db.ExecContext(ctx, "DELETE FROM ledger_0"); err != nil {
+					t.Fatal(err)
+				}
+				if exists {
+					if _, err := db.ExecContext(ctx, "INSERT INTO ledger_0(id, tenant, code, amount) VALUES (1,7,'old',10)"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err := c.TxWithOptions(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(tx *client.Client) error {
+					key := f.Id.Equals(1)
+					// Establish the snapshot before the other connection commits.
+					row, err := tx.Ledger0.FindUnique(ctx, key)
+					if (exists && (err != nil || row == nil || row.Amount != 10)) || (!exists && !errors.Is(err, sql.ErrNoRows)) {
+						return fmt.Errorf("initial read: %+v, %v", row, err)
+					}
+					stmt := "INSERT INTO ledger_0(id, tenant, code, amount) VALUES (1,7,'new',20)"
+					if exists {
+						stmt = "UPDATE ledger_0 SET code='new', amount=20 WHERE id=1"
+					}
+					if _, err := db.ExecContext(ctx, stmt); err != nil {
+						return err
+					}
+					// The UPDATE is a no-op. Its readback must still see the current row.
+					create := sampleRow(1, 20, "new")
+					update := []query.Ledger0SetClause{f.Amount.Set(20)}
+					applied := true
+					if conditional {
+						row, applied, err = tx.Ledger0.UpsertOneIf(ctx, key, create, update, f.Amount.Equals(20))
+					} else {
+						row, err = tx.Ledger0.UpsertOne(ctx, key, create, update)
+					}
+					if err != nil || !applied || row == nil || row.Code != "new" || row.Amount != 20 {
+						return fmt.Errorf("current read: %+v, applied=%t, err=%v", row, applied, err)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
 func TestBuilderExcluded(t *testing.T) {
 	_, c := openLedger(t)
 	f := query.Ledger0

@@ -510,38 +510,6 @@ func (c *Client) placeholder(n int) string {
 	return "?"
 }
 
-func driverArg(v any) any {
-	switch x := v.(type) {
-	case int:
-		return int64(x)
-	case int32:
-		return int64(x)
-	case int16:
-		return int64(x)
-	case *string:
-		if x != nil {
-			return *x
-		}
-		return nil
-	case *int:
-		if x != nil {
-			return int64(*x)
-		}
-		return nil
-	case *int64:
-		if x != nil {
-			return *x
-		}
-		return nil
-	case *bool:
-		if x != nil {
-			return *x
-		}
-		return nil
-	}
-	return v
-}
-
 func (c *Client) quoteIdentifier(name string) string {
 	if c.dialect == "mysql" {
 		quote := string(rune(96))

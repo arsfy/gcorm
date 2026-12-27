@@ -1754,7 +1754,11 @@ func (s optStringScanner) Scan(src any) error {
 	case []byte:
 		v = string(x)
 	default:
-		v = fmt.Sprint(x)
+		var ns sql.NullString
+		if err := ns.Scan(src); err != nil {
+			return err
+		}
+		v = ns.String
 	}
 	*s.dest = &v
 	return nil
@@ -2714,23 +2718,37 @@ func scanPGIntSlice[T ~int | ~int16 | ~int32 | ~int64](dest *[]T, text string, b
 	})
 }
 
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func trimJSONSpace(s string) string {
+	for len(s) != 0 && isJSONSpace(s[0]) {
+		s = s[1:]
+	}
+	for len(s) != 0 && isJSONSpace(s[len(s)-1]) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
 func scanJSONSlice[T any](dest *[]T, text string, quoted bool, parse func(string) (T, bool)) bool {
-	s := strings.TrimSpace(text)
+	s := trimJSONSpace(text)
 	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
 		return false
 	}
-	body := strings.TrimSpace(s[1 : len(s)-1])
+	body := trimJSONSpace(s[1 : len(s)-1])
 	if body == "" {
 		*dest = make([]T, 0)
 		return true
 	}
 	out := make([]T, 0, pgArrayCapacity(body))
 	for i := 0; ; {
-		for i < len(body) && body[i] <= ' ' {
+		for i < len(body) && isJSONSpace(body[i]) {
 			i++
 		}
 		var zero T
-		if i+4 <= len(body) && body[i:i+4] == "null" && (i+4 == len(body) || body[i+4] == ',' || body[i+4] <= ' ') {
+		if strings.HasPrefix(body[i:], "null") {
 			out = append(out, zero)
 			i += 4
 		} else if quoted {
@@ -2740,20 +2758,34 @@ func scanJSONSlice[T any](dest *[]T, text string, quoted bool, parse func(string
 			i++
 			start := i
 			for i < len(body) && body[i] != '"' {
-				if body[i] == '\\' || body[i] < 0x20 || body[i] >= 0x80 {
+				c := body[i]
+				if c >= 0x20 && c < utf8.RuneSelf && c != '\\' {
+					i++
+					continue
+				}
+				if c < utf8.RuneSelf {
 					return false
 				}
-				i++
+				_, size := utf8.DecodeRuneInString(body[i:])
+				if size == 1 {
+					return false // Let encoding/json replace invalid UTF-8.
+				}
+				i += size
 			}
 			if i >= len(body) {
 				return false
 			}
-			v, _ := parse(body[start:i])
+			// Bound how much unrelated text a retained tag can pin.
+			token := body[start:i]
+			if len(text) > 4096 && len(token) < len(text)/4 {
+				token = strings.Clone(token)
+			}
+			v, _ := parse(token)
 			out = append(out, v)
 			i++
 		} else {
 			start := i
-			for i < len(body) && body[i] != ',' && body[i] > ' ' {
+			for i < len(body) && body[i] != ',' && !isJSONSpace(body[i]) {
 				i++
 			}
 			if i == start {
@@ -2765,7 +2797,7 @@ func scanJSONSlice[T any](dest *[]T, text string, quoted bool, parse func(string
 			}
 			out = append(out, v)
 		}
-		for i < len(body) && body[i] <= ' ' {
+		for i < len(body) && isJSONSpace(body[i]) {
 			i++
 		}
 		if i >= len(body) {
@@ -2779,8 +2811,35 @@ func scanJSONSlice[T any](dest *[]T, text string, quoted bool, parse func(string
 	}
 }
 
+// ParseInt and ParseFloat accept a leading plus and redundant leading zeros.
+func jsonNumberStart(tok string) bool {
+	s := strings.TrimPrefix(tok, "-")
+	return len(s) > 0 && s[0]-'0' <= 9 && (s[0] != '0' || len(s) == 1 || s[1]-'0' > 9)
+}
+
+func parseJSONFloat(tok string) (float64, bool) {
+	if !jsonNumberStart(tok) {
+		return 0, false
+	}
+	// Only allow decimal syntax. ParseFloat checks signs, exponents and range.
+	for i := 1; i < len(tok); i++ {
+		c := tok[i]
+		if c-'0' <= 9 || c == 'e' || c == 'E' || c == '+' || c == '-' {
+			continue
+		}
+		if c != '.' || i+1 == len(tok) || tok[i+1]-'0' > 9 {
+			return 0, false
+		}
+	}
+	f, err := strconv.ParseFloat(tok, 64)
+	return f, err == nil
+}
+
 func scanJSONIntSlice[T ~int | ~int16 | ~int32 | ~int64](dest *[]T, text string, bits int) bool {
 	return scanJSONSlice(dest, text, false, func(tok string) (T, bool) {
+		if !jsonNumberStart(tok) {
+			return 0, false
+		}
 		n, err := strconv.ParseInt(tok, 10, bits)
 		return T(n), err == nil
 	})
@@ -2800,10 +2859,7 @@ func scanListFast(dialect string, dest any, text string) (bool, error) {
 		case *[]int16:
 			return scanJSONIntSlice(d, text, 16), nil
 		case *[]float64:
-			return scanJSONSlice(d, text, false, func(tok string) (float64, bool) {
-				f, err := strconv.ParseFloat(tok, 64)
-				return f, err == nil
-			}), nil
+			return scanJSONSlice(d, text, false, parseJSONFloat), nil
 		case *[]bool:
 			return scanJSONSlice(d, text, false, func(tok string) (bool, bool) {
 				return tok == "true", tok == "true" || tok == "false"
@@ -3050,10 +3106,7 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 `
 
 const rawHelpers = `
-var (
-	sqlScannerType = reflect.TypeFor[sql.Scanner]()
-	rawStructCache sync.Map
-)
+var rawStructCache sync.Map
 
 type rawFieldInfo struct {
 	index  int
@@ -3070,17 +3123,14 @@ func rawStructFields(typ reflect.Type) map[string]rawFieldInfo {
 		if field.PkgPath != "" {
 			continue
 		}
-		dbName := field.Tag.Get("db")
-		if comma := strings.Index(dbName, ","); comma >= 0 {
-			dbName = dbName[:comma]
-		}
+		dbName, _, _ := strings.Cut(field.Tag.Get("db"), ",")
 		if dbName == "-" {
 			continue
 		}
 		ft := field.Type
 		info := rawFieldInfo{
 			index:  i,
-			isList: ft.Kind() == reflect.Slice && ft.Elem().Kind() != reflect.Uint8 && !reflect.PointerTo(ft).Implements(sqlScannerType),
+			isList: ft.Kind() == reflect.Slice && ft.Elem().Kind() != reflect.Uint8,
 		}
 		if dbName != "" {
 			fields[dbName] = info
@@ -3097,8 +3147,8 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 		return nil, err
 	}
 
-	var sample T
-	typ := reflect.TypeOf(sample)
+	var zero T
+	typ := reflect.TypeOf(zero)
 	if typ == nil {
 		return nil, fmt.Errorf("Raw: destination type must be a struct, got <nil>")
 	}
@@ -3109,34 +3159,46 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 	fieldByColumn := rawStructFields(typ)
 	results := []T{}
 	dest := make([]any, len(cols))
-	var item, zero T
+	var item *T
 	var discard any
-	value := reflect.ValueOf(&item).Elem()
-	for i, col := range cols {
-		dest[i] = &discard
-		if info, ok := fieldByColumn[col]; ok {
-			if field := value.Field(info.index); field.CanAddr() {
-				ptr := field.Addr().Interface()
-				if info.isList {
-					dest[i] = listScanner{dialect: dialect, dest: ptr}
-				} else if p, ok := ptr.(*time.Time); ok {
-					dest[i] = timeScanner{dest: p}
-				} else if p, ok := ptr.(**time.Time); ok {
-					dest[i] = optTimeScanner{dest: p}
-				} else if p, ok := ptr.(**string); ok {
+	var fresh bool
+	for rows.Next() {
+		if item == nil || fresh {
+			item = new(T)
+			value := reflect.ValueOf(item).Elem()
+			for i, col := range cols {
+				info, ok := fieldByColumn[col]
+				if !ok {
+					dest[i] = &discard
+					continue
+				}
+				ptr := value.Field(info.index).Addr().Interface()
+				switch p := ptr.(type) {
+				case *time.Time:
+					dest[i] = timeScanner{p}
+				case **time.Time:
+					dest[i] = optTimeScanner{p}
+				case **string:
 					dest[i] = optStringScanner{p}
-				} else {
-					dest[i] = ptr
+				case sql.Scanner:
+					// Scanners can retain their own storage.
+					fresh = true
+					dest[i] = p
+				default:
+					if info.isList {
+						dest[i] = listScanner{dialect, ptr}
+					} else {
+						dest[i] = ptr
+					}
 				}
 			}
+		} else {
+			*item = zero
 		}
-	}
-	for rows.Next() {
-		item = zero
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		results = append(results, item)
+		results = append(results, *item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -3269,6 +3331,9 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("\t\"sync/atomic\"")
 	if hasModels {
 		w.line("\t\"time\"")
+		if p.lists {
+			w.line("\t\"unicode/utf8\"")
+		}
 		if !p.split || p.Upsert || p.Locking {
 			w.line("")
 		}

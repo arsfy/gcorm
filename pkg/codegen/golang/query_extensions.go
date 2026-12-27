@@ -252,13 +252,12 @@ func sameKeyValue(a, b any) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	a, b = driverArg(a), driverArg(b)
-	if a == nil || b == nil {
-		return false
-	}
+	// Optional keys pair Equals(*T) with Set(T).
 	switch a.(type) {
-	case string, int64, uint64, bool:
-		return a == b
+	case string, int, int16, int32, int64, uint64, bool:
+		if a == b {
+			return true
+		}
 	}
 	x, y := reflect.Indirect(reflect.ValueOf(a)), reflect.Indirect(reflect.ValueOf(b))
 	// A typed nil slice (for example []byte(nil)) can bind SQL NULL.

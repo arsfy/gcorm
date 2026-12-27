@@ -12,6 +12,17 @@ import (
 // where validation, list encoding, aggregates, savepoints and error hooks.
 func TestGeneratedClientFeatureSQLShapes(t *testing.T) {
 	schema := featureSchema("postgresql")
+	schema.Models = append(schema.Models, &ir.Model{
+		Name: "Metric",
+		Fields: []*ir.Field{
+			{Name: "id", Type: ir.FieldKindScalar, ScalarType: "Int", IsID: true},
+			{Name: "code", Type: ir.FieldKindScalar, ScalarType: "SmallInt", IsOptional: true, IsUnique: true},
+			{Name: "slot", Type: ir.FieldKindScalar, ScalarType: "SmallInt", IsOptional: true},
+			{Name: "value", Type: ir.FieldKindScalar, ScalarType: "Int"},
+		},
+		PrimaryKey:        &ir.PrimaryKey{Fields: []string{"id"}},
+		UniqueConstraints: []*ir.UniqueConstraint{{Fields: []string{"id", "slot"}}},
+	})
 	schema.Models[0].Indexes = []*ir.Index{
 		{IsUnique: true, Fields: []string{"nickname"}, Where: "nickname IS NOT NULL"},
 		{IsUnique: true, Fields: []string{"email"}, Columns: []ir.IndexColumn{{Expression: "lower(email)"}}},
@@ -461,6 +472,38 @@ func TestConditionalSQL(t *testing.T) {
 	}
 }
 
+func TestOptionalSmallIntConflictKeys(t *testing.T) {
+	ctx := t.Context()
+	f := query.Metric
+	n, other := int16(-300), int16(1)
+	create := []query.MetricSetClause{f.Id.Set(7), f.Code.Set(n), f.Slot.Set(n), f.Value.Set(0)}
+	update := []query.MetricSetClause{f.Value.Set(1)}
+	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
+		c := openFeatureClient(t, dialect)
+		for _, key := range []query.MetricWhereClause{f.Code.Equals(&n), f.AND(f.Slot.Equals(&n), f.Id.Equals(7))} {
+			resetCapture()
+			_, _, err := c.Metric.UpsertOneIf(ctx, key, create, update, f.Value.Equals(0))
+			// The capture driver returns no rows for RETURNING and for the MySQL readback.
+			if len(captured()) == 0 || (err != nil && !errors.Is(err, sql.ErrNoRows)) {
+				t.Fatalf("%s rejected matching key %+v: %v", dialect, key, err)
+			}
+			if dialect == "mysql" {
+				resetCapture()
+				_, err := c.Metric.UpsertOne(ctx, key, create, update)
+				if !errors.Is(err, sql.ErrNoRows) || len(captured()) != 3 {
+					t.Fatalf("MySQL UpsertOne: %v, statements=%v", err, captured())
+				}
+			}
+		}
+		for _, invalid := range []*int16{nil, &other} {
+			resetCapture()
+			if _, _, err := c.Metric.UpsertOneIf(ctx, f.Code.Equals(invalid), create, update, f.Value.Equals(0)); err == nil || len(captured()) != 0 {
+				t.Fatalf("%s accepted invalid key %v", dialect, invalid)
+			}
+		}
+	}
+}
+
 func TestUpsertConflictTargets(t *testing.T) {
 	ctx := context.Background()
 
@@ -537,6 +580,22 @@ func TestUpsertConflictTargets(t *testing.T) {
 			!strings.HasSuffix(stmts[2].query, " LIMIT 1") ||
 			strings.HasSuffix(stmts[2].query, " FOR UPDATE") {
 			t.Fatalf("unexpected mysql update upsert statements: %+v", stmts)
+		}
+	})
+
+	t.Run("mysql nested upsert uses a current read", func(t *testing.T) {
+		c := openFeatureClient(t, "mysql")
+		f := query.Account
+		err := c.Tx(ctx, func(tx *client.Client) error {
+			_, err := tx.Account.UpsertOne(ctx, f.Code.Equals("k1"),
+				[]query.AccountSetClause{f.Code.Set("k1"), f.Tenant.Set("t"), f.Email.Set("e")},
+				[]query.AccountSetClause{f.Note.Set("v2")})
+			return err
+		})
+		stmts := captured()
+		if !errors.Is(err, sql.ErrNoRows) || len(stmts) < 4 || !strings.HasPrefix(stmts[1].query, "SELECT 1 FROM ") ||
+			!strings.HasPrefix(stmts[3].query, "SELECT ") || !strings.HasSuffix(stmts[3].query, " LIMIT 1 FOR UPDATE") {
+			t.Fatalf("nested MySQL readback: err=%v statements=%+v", err, stmts)
 		}
 	})
 
@@ -824,6 +883,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"example.com/gentest/gen/query"
 )
@@ -931,6 +991,121 @@ func TestListScannerParsesPostgresOutput(t *testing.T) {
 	var notSlice string
 	if err := (listScanner{dialect: "postgresql", dest: &notSlice}).Scan("{}"); err == nil || !strings.Contains(err.Error(), "pointer to a slice") {
 		t.Fatalf("non-slice destination error = %v", err)
+	}
+}
+
+func TestJSONListValidation(t *testing.T) {
+	for _, dialect := range []string{"mysql", "sqlite"} {
+		for _, input := range []string{
+			"[01]", "[-01]", "[+7]", "[NaN]", "[+Inf]", "[-Inf]", "[0x1p2]",
+			"[1_2]", "[.5]", "[1.]", "[1,]", "[\v1]", "[1,\x002]", "[1\f]", "\u00a0[1]",
+		} {
+			for _, dest := range []any{new([]float64), new([]int), new([]int16), new([]int64)} {
+				if err := (listScanner{dialect, dest}).Scan(input); err == nil {
+					t.Errorf("%s accepted invalid JSON %q as %T", dialect, input, dest)
+				}
+			}
+		}
+		for _, input := range []string{"\v[true]", "[true,\ffalse]", "[null\x00]", "[\"a\"\v]"} {
+			for _, dest := range []any{new([]bool), new([]string)} {
+				if err := (listScanner{dialect, dest}).Scan([]byte(input)); err == nil {
+					t.Errorf("%s accepted invalid JSON %q as %T", dialect, input, dest)
+				}
+			}
+		}
+		var floats []float64
+		if err := (listScanner{dialect, &floats}).Scan(" [\n-0, null, 1.25e+2, -1E-1]\r"); err != nil || !reflect.DeepEqual(floats, []float64{0, 0, 125, -0.1}) {
+			t.Errorf("%s valid floats: %v, %v", dialect, floats, err)
+		}
+		var ints []int16
+		if err := (listScanner{dialect, &ints}).Scan("[-32768,\t0, -0, 32767]"); err != nil || !reflect.DeepEqual(ints, []int16{-32768, 0, 0, 32767}) {
+			t.Errorf("%s valid integers: %v, %v", dialect, ints, err)
+		}
+	}
+}
+
+func TestJSONListUTF8(t *testing.T) {
+	var tags []string
+	if ok, err := scanListFast("mysql", &tags, "[\"中文\",\"🚀\",\"�\"]"); err != nil || !ok || !reflect.DeepEqual(tags, []string{"中文", "🚀", "�"}) {
+		t.Fatalf("UTF-8 fast path: %q, %v, %v", tags, ok, err)
+	}
+	for _, input := range []string{"[\"\xff\"]", "[\"中文\xe2\x82\"]", "[\"\\u4e2d文\"]", "[\"\\ud800\"]"} {
+		var want []string
+		if err := json.Unmarshal([]byte(input), &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := (listScanner{"sqlite", &tags}).Scan(input); err != nil || !reflect.DeepEqual(tags, want) {
+			t.Fatalf("%q: got %q, %v, want %q", input, tags, err, want)
+		}
+	}
+}
+
+func TestJSONNumberGrammar(t *testing.T) {
+	for _, sign := range []string{"", "+", "-"} {
+		for _, whole := range []string{"", "0", "00", "01", "1", "10", "0x2", "1_2", "NaN", "Infinity"} {
+			for _, fraction := range []string{"", ".", ".1", ".00", ".1.1"} {
+				for _, exp := range []string{"", "E", "E+", "e2", "E-02", "e+3", "e1_0", "e999"} {
+					input := "[" + sign + whole + fraction + exp + "]"
+					var want, got []float64
+					ref := json.Unmarshal([]byte(input), &want)
+					err := (listScanner{"sqlite", &got}).Scan(input)
+					if (ref == nil) != (err == nil) || (err == nil && !reflect.DeepEqual(want, got)) {
+						t.Fatalf("%s: json=%v (%v), scan=%v (%v)", input, want, ref, got, err)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestShortTagDoesNotRetainLargeJSON(t *testing.T) {
+	body := "[\"tag\",\"" + strings.Repeat("x", 512<<10) + "\"]"
+	for _, dialect := range []string{"mysql", "sqlite"} {
+		var tags []string
+		if err := (listScanner{dialect, &tags}).Scan(body); err != nil || len(tags) != 2 || tags[0] != "tag" || len(tags[1]) != 512<<10 {
+			t.Fatalf("%s list scan: %v", dialect, err)
+		}
+		// Check ownership directly, without depending on heap or GC timing.
+		if unsafe.StringData(tags[0]) == unsafe.StringData(body[2:]) {
+			t.Errorf("%s short tag pins entire input", dialect)
+		}
+	}
+}
+
+type inlineText struct {
+	buf [16]byte
+	view []byte
+}
+
+func (v *inlineText) Scan(src any) error {
+	n := copy(v.buf[:], src.([]byte))
+	v.view = v.buf[:n]
+	return nil
+}
+
+func TestRawScannerStorage(t *testing.T) {
+	db := sql.OpenDB(&stubRowsConnector{onQuery: func(string, []driver.NamedValue) (driver.Rows, error) {
+		return &stubRows{cols: []string{"Text"}, rows: [][]driver.Value{{[]byte("alpha")}, {[]byte("bravo")}}}, nil
+	}})
+	defer db.Close()
+	type row struct{ Text inlineText }
+	rows, err := Raw[row](t.Context(), New(db), "SELECT Text")
+	if err != nil || len(rows) != 2 || string(rows[0].Text.view) != "alpha" || string(rows[1].Text.view) != "bravo" {
+		t.Fatalf("scanner values across rows: %+v, %v", rows, err)
+	}
+}
+
+func TestRawOptionalStringTime(t *testing.T) {
+	stamp := time.Date(2026, 2, 3, 4, 5, 6, 123456789, time.FixedZone("offset", 19800))
+	db := sql.OpenDB(&stubRowsConnector{onQuery: func(string, []driver.NamedValue) (driver.Rows, error) {
+		return &stubRows{cols: []string{"Stamp"}, rows: [][]driver.Value{{stamp}, {nil}, {stamp.UTC()}}}, nil
+	}})
+	defer db.Close()
+	type row struct{ Stamp *string }
+	rows, err := Raw[row](t.Context(), New(db), "SELECT Stamp")
+	if err != nil || len(rows) != 3 || rows[0].Stamp == nil || *rows[0].Stamp != stamp.Format(time.RFC3339Nano) ||
+		rows[1].Stamp != nil || rows[2].Stamp == nil || *rows[2].Stamp != stamp.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("time to optional string: %+v, %v", rows, err)
 	}
 }
 
@@ -1251,6 +1426,16 @@ type rawCustomRow struct {
 	ID   int       ` + "`" + `db:"id"` + "`" + `
 	Tags upperTags ` + "`" + `db:"tags"` + "`" + `
 	IP   net.IP    ` + "`" + `db:"ip"` + "`" + `
+}
+
+func TestSQLiteRejectsInvalidStoredList(t *testing.T) {
+	c := openSQLite(t)
+	if _, err := c.DB().Exec("INSERT INTO accounts (code,tenant,email,roles,tags,scores) VALUES ('x','t','a','[]','[]','[01,+7]')"); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := c.Account.FindUnique(t.Context(), query.Account.Code.Equals("x")); err == nil || !strings.Contains(err.Error(), "list scan") {
+		t.Fatalf("malformed stored scores: %+v, %v", row, err)
+	}
 }
 
 func TestSQLiteRawKeepsCustomSliceTypes(t *testing.T) {

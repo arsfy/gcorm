@@ -80,7 +80,9 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 		copy(guardExecArgs[len(guardArgs):], keyArgs)
 	} else if update != "" {
 		lockQ = "SELECT 1" + fromWhere + " FOR UPDATE"
-	} else {
+	}
+	// A no-op UPDATE can leave the caller's snapshot stale.
+	if update == "" || c.tx != nil {
 		readQ += " FOR UPDATE"
 	}
 	if update != "" {
