@@ -740,6 +740,27 @@ func TestE2EIncludesLikeBulkRawAndConcurrency(t *testing.T) {
 		t.Fatalf("inner savepoint row should have rolled back: (%#v, %v)", u, err)
 	}
 
+	// The nested callback succeeds but its context expires before RELEASE.
+	err = c.Tx(ctx, func(tx *client.Client) error {
+		child, cancel := context.WithCancel(ctx)
+		defer cancel()
+		err := tx.Tx(child, func(inner *client.Client) error {
+			_, err := inner.User.CreateOne(child, query.User.Email.Set("canceled@example.com"))
+			cancel()
+			return err
+		})
+		if !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("expected canceled savepoint, got %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.User.FindUnique(ctx, query.User.Email.Equals("canceled@example.com")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("canceled savepoint persisted: %v", err)
+	}
+
 	// Concurrent shared QueryBuilder branching under -race.
 	baseQ := c.Post.Query().Where(query.Post.Published.Equals(true))
 	var wg sync.WaitGroup

@@ -445,6 +445,7 @@ var (
 		"isNumeric":         isNumericField,
 		"uniqueFields":      uniqueFields,
 		"upsertIndexGuard":  upsertIndexGuard,
+		"mysqlKeys":         mysqlKeyLiterals,
 		"hasRelations":      hasRelationFields,
 		"createInputValues": createInputValues,
 		"scalarColNamesCSV": scalarColNamesCSV,
@@ -1012,11 +1013,11 @@ func upsertIndexGuard(m *ir.Model) string {
 			continue
 		}
 		covered[k] = true
-		fmt.Fprintf(&b, "\t\tif len(conflictCols) == %d", len(idx.Fields))
+		fmt.Fprintf(&b, "\tif len(conflictCols) == %d", len(idx.Fields))
 		for _, field := range idx.Fields {
 			fmt.Fprintf(&b, " && slices.Contains(conflictCols, %q)", columns[field])
 		}
-		fmt.Fprintf(&b, " {\n\t\t\treturn nil, fmt.Errorf(\"%s.UpsertOne: a partial or expression index is not a global unique key\")\n\t\t}\n", m.Name)
+		fmt.Fprintf(&b, " {\n\t\treturn nil, fmt.Errorf(\"%s.UpsertOne: a partial or expression index is not a global unique key\")\n\t}\n", m.Name)
 	}
 	return b.String()
 }

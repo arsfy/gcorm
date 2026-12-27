@@ -118,6 +118,10 @@ func (featureConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New
 func (featureConn) Close() error                        { return nil }
 func (featureConn) Begin() (driver.Tx, error)           { return featureTx{}, nil }
 
+func (featureConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return featureTx{}, nil
+}
+
 func (featureConn) QueryContext(ctx context.Context, queryText string, args []driver.NamedValue) (driver.Rows, error) {
 	if record(queryText, args) {
 		return nil, errCaptureFail
@@ -444,8 +448,26 @@ func TestUpsertConflictTargets(t *testing.T) {
 			[]query.AccountSetClause{query.Account.Code.Set("k1"), query.Account.Tenant.Set("t"), query.Account.Email.Set("e")}, nil); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("error = %v, want wrapped sql.ErrNoRows on empty capture rows", err)
 		}
-		if got := captured()[0].query; !strings.HasSuffix(got, " ON DUPLICATE KEY UPDATE \x60code\x60 = \x60code\x60") {
-			t.Fatalf("query = %q", got)
+		stmts := captured()
+		if len(stmts) != 3 || !strings.HasSuffix(stmts[0].query, " LIMIT 1 FOR UPDATE") ||
+			!strings.HasPrefix(stmts[1].query, "INSERT INTO ") || strings.Contains(stmts[1].query, "DUPLICATE KEY") ||
+			stmts[2].query != stmts[0].query {
+			t.Fatalf("unsafe mysql upsert: %+v", stmts)
+		}
+	})
+
+	t.Run("mysql validates key before writing", func(t *testing.T) {
+		c := openFeatureClient(t, "mysql")
+		create := []query.AccountSetClause{query.Account.Code.Set("k1"), query.Account.Tenant.Set("t"), query.Account.Email.Set("e")}
+		for _, where := range []query.AccountWhereClause{
+			query.Account.Code.Equals("wrong"),
+			query.Account.Code.In("k1"),
+			query.Account.Tenant.Equals("t"),
+			query.Account.AND(query.Account.Code.Equals("k1"), query.Account.Code.Equals("k1")),
+		} {
+			if _, err := c.Account.UpsertOne(ctx, where, create, nil); err == nil || len(captured()) > 0 {
+				t.Fatalf("target %+v: err=%v statements=%v", where, err, captured())
+			}
 		}
 	})
 

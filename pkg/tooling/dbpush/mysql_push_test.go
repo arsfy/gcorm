@@ -14,7 +14,7 @@ import (
 
 var mysqlPushSeq atomic.Int64
 
-func openTestMySQLPushDB(t *testing.T) (*sql.DB, string) {
+func openTestMySQLPushDB(t testing.TB) (*sql.DB, string) {
 	t.Helper()
 	rawDSN := os.Getenv("GCO_TEST_MYSQL_DSN")
 	if rawDSN == "" {

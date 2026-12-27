@@ -43,6 +43,13 @@ func TestGeneratedClientMySQLRuntime(t *testing.T) {
 	}
 }
 
+func TestGeneratedClientTemplateFallbackMySQL(t *testing.T) {
+	original := clientTmpl
+	clientTmpl += "\n"
+	defer func() { clientTmpl = original }()
+	TestGeneratedClientMySQLRuntime(t)
+}
+
 func writeMySQLGeneratedTestProject(t *testing.T) string {
 	t.Helper()
 	schemaSrc := `
@@ -249,7 +256,7 @@ func TestMySQLGeneratedClient(t *testing.T) {
 		t.Fatalf("MySQL Contains literal percent failed: (%#v, %v)", noHits, err)
 	}
 
-	// UpsertOne: insert, ON DUPLICATE KEY UPDATE, and no-update no-op reload.
+	// UpsertOne: insert, update by the requested key, and no-update reload.
 	up1, err := c.User.UpsertOne(ctx,
 		query.User.Email.Equals("bob@example.com"),
 		[]query.UserSetClause{query.User.Email.Set("bob@example.com"), query.User.Score.Set(5)},
@@ -273,6 +280,36 @@ func TestMySQLGeneratedClient(t *testing.T) {
 	)
 	if err != nil || up3 == nil || up3.Score != 55 {
 		t.Fatalf("UpsertOne empty update = (%#v, %v)", up3, err)
+	}
+
+	// A different unique key must not redirect the update. Check the row
+	// after the caller handles the error and commits the outer transaction.
+	err = c.Tx(ctx, func(tx *client.Client) error {
+		_, err := tx.User.UpsertOne(ctx, query.User.Email.Equals("new@example.com"),
+			[]query.UserSetClause{query.User.Email.Set("new@example.com"), query.User.Code.Set(up1.Code)},
+			[]query.UserSetClause{query.User.Score.Set(999)})
+		var duplicate *mysql.MySQLError
+		if !errors.As(err, &duplicate) || duplicate.Number != 1062 {
+			return fmt.Errorf("expected unique violation, got %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.User.FindUnique(ctx, query.User.Code.Equals(up1.Code)); err != nil || got == nil || got.Score != 55 {
+		t.Fatalf("unrelated unique-key row changed: %+v, %v", got, err)
+	}
+
+	// Even when both keys exist on different rows the requested key wins.
+	selected, err := c.User.UpsertOne(ctx, query.User.Email.Equals(up1.Email),
+		[]query.UserSetClause{query.User.Email.Set(up1.Email), query.User.Code.Set(u1.Code)},
+		[]query.UserSetClause{query.User.Score.Set(56)})
+	if err != nil || selected == nil || selected.Id != up1.Id || selected.Score != 56 {
+		t.Fatalf("selected wrong row for email: %+v, %v", selected, err)
+	}
+	if got, err := c.User.FindUnique(ctx, query.User.Code.Equals(u1.Code)); err != nil || got == nil || got.Score != 10 {
+		t.Fatalf("non-target user changed: %+v, %v", got, err)
 	}
 
 	// BulkCreate + OnConflictDoNothing + Skip without Take (LIMIT 18446744073709551615 OFFSET n).

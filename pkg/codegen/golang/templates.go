@@ -499,6 +499,7 @@ func (c *Client) DB() *sql.DB {
 
 {{- if .Models}}
 
+` + mysqlUpsertHelpers + `
 // placeholder returns the parameter placeholder for the nth parameter (1-based).
 func (c *Client) placeholder(n int) string {
 	if c.dialect == "postgresql" {
@@ -1381,36 +1382,35 @@ func (c *Client) withTx(state *clientTx) *Client {
 }
 
 // savepointTx runs fn inside a SAVEPOINT of the enclosing transaction.
-func (c *Client) savepointTx(ctx context.Context, fn func(tx *Client) error) error {
+func (c *Client) savepointTx(ctx context.Context, fn func(tx *Client) error) (err error) {
 	spID := c.tx.savepoints.Add(1)
 	name := fmt.Sprintf("gco_sp_%d", spID)
 	if _, err := c.tx.sqlTx.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
-	completed := false
-
+	released := false
 	defer func() {
-		if !completed {
-			_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name)
+		if released {
+			return
 		}
-		if p := recover(); p != nil {
-			panic(p)
+		// A canceled or failed RELEASE must undo the nested writes too.
+		if _, rbErr := c.tx.sqlTx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name); rbErr != nil {
+			// The outer callback may handle the error and attempt to commit.
+			_ = c.tx.sqlTx.Rollback()
+			err = fmt.Errorf("%w (rollback to savepoint: %w)", err, {{if .Models}}c.dbError(rbErr){{else}}rbErr{{end}})
+			return
 		}
+		_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+name)
 	}()
 
 	if err := fn(c.withTx(c.tx)); err != nil {
-		completed = true
-		if _, rbErr := c.tx.sqlTx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name); rbErr != nil {
-			return fmt.Errorf("%w (rollback to savepoint: %w)", err, {{if .Models}}c.dbError(rbErr){{else}}rbErr{{end}})
-		}
-		_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+name)
 		return err
 	}
-	completed = true
 	if _, err := c.tx.sqlTx.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
+	released = true
 	return nil
 }
 
@@ -2347,21 +2347,26 @@ func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$mo
 	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 	}
-	args = append(args, updateArgs...)
+	conflictCols, err := {{lower $model.Name}}ConflictColumns(a.client, where)
+	if err != nil { return nil, err }
 	if a.client.dialect == "mysql" {
-		if len(update) == 0 {
-			updateSQL = cols[0] + " = " + cols[0]
-		}
-		q += " ON DUPLICATE KEY UPDATE " + updateSQL
-	} else {
-		conflictCols, err := {{lower $model.Name}}ConflictColumns(a.client, where)
+		predicate, keyArgs, err := build{{$model.Name}}Where(a.client, []query.{{$model.Name}}WhereClause{where}, &argIdx)
 		if err != nil { return nil, err }
-{{upsertIndexGuard $model}}		q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
-		if len(update) > 0 {
-			q += " UPDATE SET " + updateSQL
-		} else {
-			q += " NOTHING"
+		if err := mysqlCheckTarget(cols, conflictCols, args, keyArgs, {{mysqlKeys $model}}); err != nil {
+			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 		}
+		var item model.{{$model.Name}}
+		if err := a.client.mysqlUpsert(ctx, quoted{{$model.Name}}Table(a.client), quoted{{$model.Name}}Columns(a.client), q, updateSQL, predicate, args, updateArgs, keyArgs, scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
+			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
+		}
+		return &item, nil
+	}
+	args = append(args, updateArgs...)
+{{upsertIndexGuard $model}}	q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
+	if len(update) > 0 {
+		q += " UPDATE SET " + updateSQL
+	} else {
+		q += " NOTHING"
 	}
 	if a.client.dialect == "postgresql" || a.client.dialect == "sqlite" {
 		q += " RETURNING " + quoted{{$model.Name}}Columns(a.client)
