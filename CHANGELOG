@@ -1,53 +1,80 @@
-## Unreleased
+## v0.3.0
 
 ### Added
 
-- Named partial unique indexes on PostgreSQL and SQLite. The compiler,
-  planner, introspection and generated client distinguish conditional
-  uniqueness from a table-wide key.
-- PostgreSQL `@@unmanagedIndex` protection, named `@@check` rules and
-  `@identity(Always)` or `@identity(ByDefault)`.
-- Confined `sqlFile` sources for PostgreSQL function bodies, inline triggers
-  and initialization data. Migration snapshots retain executable function
-  definitions and relative source paths.
-- PostgreSQL functions with normalized signatures, explicit dependencies,
-  ownership tracking and opt-in adoption of equivalent functions and
-  shared triggers. Multi-event bindings support ordered `TG_ARGV` strings.
-- `Once` and `Idempotent` seeds with separate reporting, transaction
-  protection and shared Once history across Push and Deploy.
-- CLI `db push --dry-run`, repeatable `--adopt-function` and
-  `--adopt-trigger` flags, `introspect --schema` for project-aware exports,
-  and `fmt --schema` for recursive formatting.
-- Cross-schema PostgreSQL integration fixtures, generated-client tests, migration rollback
-  tests, concurrent CLI initialization and reproducible planner benchmarks.
+- **Conditional & protected indexes:** Named partial unique indexes on
+  PostgreSQL and SQLite, plus PostgreSQL `@@unmanagedIndex` protection, named
+  `@@check` constraints, and `@identity(Always)` / `@identity(ByDefault)`.
+- **PostgreSQL functions, shared triggers & `sqlFile`:** Confined `sqlFile`
+  sources for function bodies, inline triggers, and seeds; overloaded functions
+  with normalized signatures, dependency ordering, ownership tracking, and
+  opt-in adoption; multi-event shared trigger bindings with ordered `TG_ARGV`.
+- **Seeds:** `Once` and `Idempotent` seeds with transactional execution,
+  separate reporting, and shared `Once` history across `db push` and
+  `migrate deploy`.
+- **CLI flags:** `db push --dry-run`, repeatable `--adopt-function` and
+  `--adopt-trigger`, project-aware `introspect --schema`, and recursive
+  `fmt --schema`.
+- **Testing & benchmarks:** Cross-schema PostgreSQL fixtures (`multischema`),
+  generated-client write-guard and throughput benchmarks, MySQL upsert/savepoint
+  reliability tests, and concurrent CLI seed tests.
 
 ### Changed
 
-- `@@index(unique: ...)` and ambiguous uniqueness options now fail validation.
-  Use `@@unique` and verify existing duplicates before applying.
-  Unsupported providers reject the new syntax. See the
-  [provider matrix](wiki/Schema-Guide.md#support-by-provider).
-- Database commands reject unknown flags and missing values before connecting.
-  Push reports ownership changes and seed actions separately from structural
-  changes. `Noop` can be true when initialization work is performed.
-- PostgreSQL Push blocks implicit drops of protected indexes, unsupported
-  checks and external trigger bindings. Introspection leaves unrepresentable
-  indexes external and stops before weakening native key constraints.
-- The compiler reserves internal table names by provider. Generated
+- **Stricter uniqueness & conflict validation:** `@@index(unique: ...)` and
+  ambiguous uniqueness options now fail validation (use `@@unique`). Generated
   `UpsertOne` rejects partial and expression-only conflict targets before
-  sending SQL. An independent global key on the same columns still works.
-- PostgreSQL migration deployment pins the history namespace and advisory
-  lock through enum and final transaction phases. Generated migrations
-  within one second use their manifest creation order.
-- Reduced index normalization and unchanged-diff allocation costs. See
-  [schema management benchmarks](wiki/Performance.md#schema-management-benchmarks).
+  sending SQL; unsupported providers reject the new syntax. See the
+  [provider matrix](wiki/Schema-Guide.md#support-by-provider).
+- **Safer CLI & deployment behavior:** Database commands reject unknown flags
+  and missing values before connecting and redact malformed URLs. `db push`
+  reports ownership handoffs and seed actions separately from structural
+  changes (`Noop` may still be true when initialization runs) and tailors
+  destructive-change refusal messages for embedded (`AllowDestructive`) vs CLI
+  (`--force`) callers.
+- **PostgreSQL migration & catalog protection:** `db push` blocks implicit drops
+  of protected indexes, unsupported `CHECK` constraints, and external trigger
+  bindings; introspection leaves unrepresentable indexes external and protects
+  native key attributes. Migration deployment pins the history namespace and
+  advisory lock across phases and orders same-second migrations by snapshot.
+- **Internal metadata & performance:** Reserved internal table names by
+  provider. Optimized generated client CRUD paths (precomputed SQL literals,
+  streaming `BulkCreate` with SQLite column bitmask grouping, hoisted scan
+  destinations, zero-reflection `DateTime` and scalar-list codecs, typed
+  `Include` maps), `sqlbuilder` allocations, and index-normalization costs. See
+  [performance notes](wiki/Performance.md#multi-schema-benchmarks).
+- **Docs:** Condensed wiki guides and added a GitHub wiki sync workflow.
+
+### Fixed
+
+- **MySQL `UpsertOne` & savepoints:** `UpsertOne` now locks, updates, and reads
+  rows by the requested global unique key inside a `READ COMMITTED` transaction
+  (avoiding `ON DUPLICATE KEY UPDATE` matching another unique key). Nested
+  savepoints now roll back on failed or canceled `RELEASE SAVEPOINT` and abort
+  the enclosing transaction if `ROLLBACK TO SAVEPOINT` fails.
+- **Single-row write guards & `@updatedAt` keys:** `UpdateOne` and `DeleteOne`
+  enforce single-row limits per dialect (PostgreSQL `LIMIT 1 FOR UPDATE` with
+  `(tableoid, ctid)` fallback, MySQL `LIMIT 1`, SQLite direct integer PK or
+  `LIMIT 1` subquery). Key `@updatedAt` columns receive distinct per-row
+  timestamps in `BulkCreate`.
+- **Tooling & introspection:** Fixed PostgreSQL function dependency ordering,
+  unmanaged index ownership syncing, SQLite partial unique export and index
+  parsing, MySQL Unix socket DSN recognition, and push preview/validation edge
+  cases.
+
+### Dependencies
+
+- Changed the `go` directive from `1.27.4` to `1.26.0`.
+- Updated `github.com/jackc/pgx/v5` from `5.13.0` to `5.14.1`.
+- Updated `golang.org/x/text` from `0.44.0` to `0.45.0`.
 
 ### Upgrade
 
-Upgrade the CLI, module and embedded migrator together. Include all SQL
-files and test a preview on a restore. Verify protected indexes, ownership,
-grants and seed behavior before retiring duplicate application DDL.
-See [the handoff checklist](wiki/DB-Push.md#adopting-an-existing-postgresql-project).
+Upgrade the CLI, Go module, and embedded migrator together. Include referenced
+SQL files and preview changes with `db push --dry-run` on a restored database.
+Verify protected indexes, ownership, grants, and seed behavior before retiring
+duplicate application DDL. See
+[the handoff checklist](wiki/DB-Push.md#adopting-an-existing-postgresql-project).
 
 ## v0.2.9
 
