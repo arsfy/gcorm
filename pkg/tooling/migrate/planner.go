@@ -439,9 +439,10 @@ func compareField(cs *Changeset, model string, of, nf *ir.Field) {
 	}
 
 	// PostgreSQL will not DROP NOT NULL while the column is an identity.
-	removeIdentity := of.Identity != "" && nf.IsOptional && !isAutoIncrementDefault(fieldDefaultSignature(nf))
+	od, nd := fieldDefaultSignature(of), fieldDefaultSignature(nf)
+	removeIdentity := isAutoIncrementDefault(od) && nf.IsOptional && !isAutoIncrementDefault(nd)
 	if removeIdentity {
-		cs.add(Change{Type: AlterDefault, Model: model, Field: columnName(nf), OldValue: fieldDefaultSignature(of), NewValue: fieldDefaultSignature(nf), OldField: of, NewField: nf})
+		cs.add(Change{Type: AlterDefault, Model: model, Field: columnName(nf), OldValue: od, NewValue: nd, OldField: of, NewField: nf})
 	}
 	if of.IsOptional != nf.IsOptional {
 		cs.add(Change{
@@ -453,8 +454,6 @@ func compareField(cs *Changeset, model string, of, nf *ir.Field) {
 	if generated || removeIdentity {
 		return
 	}
-	od := fieldDefaultSignature(of)
-	nd := fieldDefaultSignature(nf)
 	// The legacy target intentionally accepts either PostgreSQL mode.
 	if nf.Identity != "" && isAutoIncrementDefault(od) && of.Identity != nf.Identity {
 		oldMode := of.Identity

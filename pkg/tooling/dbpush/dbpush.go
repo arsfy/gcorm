@@ -986,7 +986,10 @@ func splitStatements(sqlText, dialect string) ([]string, []string) {
 // commitCount statements come from DDL steps that must be committed before
 // the rest run (see migrate.DDLStep.RequiresCommit).
 func upStatements(gen migrate.DDLGenerator, cs *migrate.Changeset) (statements []string, commitCount int, unsupported []string) {
-	for _, step := range gen.UpSteps(cs) {
+	// Push saves ownership separately with bound parameters in the same transaction.
+	ddl := *cs
+	ddl.IndexOwnership = nil
+	for _, step := range gen.UpSteps(&ddl) {
 		var parsed []string
 		if step.SingleStatement {
 			parsed = []string{strings.TrimSuffix(step.SQL, ";")}

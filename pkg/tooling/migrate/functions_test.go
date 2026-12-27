@@ -101,3 +101,55 @@ func TestFunctionDiffCheckDependency(t *testing.T) {
 		t.Fatalf("string literal confused with function: %v", cs.Err)
 	}
 }
+
+func functionMigrationSchemas(origin, target string) (initial, old, next *ir.Schema) {
+	helper := &ir.Function{
+		Name: "Helper", DBName: "helper", Language: "sql", Returns: "boolean", Body: "SELECT true",
+	}
+	caller := &ir.Function{
+		Name: "Caller", DBName: "caller", Language: "sql", Returns: "integer",
+		Body: `SELECT n FROM "` + origin + `"."Item" WHERE helper()`, DependsOn: []string{"Helper"},
+	}
+	edited := *caller
+	edited.Body, edited.DependsOn = "SELECT 1", nil
+	seq := testFieldWithDefault("seq", "Int", &ir.DefaultValue{IsFunction: true, FuncName: "autoincrement"})
+	before := &ir.Model{
+		Name: "Item", Schema: origin, Fields: []*ir.Field{testField("n", "Int"), seq},
+		Checks:           []*ir.Check{{Name: "valid", Expression: "helper()"}},
+		UnmanagedIndexes: []string{"external"},
+	}
+	after := &ir.Model{
+		Name: "Item", Schema: target, Fields: []*ir.Field{testField("n", "BigInt"), testFieldOptional("seq", "Int")},
+		UnmanagedIndexes: []string{"external"},
+	}
+	initial = &ir.Schema{Functions: []*ir.Function{helper}}
+	old = &ir.Schema{Functions: []*ir.Function{helper, caller}, Models: []*ir.Model{before}}
+	next = &ir.Schema{Functions: []*ir.Function{&edited}, Models: []*ir.Model{after}}
+	return initial, old, next
+}
+
+func TestFunctionMigrationDependencyOrder(t *testing.T) {
+	_, old, next := functionMigrationSchemas("origin", "target")
+	g := DDLGenerator{Dialect: "postgresql", Schema: next}
+	cs := Diff(old, next)
+	requireOrder(t, g.GenerateUp(cs), "DROP CONSTRAINT", "DROP FUNCTION", "CREATE OR REPLACE FUNCTION")
+	requireOrder(t, g.GenerateDown(cs), `CREATE FUNCTION "helper"`, "TYPE ", `SET SCHEMA "origin"`, "CREATE OR REPLACE FUNCTION", old.Functions[1].Body)
+	old.Models[0].UnmanagedIndexes = nil
+	requireOrder(t, g.GenerateUp(Diff(old, nil)), "DROP TABLE", "DROP FUNCTION")
+}
+
+func TestPostgresMigrationFunctionDependencies(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	initial, old, next := functionMigrationSchemas(p.base, p.base+"_target")
+	p.migrate(nil, initial)
+	p.migrate(initial, old)
+	p.exec(`INSERT INTO "Item"(n) VALUES (42)`)
+	p.migrate(old, next)
+	const registry = `SELECT ns FROM __gco_unmanaged_indexes WHERE tbl='Item' AND idx='external'`
+	p.check(next.Models[0].Schema, registry)
+	p.check("1", "SELECT caller()")
+	p.down(old, next)
+	p.check(p.base, registry)
+	p.check("42", "SELECT caller()")
+	p.check("YES", "SELECT is_identity FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='Item' AND column_name='seq'")
+}

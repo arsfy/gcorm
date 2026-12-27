@@ -1809,15 +1809,21 @@ func TestUnmanagedIndexSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := DDLGenerator{Schema: after, Dialect: "postgresql"}
-	for _, cs := range []*Changeset{Diff(before, after), Diff(after, before)} {
-		if !cs.OwnershipChanged || cs.Err != nil || len(cs.Changes) != 0 || g.GenerateUp(cs) != "" || g.GenerateDown(cs) != "" {
+	for i, cs := range []*Changeset{Diff(before, after), Diff(after, before)} {
+		up, down := g.GenerateUp(cs), g.GenerateDown(cs)
+		if i == 1 {
+			up, down = down, up
+		}
+		requireOrder(t, up, `CREATE TABLE IF NOT EXISTS "__gco_unmanaged_indexes"`, `INSERT INTO "__gco_unmanaged_indexes"`, "VALUES (current_schema(),'Item','owned') ON CONFLICT DO NOTHING")
+		requireOrder(t, down, `DELETE FROM "__gco_unmanaged_indexes"`, "WHERE ns=current_schema() AND tbl='Item' AND idx='owned'")
+		if !cs.OwnershipChanged || cs.Err != nil || len(cs.Changes) != 0 {
 			t.Fatalf("%+v", cs)
 		}
 	}
 	if cs := Diff(after, nil); cs.Err == nil || g.GenerateUp(cs) != "" {
 		t.Fatalf("unsafe drop %+v", cs)
 	}
-	if down := g.GenerateDown(Diff(nil, after)); strings.Contains(down, "DROP TABLE") {
+	if down := g.GenerateDown(Diff(nil, after)); strings.Contains(down, "DROP TABLE") || strings.Contains(down, "DELETE FROM") {
 		t.Fatal(down)
 	}
 }
@@ -1852,6 +1858,9 @@ func TestIdentityModeMigration(t *testing.T) {
 		return &ir.Schema{Models: []*ir.Model{{Schema: "inbox", Name: "Entry", Fields: []*ir.Field{f}}}}
 	}
 	a, b, legacy := schema("Always"), schema("ByDefault"), schema("")
+	nullable := schema("")
+	n := nullable.Models[0].Fields[0]
+	n.Default, n.IsOptional = nil, true
 	g := DDLGenerator{Dialect: "postgresql", Schema: a}
 	if sql := g.GenerateUp(Diff(nil, a)); !strings.Contains(sql, "GENERATED ALWAYS AS IDENTITY") {
 		t.Fatal(sql)
@@ -1860,6 +1869,9 @@ func TestIdentityModeMigration(t *testing.T) {
 		t.Fatal(sql)
 	}
 	for _, old := range []*ir.Schema{a, b, legacy} {
+		change := Diff(old, nullable)
+		requireOrder(t, g.GenerateUp(change), "DROP IDENTITY IF EXISTS", "DROP NOT NULL")
+		requireOrder(t, g.GenerateDown(change), "SET NOT NULL", "AS IDENTITY")
 		if cs := Diff(old, legacy); len(cs.Changes) != 0 {
 			t.Fatal(cs.Changes)
 		}

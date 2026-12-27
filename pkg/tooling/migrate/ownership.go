@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
@@ -175,4 +176,41 @@ func findColumnInModel(m *ir.Model, col string) bool {
 		}
 	}
 	return false
+}
+
+func (g DDLGenerator) indexOwnershipSteps(cs *Changeset, reverse bool) []DDLStep {
+	if g.Dialect != "postgresql" || len(cs.IndexOwnership) == 0 {
+		return nil
+	}
+	table := g.metadataTable(sqlname.IndexRegistry)
+	var steps []DDLStep
+	changes := cs.IndexOwnership
+	if reverse {
+		changes = slices.Clone(changes)
+		slices.Reverse(changes)
+	}
+	for _, change := range changes {
+		// Down leaves newly created protected tables in place for review.
+		if reverse && change.Protected && slices.ContainsFunc(cs.Changes, func(c Change) bool {
+			return c.Type == CreateTable && c.Model == change.Table && c.Schema == change.Schema
+		}) {
+			continue
+		}
+		if len(steps) == 0 {
+			steps = append(steps, DDLStep{SQL: "CREATE TABLE IF NOT EXISTS " + table + " (ns TEXT NOT NULL,tbl TEXT NOT NULL,idx TEXT NOT NULL,PRIMARY KEY(ns,tbl,idx));", SingleStatement: true})
+		}
+		ns := "current_schema()"
+		if change.Schema != "" {
+			ns = quotePostgresString(change.Schema)
+		}
+		tbl, idx := quotePostgresString(change.Table), quotePostgresString(change.Index)
+		var sql string
+		if change.Protected != reverse {
+			sql = fmt.Sprintf("INSERT INTO %s (ns,tbl,idx) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING;", table, ns, tbl, idx)
+		} else {
+			sql = fmt.Sprintf("DELETE FROM %s WHERE ns=%s AND tbl=%s AND idx=%s;", table, ns, tbl, idx)
+		}
+		steps = append(steps, DDLStep{SQL: sql, SingleStatement: true})
+	}
+	return steps
 }

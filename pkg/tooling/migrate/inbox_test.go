@@ -113,6 +113,7 @@ func TestPostgresMigrationInboxLifecycle(t *testing.T) {
 		t.Fatal("SQL body missing")
 	}
 	deploy()
+	p.check(ns, "SELECT ns FROM __gco_unmanaged_indexes WHERE tbl='notification' AND idx='by_total'")
 	p.exec("CREATE INDEX by_total ON " + ns + ".notification(total)")
 	p.check("0", "SELECT revision FROM "+ns+".clock")
 	p.exec("INSERT INTO app_user VALUES(9)")

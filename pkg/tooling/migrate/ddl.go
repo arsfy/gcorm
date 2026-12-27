@@ -123,6 +123,7 @@ func (g DDLGenerator) UpSteps(cs *Changeset) []DDLStep {
 			steps = append(steps, DDLStep{SQL: sql})
 		}
 	}
+	steps = append(steps, g.indexOwnershipSteps(cs, false)...)
 	if g.Dialect == "postgresql" && len(cs.Seeds) > 0 {
 		// Direct Push already holds the transaction lock before planning.
 		steps = append(steps, DDLStep{SQL: PostgresPushLock + ";", SingleStatement: true})
@@ -258,14 +259,34 @@ func (g DDLGenerator) GenerateDown(cs *Changeset) string {
 	if len(cs.Seeds) > 0 {
 		b.WriteString("-- REVIEW REQUIRED: seed data changes cannot be automatically reversed.\n\n")
 	}
-	ordered := g.orderedChanges(cs)
-	for i := len(ordered) - 1; i >= 0; i-- {
-		c := ordered[i]
+	// PostgreSQL validates SQL bodies at creation. Restore old signatures,
+	// column types and table namespaces before replacing callers.
+	var replacements, triggers []Change
+	writeChange := func(c Change) {
 		sql := g.changeToDown(c, cs)
 		if sql != "" {
 			b.WriteString(sql)
 			b.WriteString("\n\n")
 		}
+	}
+	ordered := g.orderedChanges(cs)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		c := ordered[i]
+		switch c.Type {
+		case ReplaceFunction:
+			replacements = append(replacements, c)
+		case DropTrigger:
+			triggers = append(triggers, c)
+		default:
+			writeChange(c)
+		}
+	}
+	for _, c := range append(replacements, triggers...) {
+		writeChange(c)
+	}
+	for _, step := range g.indexOwnershipSteps(cs, true) {
+		b.WriteString(g.scriptSQL(step))
+		b.WriteString("\n\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -1107,7 +1128,6 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	// Triggers are dropped from their source tables before tables move;
 	// every later change addresses a moved table in its target schema.
 	ordered = append(ordered, dropTriggers...)
-	ordered = append(ordered, dropFunctions...)
 	ordered = append(ordered, schemaMoves...)
 	ordered = append(ordered, createEnums...)
 	ordered = append(ordered, dropFKs...)
@@ -1115,6 +1135,8 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	ordered = append(ordered, g.sortTableChanges(createTables, cs.New, false)...)
 	ordered = append(ordered, addFKs...)
 	ordered = append(ordered, g.sortTableChanges(dropTables, cs.Old, true)...)
+	// Remove constraints, defaults, indexes and tables before their functions.
+	ordered = append(ordered, dropFunctions...)
 	ordered = append(ordered, dropEnums...)
 	ordered = append(ordered, functions...)
 	ordered = append(ordered, addTriggers...)

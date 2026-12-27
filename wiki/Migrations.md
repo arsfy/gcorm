@@ -142,7 +142,10 @@ Before applying generated SQL:
 
 Creation proceeds through schemas and tables, keys, indexes and checks,
 functions in dependency order, trigger bindings and finally seed data.
-Removals detach bindings before dropping the functions they reference.
+Removals drop trigger bindings, dependent constraints, indexes, defaults
+and tables scheduled for removal before dropping their functions.
+Rollback restores dropped function signatures, column types and table
+schemas before reinstalling previous function bodies.
 A check that calls a new function may require an earlier migration for
 that function. Review dependencies in SQL bodies manually.
 
@@ -151,9 +154,12 @@ a check to existing data or rebuilding a unique index may fail on the
 existing rows and can block application writes. Check the predicate for
 duplicates and test constraint validation times on a realistic restore.
 Dropping a protected table or column is blocked. Declare external indexes
-in the target schema on every release. The snapshot stores ownership,
-while a real [DB Push](DB-Push.md#external-index-ownership) records its
-own live protection ledger.
+in the target schema on every release. Generated PostgreSQL migrations
+write ownership changes to `__gco_unmanaged_indexes`, the same registry
+used by [DB Push](DB-Push.md#external-index-ownership). Rollback reverses
+the handoff and keeps protection on new tables left for manual review.
+Older scripts that recorded ownership only in the manifest need a separate
+backfill before a live tool can rely on that protection.
 
 New standalone functions use `CREATE FUNCTION`. Updating only the body
 uses `CREATE OR REPLACE FUNCTION` with the same signature. The deployment
