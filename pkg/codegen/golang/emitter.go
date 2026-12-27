@@ -117,9 +117,9 @@ type modelMeta struct {
 	sqliteSingleRowPrefix  string
 	pgColumnsCSVQuoted     string // Go string literal of `"col1", "col2"`
 	myColumnsCSVQuoted     string // Go string literal of `` `col1`, `col2` ``
-	pgSelectFromQuoted     string // Go string literal of `SELECT "c1", ... FROM "t"` (or `"s"."t"`)
-	sqliteSelectFromQuoted string // Go string literal of `SELECT "c1", ... FROM "t"`
-	mySelectFromQuoted     string // Go string literal of "SELECT `c1`, ... FROM `t`"
+	pgSelectFromQuoted     string // Go constant expression for `SELECT "c1", ... FROM "t"` (or `"s"."t"`)
+	sqliteSelectFromQuoted string // Go constant expression for `SELECT "c1", ... FROM "t"`
+	mySelectFromQuoted     string // Go constant expression for "SELECT `c1`, ... FROM `t`"
 	pgInsertPrefixQuoted   string // Go string literal of `INSERT INTO "t" ("w1", ...) VALUES `
 	myInsertPrefixQuoted   string // Go string literal of "INSERT INTO `t` (`w1`, ...) VALUES "
 	firstMyWritableQuoted  string // Go string literal of first writable MySQL quoted column
@@ -307,9 +307,11 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 	}
 	mm.pgColumnsCSVQuoted = strconv.Quote(pgCols.String())
 	mm.myColumnsCSVQuoted = strconv.Quote(myCols.String())
-	mm.pgSelectFromQuoted = strconv.Quote("SELECT " + pgCols.String() + " FROM " + pgTable)
-	mm.sqliteSelectFromQuoted = strconv.Quote("SELECT " + pgCols.String() + " FROM " + barePGTable)
-	mm.mySelectFromQuoted = strconv.Quote("SELECT " + myCols.String() + " FROM " + myTable)
+	// Factor projections into constants. Go folds the concatenations at
+	// compile time, preserving a single literal on the read path.
+	mm.pgSelectFromQuoted = "\"SELECT \"+pg" + m.Name + "Columns+" + strconv.Quote(" FROM "+pgTable)
+	mm.sqliteSelectFromQuoted = "\"SELECT \"+pg" + m.Name + "Columns+" + strconv.Quote(" FROM "+barePGTable)
+	mm.mySelectFromQuoted = "\"SELECT \"+my" + m.Name + "Columns+" + strconv.Quote(" FROM "+myTable)
 	mm.scalarColNamesCSV = scalarQuoted.String()
 	mm.scanDests = scanDests.String()
 	mm.scanDestsClient = scanDestsClient.String()
@@ -570,7 +572,7 @@ func emitModels(metas []*modelMeta) ([]byte, error) {
 }
 
 // emitQuery directly emits gofmt-formatted query/<model>.go.
-func emitQuery(mm *modelMeta, modelImport string) []byte {
+func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 	name := mm.model.Name
 	lower := mm.lowerName
 	w := newCodeWriter(4096 + len(mm.fields)*1400)
@@ -665,12 +667,18 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 	w.line("Query struct {")
 	maxFieldName := 0
 	for i := range mm.fields {
+		if !p.Relations && mm.fields[i].isRelation {
+			continue
+		}
 		if len(mm.fields[i].goName) > maxFieldName {
 			maxFieldName = len(mm.fields[i].goName)
 		}
 	}
 	for i := range mm.fields {
 		fm := &mm.fields[i]
+		if !p.Relations && fm.isRelation {
+			continue
+		}
 		w.byte('\t')
 		w.str(fm.goName)
 		w.spaces(maxFieldName - len(fm.goName) + 1)
@@ -701,34 +709,9 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 	w.str("Query provides query building methods for the ")
 	w.str(name)
 	w.line(" model.")
-	if len(mm.fields) == 0 {
-		w.str("var ")
-		w.str(name)
-		w.str(" = ")
-		w.str(name)
-		w.line("Query{}")
-	} else {
-		w.str("var ")
-		w.str(name)
-		w.str(" = ")
-		w.str(name)
-		w.line("Query{")
-		for i := range mm.fields {
-			fm := &mm.fields[i]
-			w.byte('\t')
-			w.str(fm.goName)
-			w.byte(':')
-			w.spaces(maxFieldName - len(fm.goName) + 1)
-			w.str(lower)
-			w.str(fm.goName)
-			if fm.isRelation {
-				w.line("Relation{},")
-			} else {
-				w.line("Field{},")
-			}
-		}
-		w.line("}")
-	}
+	// Field and relation receivers are stateless. Their zero values already
+	// carry the correct concrete type.
+	w.line("var " + name + " = " + name + "Query{}")
 
 	w.str("\n// ")
 	w.str(name)
@@ -786,15 +769,17 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 	w.line("\tRelation string")
 	w.line("}")
 
-	w.str("\nfunc (i ")
-	w.str(name)
-	w.str("IncludeClause) apply")
-	w.str(name)
-	w.str("Query(c *")
-	w.str(name)
-	w.line("QueryConfig) {")
-	w.line("\tc.Includes = append(c.Includes, i)")
-	w.line("}")
+	if p.Relations {
+		w.str("\nfunc (i ")
+		w.str(name)
+		w.str("IncludeClause) apply")
+		w.str(name)
+		w.str("Query(c *")
+		w.str(name)
+		w.line("QueryConfig) {")
+		w.line("\tc.Includes = append(c.Includes, i)")
+		w.line("}")
+	}
 
 	w.str("\n// ")
 	w.str(name)
@@ -852,16 +837,18 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 	w.line("\treturn clause")
 	w.line("}")
 
-	w.line("\n// Include creates an include directive.")
-	w.str("func (")
-	w.str(name)
-	w.str("Query) Include(clauses ...")
-	w.str(name)
-	w.str("IncludeClause) []")
-	w.str(name)
-	w.line("IncludeClause {")
-	w.line("\treturn clauses")
-	w.line("}")
+	if p.Relations {
+		w.line("\n// Include creates an include directive.")
+		w.str("func (")
+		w.str(name)
+		w.str("Query) Include(clauses ...")
+		w.str(name)
+		w.str("IncludeClause) []")
+		w.str(name)
+		w.line("IncludeClause {")
+		w.line("\treturn clauses")
+		w.line("}")
+	}
 
 	w.line("\n// Take returns a take (limit) option.")
 	w.str("func (")
@@ -957,12 +944,14 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 			}
 
 			if fm.isComparable {
-				w.line("func (" + recv + ") LtExcluded() " + name + "WhereClause {")
-				w.line("\treturn " + name + "WhereClause{Field: " + fm.colQuoted + ", Operator: \"< EXCLUDED\"}")
-				w.line("}")
-				w.line("func (" + recv + ") GtExcluded() " + name + "WhereClause {")
-				w.line("\treturn " + name + "WhereClause{Field: " + fm.colQuoted + ", Operator: \"> EXCLUDED\"}")
-				w.line("}")
+				if p.Upsert {
+					w.line("func (" + recv + ") LtExcluded() " + name + "WhereClause {")
+					w.line("\treturn " + name + "WhereClause{" + fm.colQuoted + ", \"< EXCLUDED\", nil}")
+					w.line("}")
+					w.line("func (" + recv + ") GtExcluded() " + name + "WhereClause {")
+					w.line("\treturn " + name + "WhereClause{" + fm.colQuoted + ", \"> EXCLUDED\", nil}")
+					w.line("}")
+				}
 				emitFieldClauseMethod(&w, recv, "Lt", fm.queryGoType, name, fm.colQuoted, "<")
 				emitFieldClauseMethod(&w, recv, "Lte", fm.queryGoType, name, fm.colQuoted, "<=")
 				emitFieldClauseMethod(&w, recv, "Gt", fm.queryGoType, name, fm.colQuoted, ">")
@@ -981,15 +970,17 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 				w.line("WhereClause {")
 				w.str("\treturn ")
 				w.str(name)
-				w.str("WhereClause{Field: ")
+				w.str("WhereClause{")
 				w.str(fm.colQuoted)
-				w.line(", Operator: \"IS NULL\", Value: nil}")
+				w.line(", \"IS NULL\", nil}")
 				w.line("}")
 			}
 			if fm.isWritable {
-				w.line("func (" + recv + ") SetExcluded() " + name + "SetClause {")
-				w.line("\treturn " + name + "SetClause{Value: ExcludedColumn(" + fm.colQuoted + ")}")
-				w.line("}")
+				if p.Upsert {
+					w.line("func (" + recv + ") SetExcluded() " + name + "SetClause {")
+					w.line("\treturn " + name + "SetClause{Value: ExcludedColumn(" + fm.colQuoted + ")}")
+					w.line("}")
+				}
 				w.str("func (")
 				w.str(recv)
 				w.str(") Set(v ")
@@ -999,9 +990,9 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 				w.line("SetClause {")
 				w.str("\treturn ")
 				w.str(name)
-				w.str("SetClause{Field: ")
+				w.str("SetClause{")
 				w.str(fm.colQuoted)
-				w.line(", Value: v}")
+				w.line(", v}")
 				w.line("}")
 				if fm.field.IsOptional {
 					w.str("func (")
@@ -1011,9 +1002,9 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 					w.line("SetClause {")
 					w.str("\treturn ")
 					w.str(name)
-					w.str("SetClause{Field: ")
+					w.str("SetClause{")
 					w.str(fm.colQuoted)
-					w.line(", Value: nil}")
+					w.line(", nil}")
 					w.line("}")
 				}
 			}
@@ -1024,9 +1015,9 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 			w.line("OrderByClause {")
 			w.str("\treturn ")
 			w.str(name)
-			w.str("OrderByClause{Field: ")
+			w.str("OrderByClause{")
 			w.str(fm.colQuoted)
-			w.line(", Direction: \"ASC\"}")
+			w.line(", \"ASC\"}")
 			w.line("}")
 
 			w.str("func (")
@@ -1036,11 +1027,11 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 			w.line("OrderByClause {")
 			w.str("\treturn ")
 			w.str(name)
-			w.str("OrderByClause{Field: ")
+			w.str("OrderByClause{")
 			w.str(fm.colQuoted)
-			w.line(", Direction: \"DESC\"}")
+			w.line(", \"DESC\"}")
 			w.line("}")
-		} else {
+		} else if p.Relations {
 			recv := lower + fm.goName + "Relation"
 			w.str("\ntype ")
 			w.str(recv)
@@ -1069,42 +1060,48 @@ func emitQuery(mm *modelMeta, modelImport string) []byte {
 	w.line("\tValue any")
 	w.line("}")
 
-	w.str("\n// ")
-	w.str(name)
-	w.line("AggregateOption specifies an aggregate function to compute.")
-	w.str("type ")
-	w.str(name)
-	w.line("AggregateOption struct {")
-	w.line("\tFn    string")
-	w.line("\tField string")
-	w.line("}")
+	if p.aggregates() {
+		w.str("\n// ")
+		w.str(name)
+		w.line("AggregateOption specifies an aggregate function to compute.")
+		w.str("type ")
+		w.str(name)
+		w.line("AggregateOption struct {")
+		w.line("\tFn    string")
+		w.line("\tField string")
+		w.line("}")
+	}
 
-	w.str("\n// ")
-	w.str(name)
-	w.line("AggregateResult holds the result of an aggregate query.")
-	w.str("type ")
-	w.str(name)
-	w.line("AggregateResult struct {")
-	w.line("\tCount int64")
-	w.line("\tAvg   map[string]*float64")
-	w.line("\tSum   map[string]*float64")
-	w.line("\tMin   map[string]any")
-	w.line("\tMax   map[string]any")
-	w.line("}")
+	if p.Aggregate {
+		w.str("\n// ")
+		w.str(name)
+		w.line("AggregateResult holds the result of an aggregate query.")
+		w.str("type ")
+		w.str(name)
+		w.line("AggregateResult struct {")
+		w.line("\tCount int64")
+		w.line("\tAvg   map[string]*float64")
+		w.line("\tSum   map[string]*float64")
+		w.line("\tMin   map[string]any")
+		w.line("\tMax   map[string]any")
+		w.line("}")
+	}
 
-	w.str("\n// ")
-	w.str(name)
-	w.line("GroupByResult holds a single row from a GROUP BY query.")
-	w.str("type ")
-	w.str(name)
-	w.line("GroupByResult struct {")
-	w.line("\tGroup map[string]any")
-	w.line("\tCount int64")
-	w.line("\tAvg   map[string]*float64")
-	w.line("\tSum   map[string]*float64")
-	w.line("\tMin   map[string]any")
-	w.line("\tMax   map[string]any")
-	w.line("}")
+	if p.GroupBy {
+		w.str("\n// ")
+		w.str(name)
+		w.line("GroupByResult holds a single row from a GROUP BY query.")
+		w.str("type ")
+		w.str(name)
+		w.line("GroupByResult struct {")
+		w.line("\tGroup map[string]any")
+		w.line("\tCount int64")
+		w.line("\tAvg   map[string]*float64")
+		w.line("\tSum   map[string]*float64")
+		w.line("\tMin   map[string]any")
+		w.line("\tMax   map[string]any")
+		w.line("}")
+	}
 
 	w.str("\n// ")
 	w.str(name)
@@ -1212,11 +1209,11 @@ func emitFieldClauseMethod(w *codeWriter, recv, method, argType, modelName, colQ
 	w.line("WhereClause {")
 	w.str("\treturn ")
 	w.str(modelName)
-	w.str("WhereClause{Field: ")
+	w.str("WhereClause{")
 	w.str(colQuoted)
-	w.str(", Operator: \"")
+	w.str(", \"")
 	w.str(op)
-	w.line("\", Value: v}")
+	w.line("\", v}")
 	w.line("}")
 }
 
@@ -1635,16 +1632,7 @@ var pgPlaceholders = [65]string{
 }
 
 // placeholder returns the parameter placeholder for the nth parameter (1-based).
-func (c *Client) placeholder(n int) string {
-	if c.dialect == "postgresql" {
-		if n > 0 && n < len(pgPlaceholders) {
-			return pgPlaceholders[n]
-		}
-		return "$" + strconv.Itoa(n)
-	}
-	return "?"
-}
-
+// appendPlaceholder writes the dialect-specific placeholder without allocating.
 func (c *Client) appendPlaceholder(b *strings.Builder, n int) {
 	if c.dialect == "postgresql" {
 		if n > 0 && n < len(pgPlaceholders) {
@@ -1688,7 +1676,9 @@ func writePair(b *strings.Builder, s1, s2 string) {
 	b.WriteString(s1)
 	b.WriteString(s2)
 }
+`
 
+const aggregateExpression = `
 func appendAggExpr(b *strings.Builder, fn, field string) {
 	b.WriteString(", ")
 	b.WriteString(fn)
@@ -1696,7 +1686,9 @@ func appendAggExpr(b *strings.Builder, fn, field string) {
 	b.WriteString(field)
 	b.WriteByte(')')
 }
+`
 
+const orderingHelpers = `
 func validOrderDirection(dir string) (string, error) {
 	if dir == "ASC" || dir == "DESC" {
 		return dir, nil
@@ -1738,7 +1730,9 @@ func (c *Client) appendValuesPlaceholders(b *strings.Builder, n int) {
 	}
 	b.WriteByte(')')
 }
+`
 
+const bulkHelpers = `
 func (c *Client) quoteIdentifier(name string) string {
 	if c.dialect == "mysql" {
 		if strings.IndexByte(name, '` + "`" + `') < 0 {
@@ -1943,7 +1937,9 @@ func (c *Client) queryBulkMaps(ctx context.Context, op string, n int, retCols, d
 	}
 	return results, nil
 }
+`
 
+const executionHelpers = `
 func (c *Client) execRowsAffected(ctx context.Context, op, q string, args []any) (int64, error) {
 	result, err := c.executor.ExecContext(ctx, q, args...)
 	if err != nil {
@@ -1963,7 +1959,9 @@ func (c *Client) queryCount(ctx context.Context, op, q string, args []any) (int6
 	}
 	return count, nil
 }
+`
 
+const bulkValues = `
 func (c *Client) sqliteInsertPrefix(table string, cols []string, mask uint64) (string, int) {
 	var pb strings.Builder
 	pb.WriteString("INSERT INTO ")
@@ -2007,7 +2005,9 @@ func (c *Client) appendBulkVal(qb *strings.Builder, comma bool, argIdx int, args
 	c.appendPlaceholder(qb, argIdx)
 	return argIdx, append(args, v)
 }
+`
 
+const bulkUpdatedTime = `
 func resolveUpdatedAtAny(p *time.Time, cached *any) any {
 	if p != nil {
 		return *p
@@ -2017,7 +2017,9 @@ func resolveUpdatedAtAny(p *time.Time, cached *any) any {
 	}
 	return *cached
 }
+`
 
+const bulkKeyClock = `
 // Each key column has its own clock for one execution, across all batches.
 // Wait for the next representable timestamp instead of writing future times.
 func bulkKeyTime(ctx context.Context, step time.Duration) func(*time.Time) any {
@@ -2040,7 +2042,9 @@ func bulkKeyTime(ctx context.Context, step time.Duration) func(*time.Time) any {
 		return now
 	}
 }
+`
 
+const bulkSuffix = `
 func (c *Client) bulkInsertSuffix(firstQuotedCol string, conflictDoNothing bool, conflictColumns, returningColumns []string) string {
 	if !conflictDoNothing && len(returningColumns) == 0 {
 		return ""
@@ -2081,7 +2085,9 @@ func (c *Client) bulkInsertSuffix(firstQuotedCol string, conflictDoNothing bool,
 	}
 	return b.String()
 }
+`
 
+const predicateHelpers = `
 // appendLeafCondition renders a single field predicate directly into b.
 // Only whitelisted operators are accepted.
 func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operator string, value any, encode func(*Client, string, any) any, argIdx *int, args *[]any) error {
@@ -2163,6 +2169,28 @@ func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operat
 		return fmt.Errorf("unsupported where operator %q", operator)
 	}
 }
+`
+
+const aggregateHelpers = `
+func appendAggregates[T ~struct{ Fn, Field string }](qb *strings.Builder, c *Client, opts []T, quote func(*Client, string) (string, error)) ([]string, []string, error) {
+	n := len(opts)
+	meta := make([]string, 2*n)
+	fns, fields := meta[:n:n], meta[n:]
+	for i, option := range opts {
+		opt := struct{ Fn, Field string }(option)
+		fn, err := validAggregateFn(opt.Fn)
+		if err != nil {
+			return nil, nil, err
+		}
+		field, err := quote(c, opt.Field)
+		if err != nil {
+			return nil, nil, err
+		}
+		fns[i], fields[i] = fn, opt.Field
+		appendAggExpr(qb, fn, field)
+	}
+	return fns, fields, nil
+}
 
 func validAggregateFn(fn string) (string, error) {
 	upper := strings.ToUpper(fn)
@@ -2210,7 +2238,9 @@ func storeAggregate(fn, field string, dest any, avg, sum map[string]*float64, mi
 		}
 	}
 }
+`
 
+const scanAggregateHelper = `
 func (c *Client) scanAggregate(ctx context.Context, op, q string, args []any, fns, aggFields []string) (int64, map[string]*float64, map[string]*float64, map[string]any, map[string]any, error) {
 	var count int64
 	avg := make(map[string]*float64)
@@ -2229,6 +2259,31 @@ func (c *Client) scanAggregate(ctx context.Context, op, q string, args []any, fn
 		storeAggregate(fns[i], field, scanDest[i+1], avg, sum, minVals, maxVals)
 	}
 	return count, avg, sum, minVals, maxVals, nil
+}
+`
+
+const groupHelpers = `
+// Reuse the exact quoted projection in GROUP BY without a slice or join.
+func appendGroupFields(qb *strings.Builder, c *Client, fields []string, quote func(*Client, string) (string, error)) (string, error) {
+	qb.Grow(32)
+	qb.WriteString("SELECT ")
+	start := qb.Len()
+	for i, field := range fields {
+		quoted, err := quote(c, field)
+		if err != nil {
+			return "", err
+		}
+		if i > 0 {
+			qb.WriteString(", ")
+		}
+		qb.WriteString(quoted)
+	}
+	projection := qb.String()[start:]
+	if len(fields) > 0 {
+		qb.WriteString(", ")
+	}
+	qb.WriteString("COUNT(*)")
+	return projection, nil
 }
 
 func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fields, fns, aggFields []string, onRow func(map[string]any, int64, map[string]*float64, map[string]*float64, map[string]any, map[string]any)) error {
@@ -2275,14 +2330,18 @@ func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fiel
 	}
 	return nil
 }
+`
 
+const listValueType = `
 // listValue encodes a scalar list argument: a 1-D PostgreSQL array literal, or
 // a JSON array on MySQL/SQLite where lists are stored as JSON/TEXT.
 type listValue struct {
 	dialect string
 	list    any
 }
+`
 
+const listScanHelpers = `
 // listScanner scans a list column (PostgreSQL array text or a JSON array) into
 // a pointer to a slice. NULL scans as a nil slice; NULL array elements become
 // the element's zero value.
@@ -2509,7 +2568,9 @@ func (s listScanner) Scan(src any) error {
 		i = next
 	}
 }
+`
 
+const timeHelpers = `
 // timeScanner scans a non-optional DateTime column into *time.Time without
 // heap-allocating the scanner wrapper (single-pointer direct interface).
 type timeScanner struct{ dest *time.Time }
@@ -2585,7 +2646,9 @@ var pgTimeLayouts = []string{
 	time.RFC3339Nano,
 	"2006-01-02",
 }
+`
 
+const arrayElementHelper = `
 func setPGArrayElement(dst reflect.Value, text string) error {
 	switch p := dst.Addr().Interface().(type) {
 	case *time.Time:
@@ -2645,7 +2708,9 @@ func setPGArrayElement(dst reflect.Value, text string) error {
 	}
 	return nil
 }
+`
 
+const mapScanHelper = `
 func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	cols, err := rows.Columns()
 	if err != nil {
@@ -2677,7 +2742,9 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	}
 	return results, nil
 }
+`
 
+const rawHelpers = `
 var (
 	sqlScannerType = reflect.TypeFor[sql.Scanner]()
 	timeType       = reflect.TypeFor[time.Time]()
@@ -2787,7 +2854,9 @@ func scanRowsToStructs[T any](rows *sql.Rows, dialect string) ([]T, error) {
 	}
 	return results, nil
 }
+`
 
+const likeHelper = `
 func formatLikePattern(operator string, value any) string {
 	s, ok := value.(string)
 	if !ok {
@@ -2818,7 +2887,9 @@ func formatLikePattern(operator string, value any) string {
 	}
 	return b.String()
 }
+`
 
+const rawMethods = `
 // Raw executes a custom SELECT query and scans rows into T using db tags.
 func Raw[T any](ctx context.Context, c *Client, query string, args ...any) ([]T, error) {
 	rows, err := c.executor.QueryContext(ctx, query, args...)
@@ -2853,27 +2924,16 @@ func (c *Client) RawExec(ctx context.Context, query string, args ...any) (int64,
 `
 
 // emitClient directly emits gofmt-formatted client/client.go.
-func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImport, dialect string) []byte {
+func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImport, dialect string, p generationPlan) []byte {
 	hasModels := len(metas) > 0
-	anyCUID := false
-	anyList := false
-	anyWide := false
-	for _, mm := range metas {
-		if len(mm.cuidFields) > 0 {
-			anyCUID = true
-		}
-		if len(mm.listFields) > 0 {
-			anyList = true
-		}
-		if len(mm.writableFields) > 64 {
-			anyWide = true
-		}
-	}
+
 	est := 4096
 	if hasModels {
-		est = len(clientStaticHelpers) + 4096
-		for _, mm := range metas {
-			est += 42000 + len(mm.fields)*450 + len(includes[mm.model.Name])*1200
+		est = 48000
+		if !p.split {
+			for _, mm := range metas {
+				est += 42000 + len(mm.fields)*450 + len(includes[mm.model.Name])*1200
+			}
 		}
 	}
 	w := newCodeWriter(est)
@@ -2883,42 +2943,56 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("")
 	w.line("import (")
 	w.line("\t\"context\"")
-	if anyCUID {
+	if p.cuid {
 		w.line("\tcryptorand \"crypto/rand\"")
 	}
 	w.line("\t\"database/sql\"")
 	if hasModels {
-		if anyList {
+		if p.lists {
 			w.line("\t\"database/sql/driver\"")
 		}
-		if anyCUID {
+		if p.cuid {
 			w.line("\t\"encoding/binary\"")
 		}
-		w.line("\t\"encoding/hex\"")
-		w.line("\t\"encoding/json\"")
-		w.line("\t\"errors\"")
+		if p.scanLists() {
+			w.line("\t\"encoding/hex\"")
+			w.line("\t\"encoding/json\"")
+		}
+		if !p.split || p.Upsert {
+			w.line("\t\"errors\"")
+		}
 	}
 	w.line("\t\"fmt\"")
 	if hasModels {
-		if anyCUID {
+		if p.cuid {
 			w.line("\t\"os\"")
 		}
 		w.line("\t\"reflect\"")
-		w.line("\t\"slices\"")
+		if !p.split || p.Upsert || p.wide {
+			w.line("\t\"slices\"")
+		}
 		w.line("\t\"strconv\"")
 		w.line("\t\"strings\"")
-		w.line("\t\"sync\"")
+		if p.Raw {
+			w.line("\t\"sync\"")
+		}
 	}
 	w.line("\t\"sync/atomic\"")
 	if hasModels {
 		w.line("\t\"time\"")
-		w.line("")
-		w.str("\t\"")
-		w.str(baseImport)
-		w.line("/model\"")
-		w.str("\t\"")
-		w.str(baseImport)
-		w.line("/query\"")
+		if !p.split || p.Upsert || p.Locking {
+			w.line("")
+		}
+		if !p.split {
+			w.str("\t\"")
+			w.str(baseImport)
+			w.line("/model\"")
+		}
+		if !p.split || p.Upsert || p.Locking {
+			w.str("\t\"")
+			w.str(baseImport)
+			w.line("/query\"")
+		}
 	}
 	w.line(")")
 
@@ -2998,18 +3072,7 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		}
 		w.line("\treturn c")
 		w.line("}")
-		w.str(clientStaticHelpers)
-		if anyList {
-			w.str(clientListEncodeHelpers)
-		}
-		if anyCUID {
-			w.str(clientCUIDHelpers)
-		}
-		if anyWide {
-			w.str(clientWideBulkHelpers)
-		}
-		w.str(mysqlUpsertHelpers)
-		w.str(queryExtensions)
+		p.emitHelpers(&w)
 	} else {
 		w.line("func New(db *sql.DB) *Client {")
 		w.line("\tc := &Client{db: db}")
@@ -3142,14 +3205,42 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("\treturn nil")
 	w.line("}")
 
-	for _, mm := range metas {
-		emitClientModel(&w, mm, includes[mm.model.Name])
+	if !p.split {
+		for _, mm := range metas {
+			emitClientModel(&w, mm, includes[mm.model.Name], p)
+		}
 	}
 
 	return w.buf
 }
 
-func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
+func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec, p generationPlan) {
+	writableQuoteFn, encodeFn := emitModelSQL(w, mm, p)
+	emitCreateBuilder(w, mm)
+	if p.Bulk {
+		emitBulkBuilder(w, mm)
+	}
+	emitQueryBuilder(w, mm, p)
+	emitMutationBuilders(w, mm)
+	emitModelReads(w, mm, p, len(incSpecs) > 0)
+	if len(incSpecs) > 0 {
+		emitIncludes(w, mm, incSpecs)
+	}
+	emitModelLookups(w, mm)
+	emitModelWrites(w, mm, p, writableQuoteFn)
+	if p.Upsert {
+		emitUpsert(w, mm, writableQuoteFn, encodeFn)
+	}
+	emitDeleteAndCount(w, mm)
+	if p.Aggregate {
+		emitAggregate(w, mm)
+	}
+	if p.GroupBy {
+		emitGroupBy(w, mm)
+	}
+}
+
+func emitModelSQL(w *codeWriter, mm *modelMeta, p generationPlan) (string, string) {
 	name := mm.model.Name
 	hasLists := len(mm.listFields) > 0
 
@@ -3174,14 +3265,15 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	}
 	w.line("}")
 
+	w.line("\nconst pg" + name + "Columns = " + mm.pgColumnsCSVQuoted)
+	w.line("const my" + name + "Columns = " + mm.myColumnsCSVQuoted)
+
 	// quoted<Model>Columns
 	w.str("\nfunc quoted")
 	w.str(name)
 	w.line("Columns(c *Client) string {")
 	w.str("\treturn c.pickQuote(")
-	w.str(mm.pgColumnsCSVQuoted)
-	w.str(", ")
-	w.str(mm.myColumnsCSVQuoted)
+	w.str("pg" + name + "Columns, my" + name + "Columns")
 	w.line(")")
 	w.line("}")
 
@@ -3352,7 +3444,11 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 		w.str(name)
 		w.line("SetClause, field string) bool {")
 		w.line("\tfor _, s := range sets {")
-		w.line("\t\tif assignmentField(setData(s)) == field {")
+		if p.Upsert {
+			w.line("\t\tif assignmentField(setData(s)) == field {")
+		} else {
+			w.line("\t\tif s.Field == field {")
+		}
 		w.line("\t\t\treturn true")
 		w.line("\t\t}")
 		w.line("\t}")
@@ -3405,17 +3501,14 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\t\tif i > 0 {")
 	w.line("\t\t\tb.WriteString(\", \")")
 	w.line("\t\t}")
-	w.line("\t\tif col, ok := s.Value.(query.ExcludedColumn); ok {")
-	w.line("\t\t\tif !allowExcluded || s.Field != \"\" {")
-	w.line("\t\t\t\treturn fmt.Errorf(\"SetExcluded requires PostgreSQL or SQLite UpsertOneIf\")")
-	w.line("\t\t\t}")
-	w.line("\t\t\tfield, err := " + writableQuoteFn + "(c, string(col))")
-	w.line("\t\t\tif err != nil {")
-	w.line("\t\t\t\treturn err")
-	w.line("\t\t\t}")
-	w.line("\t\t\tb.WriteString(field + \" = EXCLUDED.\" + field)")
-	w.line("\t\t\tcontinue")
-	w.line("\t\t}")
+	if p.Upsert {
+		w.line("\t\tif col, ok := s.Value.(query.ExcludedColumn); ok {")
+		w.line("\t\t\tif err := appendExcluded(b, c, col, allowExcluded && s.Field == \"\", " + writableQuoteFn + "); err != nil {")
+		w.line("\t\t\t\treturn err")
+		w.line("\t\t\t}")
+		w.line("\t\t\tcontinue")
+		w.line("\t\t}")
+	}
 	w.str("\t\tfield, err := ")
 	w.str(writableQuoteFn)
 	w.line("(c, s.Field)")
@@ -3484,7 +3577,11 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	}
 	w.line("\treturn nil")
 	w.line("}")
+	return writableQuoteFn, encodeFn
+}
 
+func emitCreateBuilder(w *codeWriter, mm *modelMeta) {
+	name := mm.model.Name
 	// <Model>Actions & Builders
 	w.str("\n// ")
 	w.str(name)
@@ -3547,7 +3644,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line(", error) {")
 	w.line("\treturn b.action.CreateOne(ctx, b.sets...)")
 	w.line("}")
+}
 
+func emitBulkBuilder(w *codeWriter, mm *modelMeta) {
+	name := mm.model.Name
 	// CreateManyBuilder
 	w.str("\n// ")
 	w.str(name)
@@ -3676,7 +3776,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(mm.scalarColNamesCSV)
 	w.line("}, b.eachBatch)")
 	w.line("}")
+}
 
+func emitQueryBuilder(w *codeWriter, mm *modelMeta, p generationPlan) {
+	name := mm.model.Name
 	// QueryBuilder (typed fields, zero interface boxing!)
 	w.str("\n// ")
 	w.str(name)
@@ -3742,17 +3845,19 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\treturn b")
 	w.line("}")
 
-	w.line("\n// Include appends include clauses to the staged query.")
-	w.str("func (b ")
-	w.str(name)
-	w.str("QueryBuilder) Include(clauses ...query.")
-	w.str(name)
-	w.str("IncludeClause) ")
-	w.str(name)
-	w.line("QueryBuilder {")
-	w.line("\tb.includes = append(slices.Clip(b.includes), clauses...)")
-	w.line("\treturn b")
-	w.line("}")
+	if p.Relations {
+		w.line("\n// Include appends include clauses to the staged query.")
+		w.str("func (b ")
+		w.str(name)
+		w.str("QueryBuilder) Include(clauses ...query.")
+		w.str(name)
+		w.str("IncludeClause) ")
+		w.str(name)
+		w.line("QueryBuilder {")
+		w.line("\tb.includes = append(slices.Clip(b.includes), clauses...)")
+		w.line("\treturn b")
+		w.line("}")
+	}
 
 	w.line("\n// Take applies a LIMIT to the staged query.")
 	w.str("func (b ")
@@ -3774,11 +3879,13 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\treturn b")
 	w.line("}")
 
-	w.line("\n// ForUpdate locks selected rows until the transaction ends.")
-	w.line("func (b " + name + "QueryBuilder) ForUpdate(policy ...query.LockPolicy) " + name + "QueryBuilder {")
-	w.line("\tb.lock = b.lock.forUpdate(policy)")
-	w.line("\treturn b")
-	w.line("}")
+	if p.Locking {
+		w.line("\n// ForUpdate locks selected rows until the transaction ends.")
+		w.line("func (b " + name + "QueryBuilder) ForUpdate(policy ...query.LockPolicy) " + name + "QueryBuilder {")
+		w.line("\tb.lock = b.lock.forUpdate(policy)")
+		w.line("\treturn b")
+		w.line("}")
+	}
 
 	w.line("\n// Do executes the staged query and returns all matching rows.")
 	w.str("func (b ")
@@ -3802,12 +3909,17 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str("func (b ")
 	w.str(name)
 	w.line("QueryBuilder) Count(ctx context.Context) (int64, error) {")
-	w.line("\tif b.lock != 0 {")
-	w.line("\t\treturn 0, fmt.Errorf(\"ForUpdate cannot be combined with Count\")")
-	w.line("\t}")
+	if p.Locking {
+		w.line("\tif b.lock != 0 {")
+		w.line("\t\treturn 0, fmt.Errorf(\"ForUpdate cannot be combined with Count\")")
+		w.line("\t}")
+	}
 	w.line("\treturn b.action.Count(ctx, b.wheres...)")
 	w.line("}")
+}
 
+func emitMutationBuilders(w *codeWriter, mm *modelMeta) {
+	name := mm.model.Name
 	// UpdateBuilder
 	w.str("\n// ")
 	w.str(name)
@@ -3960,7 +4072,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("DeleteBuilder) DoMany(ctx context.Context) (int64, error) {")
 	w.line("\treturn b.action.DeleteMany(ctx, b.wheres...)")
 	w.line("}")
+}
 
+func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes bool) {
+	name := mm.model.Name
 	// FindMany & findMany
 	w.str("\n// FindMany retrieves multiple ")
 	w.str(name)
@@ -4035,13 +4150,15 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\t\t}")
 	w.line("\t}")
 	w.line("\tappendLimitOffset(&qb, a.client.dialect, take, hasTake, skip, hasSkip)")
-	w.line("\tif lock != 0 {")
-	w.line("\t\tclause, err := a.client.lockClause(lock, includes)")
-	w.line("\t\tif err != nil {")
-	w.line("\t\t\treturn \"\", nil, err")
-	w.line("\t\t}")
-	w.line("\t\tqb.WriteString(clause)")
-	w.line("\t}")
+	if p.Locking {
+		w.line("\tif lock != 0 {")
+		w.line("\t\tclause, err := a.client.lockClause(lock, includes)")
+		w.line("\t\tif err != nil {")
+		w.line("\t\t\treturn \"\", nil, err")
+		w.line("\t\t}")
+		w.line("\t\tqb.WriteString(clause)")
+		w.line("\t}")
+	}
 	w.line("\treturn qb.String(), args, nil")
 	w.line("}")
 
@@ -4100,13 +4217,19 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(".FindMany: %w\", a.client.dbError(err))")
 	w.line("\t}")
-	w.line("\tif len(includes) > 0 && len(results) > 0 {")
-	w.line("\t\tif err := a.loadIncludes(ctx, results, includes); err != nil {")
-	w.str("\t\t\treturn nil, fmt.Errorf(\"")
-	w.str(name)
-	w.line(".FindMany include: %w\", err)")
-	w.line("\t\t}")
-	w.line("\t}")
+	if hasIncludes {
+		w.line("\tif len(includes) > 0 && len(results) > 0 {")
+		w.line("\t\tif err := a.loadIncludes(ctx, results, includes); err != nil {")
+		w.str("\t\t\treturn nil, fmt.Errorf(\"")
+		w.str(name)
+		w.line(".FindMany include: %w\", err)")
+		w.line("\t\t}")
+		w.line("\t}")
+	} else if p.Relations {
+		w.line("\tif len(includes) > 0 && len(results) > 0 {")
+		w.line("\t\treturn nil, fmt.Errorf(\"" + name + ".FindMany include: %w\", fmt.Errorf(\"unsupported include relation %q on " + name + "\", includes[0].Relation))")
+		w.line("\t}")
+	}
 	w.line("\treturn results, nil")
 	w.line("}")
 
@@ -4164,18 +4287,20 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str("IncludeClause, skip int, hasSkip bool, lock rowLock) (*model.")
 	w.str(name)
 	w.line(", error) {")
-	w.line("\tif len(includes) > 0 {")
-	w.line("\t\tresults, err := a.findMany(ctx, wheres, orderBys, includes, 1, true, skip, hasSkip, lock)")
-	w.line("\t\tif err != nil {")
-	w.line("\t\t\treturn nil, err")
-	w.line("\t\t}")
-	w.line("\t\tif len(results) == 0 {")
-	w.str("\t\t\treturn nil, fmt.Errorf(\"")
-	w.str(name)
-	w.line(".FindFirst: %w\", a.client.dbError(sql.ErrNoRows))")
-	w.line("\t\t}")
-	w.line("\t\treturn &results[0], nil")
-	w.line("\t}")
+	if p.Relations {
+		w.line("\tif len(includes) > 0 {")
+		w.line("\t\tresults, err := a.findMany(ctx, wheres, orderBys, includes, 1, true, skip, hasSkip, lock)")
+		w.line("\t\tif err != nil {")
+		w.line("\t\t\treturn nil, err")
+		w.line("\t\t}")
+		w.line("\t\tif len(results) == 0 {")
+		w.str("\t\t\treturn nil, fmt.Errorf(\"")
+		w.str(name)
+		w.line(".FindFirst: %w\", a.client.dbError(sql.ErrNoRows))")
+		w.line("\t\t}")
+		w.line("\t\treturn &results[0], nil")
+		w.line("\t}")
+	}
 	w.line("\tq, args, err := a.buildSelect(wheres, orderBys, 1, true, skip, hasSkip, lock, len(includes))")
 	w.line("\tif err != nil {")
 	w.str("\t\treturn nil, fmt.Errorf(\"")
@@ -4186,7 +4311,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(".FindFirst\", q, args)")
 	w.line("}")
+}
 
+func emitIncludes(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
+	name := mm.model.Name
 	// loadIncludes
 	w.str("\nfunc (a ")
 	w.str(name)
@@ -4330,7 +4458,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\t}")
 	w.line("\treturn nil")
 	w.line("}")
+}
 
+func emitModelLookups(w *codeWriter, mm *modelMeta) {
+	name := mm.model.Name
 	// FindFirst
 	w.str("\n// FindFirst retrieves the first matching ")
 	w.str(name)
@@ -4392,7 +4523,11 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(".FindUnique\", qb.String(), args)")
 	w.line("}")
+}
 
+func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuoteFn string) {
+	name := mm.model.Name
+	hasLists := len(mm.listFields) > 0
 	// CreateOne
 	w.str("\n// CreateOne creates a single ")
 	w.str(name)
@@ -4487,17 +4622,19 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\treturn nil, nil")
 	w.line("}")
 
-	// CreateMany
-	w.str("\n// CreateMany creates multiple ")
-	w.str(name)
-	w.line(" records.")
-	w.str("func (a ")
-	w.str(name)
-	w.str("Actions) CreateMany(ctx context.Context, data []query.")
-	w.str(name)
-	w.line("CreateInput) (int64, error) {")
-	w.line("\treturn a.BulkCreate(data).Do(ctx)")
-	w.line("}")
+	if p.Bulk {
+		// CreateMany
+		w.str("\n// CreateMany creates multiple ")
+		w.str(name)
+		w.line(" records.")
+		w.str("func (a ")
+		w.str(name)
+		w.str("Actions) CreateMany(ctx context.Context, data []query.")
+		w.str(name)
+		w.line("CreateInput) (int64, error) {")
+		w.line("\treturn a.BulkCreate(data).Do(ctx)")
+		w.line("}")
+	}
 
 	// UpdateOne
 	w.str("\n// UpdateOne updates at most one ")
@@ -4601,7 +4738,11 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(".UpdateMany\", qb.String(), args)")
 	w.line("}")
+}
 
+func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) {
+	name := mm.model.Name
+	hasLists := len(mm.listFields) > 0
 	// UpsertOne
 	w.str("\n// UpsertOne creates or updates a single ")
 	w.str(name)
@@ -4781,7 +4922,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.line("\t}")
 	w.line("\treturn a.FindUnique(ctx, where)")
 	w.line("}")
+}
 
+func emitDeleteAndCount(w *codeWriter, mm *modelMeta) {
+	name := mm.model.Name
 	// DeleteOne
 	w.str("\n// DeleteOne deletes at most one ")
 	w.str(name)
@@ -4870,31 +5014,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(".Count\", qb.String(), args)")
 	w.line("}")
+}
 
-	w.str("\nfunc append")
-	w.str(name)
-	w.str("Aggs(qb *strings.Builder, c *Client, opts []query.")
-	w.str(name)
-	w.line("AggregateOption) ([]string, []string, error) {")
-	w.line("\tfns := make([]string, len(opts))")
-	w.line("\taggFields := make([]string, len(opts))")
-	w.line("\tfor i, opt := range opts {")
-	w.line("\t\tfn, err := validAggregateFn(opt.Fn)")
-	w.line("\t\tif err != nil {")
-	w.line("\t\t\treturn nil, nil, err")
-	w.line("\t\t}")
-	w.str("\t\tfield, err := quote")
-	w.str(name)
-	w.line("Field(c, opt.Field)")
-	w.line("\t\tif err != nil {")
-	w.line("\t\t\treturn nil, nil, err")
-	w.line("\t\t}")
-	w.line("\t\tfns[i], aggFields[i] = fn, opt.Field")
-	w.line("\t\tappendAggExpr(qb, fn, field)")
-	w.line("\t}")
-	w.line("\treturn fns, aggFields, nil")
-	w.line("}")
-
+func emitAggregate(w *codeWriter, mm *modelMeta) {
+	name := mm.model.Name
 	// Aggregate & AggregateWhere
 	w.str("\n// Aggregate computes aggregate values over all ")
 	w.str(name)
@@ -4923,10 +5046,9 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line("AggregateResult, error) {")
 	w.line("\tvar qb strings.Builder")
+	w.line("\tqb.Grow(32)")
 	w.line("\tqb.WriteString(\"SELECT COUNT(*)\")")
-	w.str("\tfns, aggFields, err := append")
-	w.str(name)
-	w.line("Aggs(&qb, a.client, opts)")
+	w.line("\tfns, aggFields, err := appendAggregates(&qb, a.client, opts, quote" + name + "Field)")
 	w.line("\tif err != nil {")
 	w.line("\t\treturn nil, err")
 	w.line("\t}")
@@ -4952,7 +5074,10 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line("AggregateResult{Count: count, Avg: avg, Sum: sum, Min: minVals, Max: maxVals}, nil")
 	w.line("}")
+}
 
+func emitGroupBy(w *codeWriter, mm *modelMeta) {
+	name := mm.model.Name
 	// GroupBy & GroupByWhere
 	w.str("\n// GroupBy performs a GROUP BY query over all ")
 	w.str(name)
@@ -4980,29 +5105,12 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str("AggregateOption) ([]query.")
 	w.str(name)
 	w.line("GroupByResult, error) {")
-	w.line("\tgroupFields := make([]string, len(fields))")
 	w.line("\tvar qb strings.Builder")
-	w.line("\tqb.WriteString(\"SELECT \")")
-	w.line("\tfor i, field := range fields {")
-	w.str("\t\tquoted, err := quote")
-	w.str(name)
-	w.line("Field(a.client, field)")
-	w.line("\t\tif err != nil {")
-	w.line("\t\t\treturn nil, err")
-	w.line("\t\t}")
-	w.line("\t\tgroupFields[i] = quoted")
-	w.line("\t\tif i > 0 {")
-	w.line("\t\t\tqb.WriteString(\", \")")
-	w.line("\t\t}")
-	w.line("\t\tqb.WriteString(quoted)")
+	w.line("\tgroupFields, err := appendGroupFields(&qb, a.client, fields, quote" + name + "Field)")
+	w.line("\tif err != nil {")
+	w.line("\t\treturn nil, err")
 	w.line("\t}")
-	w.line("\tif len(fields) > 0 {")
-	w.line("\t\tqb.WriteString(\", \")")
-	w.line("\t}")
-	w.line("\tqb.WriteString(\"COUNT(*)\")")
-	w.str("\tfns, aggFields, err := append")
-	w.str(name)
-	w.line("Aggs(&qb, a.client, opts)")
+	w.line("\tfns, aggFields, err := appendAggregates(&qb, a.client, opts, quote" + name + "Field)")
 	w.line("\tif err != nil {")
 	w.line("\t\treturn nil, err")
 	w.line("\t}")
@@ -5018,7 +5126,7 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec) {
 	w.str(name)
 	w.line(".GroupBy: %w\", err)")
 	w.line("\t}")
-	w.line("\twritePair(&qb, \" GROUP BY \", strings.Join(groupFields, \", \"))")
+	w.line("\twritePair(&qb, \" GROUP BY \", groupFields)")
 	w.str("\tresults := []query.")
 	w.str(name)
 	w.line("GroupByResult{}")

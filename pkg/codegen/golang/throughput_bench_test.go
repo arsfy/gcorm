@@ -103,7 +103,12 @@ func (benchConn) Close() error                        { return nil }
 func (benchConn) Begin() (driver.Tx, error)           { return nil, nil }
 
 func (c benchConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
-	if c.mode == "100" {
+	switch c.mode {
+	case "aggregate":
+		return &benchRows{cols: []string{"count", "sum", "max"}, rows: [][]driver.Value{{int64(2), float64(12), int64(9)}}}, nil
+	case "group":
+		return &benchRows{cols: []string{"email", "score", "count", "sum"}, rows: [][]driver.Value{{"a", int64(2), int64(3), float64(6)}}}, nil
+	case "100":
 		return &benchRows{cols: accountCols, rows: accountRows100}, nil
 	}
 	return &benchRows{cols: accountCols, rows: accountRow1}, nil
@@ -147,6 +152,47 @@ func openBenchClient(b *testing.B, mode, dialect string) *client.Client {
 	}
 	b.Cleanup(func() { _ = db.Close() })
 	return client.New(db, client.WithDialect(dialect))
+}
+
+var fieldWhere query.AccountWhereClause
+var fieldSet query.AccountSetClause
+
+func BenchmarkGeneratedFieldEquals(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		fieldWhere = query.Account.Email.Equals("a")
+	}
+}
+
+func BenchmarkGeneratedFieldSet(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		fieldSet = query.Account.Email.Set("a")
+	}
+}
+
+func BenchmarkGeneratedAggregate(b *testing.B) {
+	c := openBenchClient(b, "aggregate", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		row, err := c.Account.Aggregate(ctx, query.AccountAggregateOption{Fn: "SUM", Field: "score"}, query.AccountAggregateOption{Fn: "MAX", Field: "score"})
+		if err != nil || row.Count != 2 || *row.Sum["score"] != 12 {
+			b.Fatal(row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedGroupBy(b *testing.B) {
+	c := openBenchClient(b, "group", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := c.Account.GroupBy(ctx, []string{"email", "score"}, query.AccountAggregateOption{Fn: "SUM", Field: "score"})
+		if err != nil || len(rows) != 1 || rows[0].Count != 3 || *rows[0].Sum["score"] != 6 {
+			b.Fatal(rows, err)
+		}
+	}
 }
 
 func BenchmarkGeneratedFindMany100Rows(b *testing.B) {

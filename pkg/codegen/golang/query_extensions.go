@@ -10,10 +10,14 @@ func inValues[T any](values []T) []any {
 	}
 	return out
 }
+`
 
+const excludedType = `
 // ExcludedColumn marks a SetExcluded assignment, never an arbitrary SQL fragment.
 type ExcludedColumn string
+`
 
+const lockTypes = `
 // LockPolicy controls what ForUpdate does when a matching row is locked.
 type LockPolicy uint8
 
@@ -24,9 +28,11 @@ const (
 `
 
 // Shared by the direct emitter and the template fallback.
-const queryExtensions = `
+const rowLockType = `
 type rowLock uint8
+`
 
+const lockExtensions = `
 const (
 	lockWait rowLock = iota + 1
 	lockNoWait
@@ -67,7 +73,9 @@ func (c *Client) lockClause(lock rowLock, includes int) (string, error) {
 	}
 	return "", fmt.Errorf("invalid or repeated ForUpdate policy")
 }
+`
 
+const rawScanMethod = `
 // RawScan lets scan consume the result directly on this client's executor.
 // Rows are closed when scan returns. Do not retain them after the callback.
 func (c *Client) RawScan(ctx context.Context, statement string, scan func(*sql.Rows) error, args ...any) (err error) {
@@ -88,7 +96,9 @@ func (c *Client) RawScan(ctx context.Context, statement string, scan func(*sql.R
 	}
 	return c.dbError(rows.Err())
 }
+`
 
+const predicateExtensions = `
 // All generated predicates have the same layout but retain distinct model types.
 type predicateData struct {
 	Field    string
@@ -162,6 +172,22 @@ func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, a
 		field = "gco_target." + field
 	}
 	return c.appendLeafCondition(b, field, w.Field, w.Operator, w.Value, encode, argIdx, args)
+}
+`
+
+const upsertExtensions = `
+func appendExcluded(b *strings.Builder, c *Client, col query.ExcludedColumn, allowed bool, quote func(*Client, string) (string, error)) error {
+	if !allowed {
+		return fmt.Errorf("SetExcluded requires PostgreSQL or SQLite UpsertOneIf")
+	}
+	field, err := quote(c, string(col))
+	if err != nil {
+		return err
+	}
+	b.WriteString(field)
+	b.WriteString(" = EXCLUDED.")
+	b.WriteString(field)
+	return nil
 }
 
 func conflictColumns[W predicateType](c *Client, clause W, quote func(*Client, string) (string, error)) ([]string, error) {
@@ -294,3 +320,5 @@ func upsertGuard[W predicateType, S setType](c *Client, condition W, create int,
 	return b.String(), args, nil
 }
 `
+
+const queryExtensions = rowLockType + lockExtensions + rawScanMethod + predicateExtensions + upsertExtensions

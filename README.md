@@ -100,6 +100,39 @@ Generate the Go client:
 gco generate --schema schema
 ```
 
+By default, `gco generate` emits all APIs in the standard layout. To reduce
+generated code size, select only the features you need in the `generator` block
+and regenerate:
+
+```gcorm
+generator client {
+  provider    = "gco-go"
+  output      = "./gen"
+  features    = ["crud", "bulk", "relations", "upsert", "locking", "raw"]
+  splitClient = true
+}
+```
+
+| Feature | Generated operations |
+| --- | --- |
+| `crud` *(required in an explicit list)* | Typed queries, single- and multi-row updates/deletes, `Create`, `Count`, and transactions |
+| `bulk` | `BulkCreate` and `CreateMany` |
+| `relations` | `Fetch` and `Include` |
+| `upsert` | `UpsertOne`, `UpsertOneIf`, and excluded-column helpers |
+| `locking` | `ForUpdate`, `NoWait`, and `SkipLocked` |
+| `raw` | `Raw`, `RawScan`, `RawRows`, and `RawExec` |
+| `aggregate` | `Aggregate` and `AggregateWhere` |
+| `groupBy` | `GroupBy` and `GroupByWhere` (including aggregate options) |
+
+- **`features`:** an explicit list omits unlisted operations (use
+  `features = ["crud"]` for a minimal client). Feature selection applies at
+  generation time; runtime dialect overrides and database-specific limits still
+  apply.
+- **`splitClient`:** independent option defaulting to `false`. Setting it to
+  `true` writes each model's actions to a separate `client/<model>_actions.go`
+  file in the same package, and `gco generate` removes stale generated files on
+  regeneration.
+
 Use the generated packages:
 
 ```go
@@ -347,7 +380,16 @@ Run generated-client runtime benchmarks:
 
 ```sh
 GCO_RUN_GENERATED_BENCH=1 go test -v ./pkg/codegen/golang \
-  -run TestGeneratedClientBulkCreateAndRawRuntime -count=1
+  -run '^TestGeneratedClientThroughputBenchmarks$' -count=1
+```
+
+Check generated source size budgets and benchmark generated-client builds
+(keeps the standard-library cache warm and reports generated source bytes and
+linked binary size; run on an idle machine for comparisons):
+
+```sh
+go test ./pkg/codegen/golang -v -run '^TestCodegen(BloatThreshold|SizeBudgets)$'
+GCO_RUN_BUILD_BENCH=1 go test ./pkg/codegen/golang -run '^$' -bench '^BenchmarkGeneratedBuild$' -benchtime=1x -count=3
 ```
 
 ## Release Builds

@@ -204,11 +204,46 @@ func (r *resolver) resolveDatasource(d *ast.DatasourceDecl) *ir.Datasource {
 // Generator
 // ---------------------------------------------------------------------------
 
+func (r *resolver) generatorFeatures(entry ast.ConfigEntry) *ir.GeneratorFeatures {
+	var f ir.GeneratorFeatures
+	arr, ok := entry.Value.(ast.ArrayLiteral)
+	if !ok {
+		r.addError("generator features must be an array of strings", entry.Span.Start)
+		return &f
+	}
+	var crud bool
+	flags := map[string]*bool{
+		"crud": &crud, "bulk": &f.Bulk, "relations": &f.Relations, "upsert": &f.Upsert,
+		"locking": &f.Locking, "raw": &f.Raw, "aggregate": &f.Aggregate, "groupBy": &f.GroupBy,
+	}
+	for _, item := range arr.Elements {
+		s, ok := item.(ast.StringLiteral)
+		if !ok {
+			r.addError("generator features must be strings", entry.Span.Start)
+			continue
+		}
+		flag := flags[s.Value]
+		switch {
+		case flag == nil:
+			r.addError(fmt.Sprintf("unknown generator feature %q", s.Value), entry.Span.Start)
+		case *flag:
+			r.addError(fmt.Sprintf("duplicate generator feature %q", s.Value), entry.Span.Start)
+		default:
+			*flag = true
+		}
+	}
+	if !crud {
+		r.addError("generator features must include \"crud\"", entry.Span.Start)
+	}
+	return &f
+}
+
 func (r *resolver) resolveGenerator(g *ast.GeneratorDecl) *ir.Generator {
 	gen := &ir.Generator{
 		Name: g.Name,
 		Span: g.Span,
 	}
+	var splitSet bool
 	for _, entry := range g.Entries {
 		switch entry.Key {
 		case "provider":
@@ -217,6 +252,23 @@ func (r *resolver) resolveGenerator(g *ast.GeneratorDecl) *ir.Generator {
 			gen.Output = exprToString(entry.Value)
 		case "package":
 			gen.Package = exprToString(entry.Value)
+		case "features":
+			if gen.Features != nil {
+				r.addError("duplicate generator features", entry.Span.Start)
+				continue
+			}
+			gen.Features = r.generatorFeatures(entry)
+		case "splitClient":
+			if splitSet {
+				r.addError("duplicate generator splitClient", entry.Span.Start)
+				continue
+			}
+			splitSet = true
+			v, ok := entry.Value.(ast.BooleanLiteral)
+			if !ok {
+				r.addError("splitClient must be a boolean", entry.Span.Start)
+			}
+			gen.SplitClient = v.Value
 		case "emitRuntime":
 			gen.EmitRuntime = exprToBool(entry.Value)
 		}

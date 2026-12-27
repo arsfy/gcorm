@@ -35,7 +35,15 @@ type Generator struct {
 	Output      string
 	Package     string
 	EmitRuntime bool
+	Features    *GeneratorFeatures `json:",omitempty"` // nil keeps the complete client
+	SplitClient bool               `json:",omitempty"`
 	Span        ast.Span
+}
+
+// GeneratorFeatures selects optional generated APIs. CRUD and transactions
+// are always present. An explicit zero value selects only the core.
+type GeneratorFeatures struct {
+	Bulk, Relations, Upsert, Locking, Raw, Aggregate, GroupBy bool
 }
 
 // Model holds the resolved definition of a data model.

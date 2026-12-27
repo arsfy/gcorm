@@ -432,3 +432,47 @@ func TestBuilderConflictLoad(t *testing.T) {
 		t.Logf("conflicts=%d ops=%d ops/s=%.0f p95=%s p99=%s", pct, size, float64(size)/elapsed.Seconds(), latency[95*size/100-1], latency[99*size/100-1])
 	}
 }
+
+// Exercise both paths that share aggregate validation and column metadata.
+// The two projections deliberately group equal amounts from different tenants.
+func TestBuilderAggregateProjection(t *testing.T) {
+	_, c := openLedger(t)
+	ctx := t.Context()
+	f := query.Ledger0
+	data := []query.Ledger0CreateInput{
+		{Id: 1, Tenant: 1, Code: "a", Amount: 7},
+		{Id: 2, Tenant: 1, Code: "b", Amount: 7},
+		{Id: 3, Tenant: 2, Code: "a", Amount: 7},
+		{Id: 4, Tenant: 1, Code: "c", Amount: 9},
+		{Id: 5, Tenant: 2, Code: "b", Amount: -5},
+	}
+	if n, err := c.Ledger0.CreateMany(ctx, data); err != nil || n != int64(len(data)) {
+		t.Fatal(n, err)
+	}
+	opts := []query.Ledger0AggregateOption{
+		{Fn: "sum", Field: "amount"}, {Fn: "AVG", Field: "amount"}, {Fn: "MAX", Field: "id"},
+	}
+	filter := []query.Ledger0WhereClause{f.Amount.Gt(0)}
+	agg, err := c.Ledger0.AggregateWhere(ctx, filter, opts...)
+	if err != nil || agg == nil || agg.Count != 4 || agg.Sum["amount"] == nil || *agg.Sum["amount"] != 30 ||
+		agg.Avg["amount"] == nil || *agg.Avg["amount"] != 7.5 || fmt.Sprint(agg.Max["id"]) != "4" {
+		t.Fatalf("aggregate: %+v, %v", agg, err)
+	}
+	groups, err := c.Ledger0.GroupByWhere(ctx, []string{"tenant", "amount"}, filter, opts...)
+	if err != nil || len(groups) != 3 {
+		t.Fatal(groups, err)
+	}
+	want := map[string]int64{"1/7": 2, "2/7": 1, "1/9": 1}
+	for _, group := range groups {
+		key := fmt.Sprint(group.Group["tenant"], "/", group.Group["amount"])
+		avg, sum := group.Avg["amount"], group.Sum["amount"]
+		if want[key] != group.Count || group.Count == 0 || avg == nil || sum == nil || fmt.Sprint(*avg) != fmt.Sprint(group.Group["amount"]) || *sum != *avg*float64(group.Count) {
+			t.Fatalf("group %s: %+v", key, group)
+		}
+		delete(want, key)
+	}
+	empty, err := c.Ledger0.AggregateWhere(ctx, []query.Ledger0WhereClause{f.Id.Equals(-1)}, opts...)
+	if err != nil || empty == nil || empty.Count != 0 || empty.Sum["amount"] != nil || empty.Avg["amount"] != nil || empty.Max["id"] != nil {
+		t.Fatal(empty, err)
+	}
+}

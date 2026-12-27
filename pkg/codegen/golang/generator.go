@@ -97,7 +97,12 @@ func (g *Generator) Generate() ([]*GeneratedFile, error) {
 		metas[i] = buildModelMeta(m)
 	}
 
-	files := make([]*GeneratedFile, 0, len(sortedModels)+3)
+	plan := planGeneration(g.schema, metas)
+	capacity := len(sortedModels) + 3
+	if plan.split {
+		capacity += len(sortedModels)
+	}
+	files := make([]*GeneratedFile, 0, capacity)
 
 	// Generate model types.
 	modelFiles, err := g.generateModels(sortedModels, metas)
@@ -107,18 +112,27 @@ func (g *Generator) Generate() ([]*GeneratedFile, error) {
 	files = append(files, modelFiles...)
 
 	// Generate query builders.
-	queryFiles, err := g.generateQueries(sortedModels, metas, baseImport)
+	queryFiles, err := g.generateQueries(sortedModels, metas, baseImport, plan)
 	if err != nil {
 		return nil, fmt.Errorf("generate queries: %w", err)
 	}
 	files = append(files, queryFiles...)
 
 	// Generate client entry point.
-	clientFile, err := g.generateClient(sortedModels, metas, baseImport)
+	var includes map[string][]includeSpec
+	if plan.Relations {
+		includes = buildModelIncludes(g.schema)
+	}
+	clientFile, err := g.generateClient(sortedModels, metas, baseImport, plan, includes)
 	if err != nil {
 		return nil, fmt.Errorf("generate client: %w", err)
 	}
 	files = append(files, clientFile)
+	if plan.split {
+		for _, mm := range metas {
+			files = append(files, plan.actionFile(mm, includes[mm.model.Name], baseImport))
+		}
+	}
 
 	return files, nil
 }
@@ -190,16 +204,17 @@ func (g *Generator) generateModels(models []*ir.Model, metas []*modelMeta) ([]*G
 }
 
 // generateQueries produces query builder files per model.
-func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, baseImport string) ([]*GeneratedFile, error) {
+func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, baseImport string, plan generationPlan) ([]*GeneratedFile, error) {
 	files := make([]*GeneratedFile, 0, len(models))
 	modelImport := baseImport + "/model"
-	useFast := queryTmpl == defaultQueryTmplSrc
+	// The legacy templates only implement the default, single-file profile.
+	useFast := plan.configured || plan.split || queryTmpl == defaultQueryTmplSrc
 
 	for i, model := range models {
 		var content []byte
 		var err error
 		if useFast {
-			content = emitQuery(metas[i], modelImport)
+			content = emitQuery(metas[i], modelImport, plan)
 		} else {
 			content, err = g.renderTemplate("query_"+model.Name, queryTmpl, map[string]any{
 				"Package":     g.pkg,
@@ -215,6 +230,12 @@ func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, base
 		}
 		if i == 0 {
 			content = append(content, sharedQueryTypes...)
+			if plan.Upsert {
+				content = append(content, excludedType...)
+			}
+			if plan.Locking {
+				content = append(content, lockTypes...)
+			}
 		}
 		files = append(files, &GeneratedFile{
 			Path:    filepath.Join("query", strings.ToLower(model.Name)+".go"),
@@ -297,16 +318,16 @@ func validateSchemaNames(s *ir.Schema) error {
 }
 
 // generateClient produces the main client entry point.
-func (g *Generator) generateClient(models []*ir.Model, metas []*modelMeta, baseImport string) (*GeneratedFile, error) {
+func (g *Generator) generateClient(models []*ir.Model, metas []*modelMeta, baseImport string, plan generationPlan, includes map[string][]includeSpec) (*GeneratedFile, error) {
 	var content []byte
 	var err error
-	if clientTmpl == defaultClientTmplSrc {
-		content = emitClient(metas, buildModelIncludes(g.schema), baseImport, g.dialect)
+	if plan.configured || plan.split || clientTmpl == defaultClientTmplSrc {
+		content = emitClient(metas, includes, baseImport, g.dialect, plan)
 	} else {
 		content, err = g.renderTemplate("client", clientTmpl, map[string]any{
 			"Package":    g.pkg,
 			"Models":     models,
-			"Includes":   buildModelIncludes(g.schema),
+			"Includes":   includes,
 			"BaseImport": baseImport,
 			"Dialect":    g.dialect,
 		})

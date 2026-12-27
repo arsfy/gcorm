@@ -426,3 +426,38 @@ func TestRunConfigRelativeSchemaRoots(t *testing.T) {
 		t.Fatalf("generated packages do not compile: %v\n%s", err, out)
 	}
 }
+
+func TestRunSwitchClientProfile(t *testing.T) {
+	dir := t.TempDir()
+	writeGoMod(t, dir)
+	chdir(t, dir)
+	schema := strings.Replace(validSchema, "generator go {", `generator go {
+  splitClient = true
+  features = ["crud"]`, 1)
+	schemaDir := writeSchema(t, dir, schema)
+	run := func() map[string]string {
+		t.Helper()
+		if err := Run([]string{"--schema", schemaDir}); err != nil {
+			t.Fatal(err)
+		}
+		return collectFiles(t, filepath.Join(dir, "testout"))
+	}
+	files := run()
+	actions := filepath.Join("client", "user_actions.go")
+	if !strings.Contains(files[actions], "func (a UserActions) Count(") || strings.Contains(files[actions], "BulkCreate(") {
+		t.Fatal("unexpected core action set")
+	}
+	if strings.Contains(files["GUIDE.md"], "## Bulk Inserts") || strings.Contains(files["GUIDE.md"], "## Raw SQL") {
+		t.Fatal("guide advertises omitted features")
+	}
+	if err := os.WriteFile(filepath.Join(schemaDir, "main.gcorm"), []byte(validSchema), 0644); err != nil {
+		t.Fatal(err)
+	}
+	files = run()
+	if _, ok := files[actions]; ok {
+		t.Fatal("stale actions file")
+	}
+	if !strings.Contains(files[filepath.Join("client", "client.go")], "BulkCreate(") || !strings.Contains(files["GUIDE.md"], "## Raw SQL") {
+		t.Fatal("default client not restored")
+	}
+}

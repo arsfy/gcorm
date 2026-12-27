@@ -680,6 +680,37 @@ func TestAggregateAndGroupByWhere(t *testing.T) {
 	}
 }
 
+func TestAggregateProjectionAndValidation(t *testing.T) {
+	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
+		c := openFeatureClient(t, dialect)
+		for _, bad := range []query.AccountAggregateOption{{Fn: "AVG", Field: "unknown"}, {Fn: "UNKNOWN", Field: "id"}} {
+			if _, err := c.Account.Aggregate(t.Context(), bad); err == nil {
+				t.Fatalf("%s: accepted %#v", dialect, bad)
+			}
+			if _, err := c.Account.GroupBy(t.Context(), []string{"tenant"}, bad); err == nil {
+				t.Fatalf("%s: group accepted %#v", dialect, bad)
+			}
+		}
+		if _, err := c.Account.GroupBy(t.Context(), []string{"tenant", "unknown"}); err == nil || len(captured()) != 0 {
+			t.Fatalf("%s: invalid projection reached database: %#v, %v", dialect, captured(), err)
+		}
+		// Force the builder to grow after quoting several mapped fields.
+		fields := []string{"tenant", "created_at", "email"}
+		_, _ = c.Account.GroupBy(t.Context(), fields,
+			query.AccountAggregateOption{Fn: "min", Field: "created_at"},
+			query.AccountAggregateOption{Fn: "MAX", Field: "id"})
+		got := captured()
+		projection := "\"tenant\", \"created_at\", \"email\""
+		if dialect == "mysql" {
+			projection = strings.ReplaceAll(projection, "\"", "\x60")
+		}
+		if len(got) != 1 || !strings.HasPrefix(got[0].query, "SELECT "+projection+", COUNT(*), MIN(") ||
+			!strings.HasSuffix(got[0].query, " GROUP BY "+projection) {
+			t.Fatalf("%s: unexpected projection: %#v", dialect, got)
+		}
+	}
+}
+
 func TestNestedTxUsesSavepoints(t *testing.T) {
 	ctx := context.Background()
 	c := openFeatureClient(t, "postgresql")
