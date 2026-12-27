@@ -34,8 +34,11 @@ func newIndexNormalizer(schema *ir.Schema, model *ir.Model) indexNormalizer {
 		return n
 	}
 	gen := DDLGenerator{Dialect: "postgresql", Schema: schema}
-	n.columnTypes = make(map[string]string)
-	for _, f := range model.ScalarFields() {
+	n.columnTypes = make(map[string]string, len(model.Fields))
+	for _, f := range model.Fields {
+		if f.Type == ir.FieldKindRelation {
+			continue
+		}
 		n.columnTypes[columnName(f)] = canonicalPostgresTypeName(gen.columnSQLType(f))
 	}
 	return n

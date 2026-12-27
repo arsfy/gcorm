@@ -332,11 +332,13 @@ func TestPushSQLitePartialUniqueRebuild(t *testing.T) {
  id Int @id
  label String
  done Boolean
- @@unique([label], name:"one_open", where:"done=0")
+ %s
  %s
  }`
+	// Create partial unique, then rebuild table while preserving it.
+	partial := `@@unique([label], name:"one_open", where:"done=0")`
 	for i, extra := range []string{"note String?", ""} {
-		schema := fmt.Sprintf(body, extra)
+		schema := fmt.Sprintf(body, partial, extra)
 		pushTriggerSchema(t, db, dsn, schema, i > 0)
 		requireTriggerNoop(t, db, dsn, schema)
 		if i == 0 {
@@ -345,5 +347,20 @@ func TestPushSQLitePartialUniqueRebuild(t *testing.T) {
 		if _, err := db.Exec("INSERT INTO Item(id,label,done) VALUES (4,'a',0)"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
 			t.Fatalf("expected unique violation: %v", err)
 		}
+	}
+	// Editing the predicate rebuilds the partial unique index.
+	edited := fmt.Sprintf(body, `@@unique([label], name:"one_open", where:"done=0 AND id > 0")`, "")
+	pushTriggerSchema(t, db, dsn, edited, true)
+	requireTriggerNoop(t, db, dsn, edited)
+	if _, err := db.Exec("INSERT INTO Item(id,label,done) VALUES (4,'a',0)"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("expected unique violation after predicate edit: %v", err)
+	}
+	// Removing where converts the partial unique index into a full unique constraint.
+	execTriggerSQL(t, db, "DELETE FROM Item WHERE id IN (1, 2)")
+	full := fmt.Sprintf(body, `@@unique([label], name:"one_open")`, "")
+	pushTriggerSchema(t, db, dsn, full, true)
+	requireTriggerNoop(t, db, dsn, full)
+	if _, err := db.Exec("INSERT INTO Item(id,label,done) VALUES (5,'a',1)"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("expected full unique violation after removing where: %v", err)
 	}
 }

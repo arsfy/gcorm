@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
@@ -96,28 +97,53 @@ func probeChecks(ctx context.Context, tx *sql.Tx, table string, live map[string]
 			err = e
 		}
 	}()
-	probe, err := createProbeTable(ctx, tx, table)
-	if err != nil {
-		return err
-	}
+	probe := newProbeTableName()
 	ref := "pg_temp." + quotePostgresIdent(probe)
+	// Fast path: create the temporary table with all candidate CHECKs in one
+	// round trip. Fall back to per-constraint savepoints only if a candidate
+	// fails (for example, referencing a column not added yet).
+	var b strings.Builder
+	b.WriteString("CREATE TEMP TABLE ")
+	b.WriteString(quotePostgresIdent(probe))
+	b.WriteString(" (LIKE ")
+	b.WriteString(table)
 	for name, expr := range target {
-		if _, err := tx.ExecContext(ctx, "SAVEPOINT gco_check_one"); err != nil {
+		fmt.Fprintf(&b, ", CONSTRAINT %s CHECK (%s)", quotePostgresIdent(name), expr)
+	}
+	b.WriteByte(')')
+	if _, batchErr := tx.ExecContext(ctx, b.String()); batchErr != nil {
+		if probeAccessError(batchErr) {
+			return fmt.Errorf("create temporary probe table for %s: %w", table, batchErr)
+		}
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_check_probe"); err != nil {
 			return err
 		}
-		// A changed check may need a new column. Keep that change for review
-		// without losing the deparsed definitions of its siblings.
-		stmt := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s)", ref, quotePostgresIdent(name), expr)
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			if probeAccessError(err) {
-				return fmt.Errorf("probe CHECK %s on %s: %w", name, table, err)
-			}
-			if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_check_one"); err != nil {
+		probe, err = createProbeTable(ctx, tx, table)
+		if err != nil {
+			return err
+		}
+		if len(target) == 1 {
+			return nil
+		}
+		ref = "pg_temp." + quotePostgresIdent(probe)
+		for name, expr := range target {
+			if _, err := tx.ExecContext(ctx, "SAVEPOINT gco_check_one"); err != nil {
 				return err
 			}
-		}
-		if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT gco_check_one"); err != nil {
-			return err
+			// A changed check may need a new column. Keep that change for review
+			// without losing the deparsed definitions of its siblings.
+			stmt := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s)", ref, quotePostgresIdent(name), expr)
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				if probeAccessError(err) {
+					return fmt.Errorf("probe CHECK %s on %s: %w", name, table, err)
+				}
+				if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_check_one"); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT gco_check_one"); err != nil {
+				return err
+			}
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT conname,pg_catalog.pg_get_expr(conbin,conrelid)

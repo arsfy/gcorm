@@ -52,18 +52,28 @@ func loadPostgresFunctions(ctx context.Context, db sqlRunner, c *postgresCatalog
 		return err
 	}
 	var schemas, names []string
+	seenSchemas := map[string]struct{}{}
+	seenNames := map[string]struct{}{}
+	addTarget := func(ns, name string) {
+		if _, ok := seenSchemas[ns]; !ok {
+			seenSchemas[ns] = struct{}{}
+			schemas = append(schemas, ns)
+		}
+		if _, ok := seenNames[name]; !ok {
+			seenNames[name] = struct{}{}
+			names = append(names, name)
+		}
+	}
 	wanted := map[string]*ir.Function{}
 	if target != nil {
 		for _, f := range target.Functions {
-			schemas = append(schemas, f.Schema)
-			names = append(names, f.DBName)
+			addTarget(f.Schema, f.DBName)
 			wanted[f.Key()] = f
 		}
 	}
 	for k := range c.objects {
 		if k.kind == "function" {
-			schemas = append(schemas, k.ns)
-			names = append(names, k.name)
+			addTarget(k.ns, k.name)
 		}
 	}
 	if len(names) == 0 {

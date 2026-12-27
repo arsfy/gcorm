@@ -18,10 +18,14 @@ const (
 	postgresIndexProbeOne       = "gco_push_index_probe_one"
 )
 
+func newProbeTableName() string {
+	return "gco_probe_" + strings.ToLower(rand.Text())
+}
+
 // A pooled connection can already own temporary tables. Use a fresh name
 // for each probe and surface setup errors instead of planning a rebuild.
 func createProbeTable(ctx context.Context, tx *sql.Tx, source string) (string, error) {
-	name := "gco_probe_" + strings.ToLower(rand.Text())
+	name := newProbeTableName()
 	stmt := "CREATE TEMP TABLE " + quotePostgresIdent(name) + " (LIKE " + source + ")"
 	if _, err := tx.ExecContext(ctx, stmt); err != nil {
 		return "", fmt.Errorf("create temporary probe table for %s: %w", source, err)
@@ -109,6 +113,18 @@ func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLG
 	if schemaName != "" {
 		source = quotePostgresIdent(schemaName) + "." + source
 	}
+	liveNames := make([]string, 0, len(group))
+	for _, r := range group {
+		liveNames = append(liveNames, cs.Changes[r.drop].OldValue)
+	}
+	liveDefs, err := postgresTableIndexDefinitions(ctx, tx, source, liveNames)
+	if err != nil {
+		return err
+	}
+	if len(liveDefs) == 0 {
+		return nil
+	}
+
 	// LIKE copies column names, types, and collations; an empty copy makes
 	// index creation instant regardless of the live table's size.
 	probeTable, err := createProbeTable(ctx, tx, source)
@@ -116,12 +132,9 @@ func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLG
 		return err
 	}
 
+	probedCandidates := make(map[string]postgresIndexRebuild, len(group))
 	for n, r := range group {
-		live, ok, err := postgresIndexDefinition(ctx, tx, postgresQualifiedIndexName(schemaName, cs.Changes[r.drop].OldValue))
-		if err != nil {
-			return err
-		}
-		if !ok {
+		if _, ok := liveDefs[cs.Changes[r.drop].OldValue]; !ok {
 			continue
 		}
 
@@ -139,18 +152,26 @@ func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLG
 		if probeAccessError(createErr) {
 			return fmt.Errorf("probe index on %s: %w", source, createErr)
 		}
-		var probed string
-		var probedOK bool
-		if createErr == nil {
-			probed, probedOK, err = postgresIndexDefinition(ctx, tx, "pg_temp."+quotePostgresIdent(probeName))
+		if createErr != nil {
+			if _, rbErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+postgresIndexProbeOne); rbErr != nil {
+				return fmt.Errorf("index probe: %w", rbErr)
+			}
+		} else {
+			probedCandidates[probeName] = r
 		}
-		if _, rbErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+postgresIndexProbeOne); rbErr != nil {
-			return fmt.Errorf("index probe: %w", rbErr)
+		if _, relErr := tx.ExecContext(ctx, "RELEASE SAVEPOINT "+postgresIndexProbeOne); relErr != nil {
+			return fmt.Errorf("index probe: %w", relErr)
 		}
-		if err != nil {
-			return err
-		}
-		if createErr == nil && probedOK && probed == live {
+	}
+	if len(probedCandidates) == 0 {
+		return nil
+	}
+	probedDefs, err := postgresTableIndexDefinitions(ctx, tx, "pg_temp."+quotePostgresIdent(probeTable), nil)
+	if err != nil {
+		return err
+	}
+	for probeName, r := range probedCandidates {
+		if probed, ok := probedDefs[probeName]; ok && probed == liveDefs[cs.Changes[r.drop].OldValue] {
 			equivalent[r.drop] = true
 			equivalent[r.add] = true
 		}
@@ -158,36 +179,58 @@ func probePostgresTableIndexes(ctx context.Context, tx *sql.Tx, gen migrate.DDLG
 	return nil
 }
 
-// postgresIndexDefinition returns pg_get_indexdef for an index without the
-// "CREATE ... INDEX name ON table" prefix, keeping UNIQUE, the access method,
-// columns, options, and predicate.
-func postgresIndexDefinition(ctx context.Context, tx *sql.Tx, qualifiedName string) (string, bool, error) {
-	var unique bool
-	var def string
-	err := tx.QueryRowContext(ctx, `
-SELECT ix.indisunique, pg_catalog.pg_get_indexdef(ix.indexrelid)
+// postgresTableIndexDefinitions returns pg_get_indexdef for indexes on a table
+// without the "CREATE ... INDEX name ON table" prefix, keeping UNIQUE, the
+// access method, columns, options, and predicate.
+func postgresTableIndexDefinitions(ctx context.Context, tx *sql.Tx, qualifiedTable string, names []string) (map[string]string, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if len(names) > 0 {
+		rows, err = tx.QueryContext(ctx, `
+SELECT c.relname, ix.indisunique, pg_catalog.pg_get_indexdef(ix.indexrelid)
 FROM pg_catalog.pg_index ix
-WHERE ix.indexrelid = pg_catalog.to_regclass($1)`, qualifiedName).Scan(&unique, &def)
-	if err == sql.ErrNoRows {
-		return "", false, nil
+JOIN pg_catalog.pg_class c ON c.oid = ix.indexrelid
+WHERE ix.indrelid = pg_catalog.to_regclass($1)
+  AND c.relname = ANY($2::text[])`, qualifiedTable, postgresTextArray(names))
+	} else {
+		rows, err = tx.QueryContext(ctx, `
+SELECT c.relname, ix.indisunique, pg_catalog.pg_get_indexdef(ix.indexrelid)
+FROM pg_catalog.pg_index ix
+JOIN pg_catalog.pg_class c ON c.oid = ix.indexrelid
+WHERE ix.indrelid = pg_catalog.to_regclass($1)`, qualifiedTable)
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("index probe: read %s: %w", qualifiedName, err)
+		return nil, fmt.Errorf("index probe: read %s: %w", qualifiedTable, err)
 	}
-	// A quoted table or index name may itself contain ON or USING.
-	using := -1
-	if err := pgsql.Scan(def, func(t pgsql.Token) error {
-		if using < 0 && t.Text == "USING" {
-			using = t.Start
+	defer rows.Close()
+
+	defs := make(map[string]string, len(names))
+	for rows.Next() {
+		var name, def string
+		var unique bool
+		if err := rows.Scan(&name, &unique, &def); err != nil {
+			return nil, fmt.Errorf("index probe: read %s: %w", qualifiedTable, err)
 		}
-		return nil
-	}); err != nil {
-		return "", false, fmt.Errorf("parse index %s: %w", qualifiedName, err)
+		// A quoted table or index name may itself contain ON or USING.
+		using := -1
+		if err := pgsql.Scan(def, func(t pgsql.Token) error {
+			if using < 0 && t.Text == "USING" {
+				using = t.Start
+			}
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("parse index %s.%s: %w", qualifiedTable, name, err)
+		}
+		if using >= 0 {
+			defs[name] = fmt.Sprintf("unique=%t %s", unique, def[using:])
+		}
 	}
-	if using < 0 {
-		return "", false, nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("index probe: read %s: %w", qualifiedTable, err)
 	}
-	return fmt.Sprintf("unique=%t %s", unique, def[using:]), true, nil
+	return defs, nil
 }
 
 // postgresIndexRebuildCandidates finds DropIndex/AddIndex pairs for the same
@@ -249,13 +292,6 @@ func postgresIndexProbeUnsafeTables(cs *migrate.Changeset, target *ir.Schema) ma
 		}
 	}
 	return unsafe
-}
-
-func postgresQualifiedIndexName(schemaName, name string) string {
-	if schemaName == "" {
-		return quotePostgresIdent(name)
-	}
-	return quotePostgresIdent(schemaName) + "." + quotePostgresIdent(name)
 }
 
 func quotePostgresIdent(name string) string {

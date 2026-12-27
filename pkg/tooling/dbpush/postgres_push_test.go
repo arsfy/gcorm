@@ -33,6 +33,9 @@ func openPostgresPushDB(t testing.TB) *postgresPushDB {
 	t.Helper()
 	rawURL := os.Getenv("GCO_TEST_POSTGRES_URL")
 	if rawURL == "" {
+		rawURL = os.Getenv("GCORM_TEST_POSTGRES_URL")
+	}
+	if rawURL == "" {
 		t.Skip("set GCO_TEST_POSTGRES_URL to run PostgreSQL db push tests")
 	}
 	base := fmt.Sprintf("gco_push_%d_%d", time.Now().UnixNano(), postgresPushSeq.Add(1))
@@ -59,8 +62,10 @@ func openPostgresPushDB(t testing.TB) *postgresPushDB {
 			names = append(names, `"`+name+`"`)
 		}
 		rows.Close()
-		if _, err := admin.Exec("DROP SCHEMA " + strings.Join(names, ", ") + " CASCADE"); err != nil {
-			t.Error(err)
+		if len(names) > 0 {
+			if _, err := admin.Exec("DROP SCHEMA " + strings.Join(names, ", ") + " CASCADE"); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 	u, err := url.Parse(rawURL)

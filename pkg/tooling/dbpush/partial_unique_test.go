@@ -46,6 +46,7 @@ func TestPostgresPushPartialUnique(t *testing.T) {
 	p.exec(insert)
 	p.check("3", "SELECT count(*) FROM "+table+" WHERE read_at IS NOT NULL")
 	p.exec("INSERT INTO " + table + " (uid,kind) VALUES (7,'comic_update'),(7,'comic_update')")
+	p.check("2", "SELECT count(*) FROM "+table+" WHERE bid IS NULL")
 	p.exec("TRUNCATE " + table)
 	errs := make(chan error, 20)
 	for range 20 {

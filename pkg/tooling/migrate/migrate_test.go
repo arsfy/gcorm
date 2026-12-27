@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/arsfy/gcorm/pkg/schema/ast"
+	"github.com/arsfy/gcorm/pkg/schema/compiler"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/buildinfo"
 )
@@ -830,5 +831,89 @@ seed Initial {
 	local := localMigration{ID: "example", Manifest: MigrationManifest{SchemaSnapshot: &ir.Schema{Datasource: &ir.Datasource{Provider: "postgresql"}}}}
 	if _, err := openMigrationSession(t.Context(), nil, "sqlite", []localMigration{local}); err == nil || !strings.Contains(err.Error(), "targets postgresql") {
 		t.Fatalf("provider mismatch: %v", err)
+	}
+}
+
+func TestLegacyV029ManifestSnapshotRoundTrip(t *testing.T) {
+	// Realistic v0.2.9 manifest.json: lacks Checks, UnmanagedIndexes, Identity,
+	// Functions, Seeds, and multi-event/shared-function Trigger fields.
+	const legacyManifest = `{
+  "id": "20260419000000_init",
+  "description": "init",
+  "checksum": "legacy-checksum",
+  "createdAt": "2026-04-19T00:00:00Z",
+  "toolVersion": "0.2.9",
+  "schemaSnapshot": {
+    "Datasource": {"Name": "db", "Provider": "postgresql", "URL": "env(\"DATABASE_URL\")", "URLIsEnv": true, "EnvVar": "DATABASE_URL", "Schema": "inbox"},
+    "Models": [{
+      "Name": "Item",
+      "DBName": "item",
+      "Schema": "inbox",
+      "Fields": [
+        {"Name": "id", "DBName": "id", "Type": 0, "ScalarType": "BigInt", "IsID": true, "Default": {"IsFunction": true, "FuncName": "autoincrement"}},
+        {"Name": "note", "DBName": "note", "Type": 0, "ScalarType": "String"}
+      ],
+      "PrimaryKey": {"Fields": ["id"]},
+      "Triggers": [{
+        "Name": "item_audit",
+        "Timing": "AFTER",
+        "Event": "UPDATE",
+        "Columns": ["note"],
+        "Body": "BEGIN RETURN NEW; END;"
+      }]
+    }]
+  }
+}`
+	migDir := t.TempDir()
+	entryDir := filepath.Join(migDir, "20260419000000_init")
+	if err := os.MkdirAll(entryDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entryDir, "manifest.json"), []byte(legacyManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prev, err := loadPreviousSchema(migDir)
+	if err != nil {
+		t.Fatalf("loadPreviousSchema() error = %v", err)
+	}
+	if prev == nil || len(prev.Models) != 1 || prev.Models[0].Fields[0].Identity != "" || len(prev.Models[0].Triggers) != 1 {
+		t.Fatalf("unexpected legacy snapshot: %+v", prev)
+	}
+
+	// Same declaration using current compiler (with legacy autoincrement + single-event trigger) must be a no-op.
+	const src = `datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schema   = "inbox"
+}
+model Item {
+  id   BigInt @id @default(autoincrement())
+  note String
+  @@map("item")
+  @@schema("inbox")
+  @@trigger(name: "item_audit", timing: After, event: Update, columns: [note], body: "BEGIN RETURN NEW; END;")
+}`
+	compile := func(text string) *ir.Schema {
+		t.Helper()
+		res := compiler.CompileFile("schema.gcorm", []byte(text))
+		if res.HasErrors() {
+			t.Fatalf("compile error: %v", res.Errors)
+		}
+		return res.Schema
+	}
+	current := compile(src)
+	if cs := Diff(prev, current); cs.Err != nil || len(cs.Changes) != 0 {
+		t.Fatalf("expected zero diff against legacy v0.2.9 snapshot, got err=%v changes=%+v", cs.Err, cs.Changes)
+	}
+	// Switching to explicit @identity(ByDefault) is also compatible with legacy autoincrement().
+	byDefault := compile(strings.Replace(src, "@default(autoincrement())", "@identity(ByDefault)", 1))
+	if cs := Diff(prev, byDefault); cs.Err != nil || len(cs.Changes) != 0 {
+		t.Fatalf("expected zero diff from legacy autoincrement() to @identity(ByDefault), got err=%v changes=%+v", cs.Err, cs.Changes)
+	}
+	// Switching to explicit @identity(Always) produces only AlterIdentity.
+	always := compile(strings.Replace(src, "@default(autoincrement())", "@identity(Always)", 1))
+	if cs := Diff(prev, always); cs.Err != nil || len(cs.Changes) != 1 || cs.Changes[0].Type != AlterIdentity {
+		t.Fatalf("expected single AlterIdentity from legacy autoincrement() to @identity(Always), got err=%v changes=%+v", cs.Err, cs.Changes)
 	}
 }

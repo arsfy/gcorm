@@ -18,6 +18,9 @@ import (
 func TestPostgreSQLClassifyErrorAgainstServer(t *testing.T) {
 	url := os.Getenv("GCO_TEST_POSTGRES_URL")
 	if url == "" {
+		url = os.Getenv("GCORM_TEST_POSTGRES_URL")
+	}
+	if url == "" {
 		t.Skip("GCO_TEST_POSTGRES_URL not set")
 	}
 	db, err := sql.Open("pgx", url)

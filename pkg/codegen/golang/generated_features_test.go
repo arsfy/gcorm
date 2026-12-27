@@ -44,9 +44,14 @@ func TestGeneratedClientEmptySchemaCompiles(t *testing.T) {
 // and recreates the audit schema, the Role type and the public accounts/events
 // tables in that database.
 func TestGeneratedClientPostgresRuntime(t *testing.T) {
-	if os.Getenv("GCO_TEST_POSTGRES_URL") == "" {
+	raw := os.Getenv("GCO_TEST_POSTGRES_URL")
+	if raw == "" {
+		raw = os.Getenv("GCORM_TEST_POSTGRES_URL")
+	}
+	if raw == "" {
 		t.Skip("GCO_TEST_POSTGRES_URL not set")
 	}
+	t.Setenv("GCO_TEST_POSTGRES_URL", raw)
 	testGeneratedClientFiles(t, featureSchema("postgresql"), map[string]string{
 		"postgres_runtime_test.go": postgresRuntimeTestSource,
 	})

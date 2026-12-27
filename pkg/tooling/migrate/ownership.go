@@ -166,17 +166,37 @@ func (cs *Changeset) checkIndexOwnership(old, target *ir.Model) {
 func (cs *Changeset) guardIndexColumns(old, target *ir.Model, name string, idx *ir.Index) {
 	// Snapshots omit external definitions. Without a catalog dependency list,
 	// conservatively block column removal for expression and predicate indexes.
-	for _, f := range old.ScalarFields() {
-		column := columnName(f)
-		if findColumnInModel(target, column) {
+	targetCols := make(map[string]struct{}, len(target.Fields))
+	for _, f := range target.Fields {
+		if f.Type != ir.FieldKindRelation {
+			targetCols[columnName(f)] = struct{}{}
+		}
+	}
+	var depCols map[string]struct{}
+	if idx != nil {
+		if idx.DependentColumns != nil {
+			depCols = make(map[string]struct{}, len(idx.DependentColumns))
+			for _, col := range idx.DependentColumns {
+				depCols[col] = struct{}{}
+			}
+		} else if !indexHasExpressions(idx) && strings.TrimSpace(idx.Where) == "" {
+			fields := normalizeFieldNames(old, idx.Fields)
+			depCols = make(map[string]struct{}, len(fields))
+			for _, col := range fields {
+				depCols[col] = struct{}{}
+			}
+		}
+	}
+	for _, f := range old.Fields {
+		if f.Type == ir.FieldKindRelation {
 			continue
 		}
-		if idx != nil {
-			if idx.DependentColumns != nil {
-				if !slices.Contains(idx.DependentColumns, column) {
-					continue
-				}
-			} else if !indexHasExpressions(idx) && strings.TrimSpace(idx.Where) == "" && !slices.Contains(normalizeFieldNames(old, idx.Fields), column) {
+		column := columnName(f)
+		if _, ok := targetCols[column]; ok {
+			continue
+		}
+		if depCols != nil {
+			if _, ok := depCols[column]; !ok {
 				continue
 			}
 		}

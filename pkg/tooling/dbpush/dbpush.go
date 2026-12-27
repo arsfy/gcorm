@@ -1415,14 +1415,14 @@ func introspectSQLite(ctx context.Context, db sqlRunner) (*ir.Schema, error) {
 func introspectSQLiteWithTarget(ctx context.Context, db sqlRunner, targetSchema *ir.Schema) (*ir.Schema, error) {
 	schema := &ir.Schema{Datasource: &ir.Datasource{Provider: "sqlite"}}
 
-	models, err := loadSQLiteTables(ctx, db)
+	models, tableSQL, indexSQL, err := loadSQLiteTables(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	if err := loadSQLiteColumns(ctx, db, models, targetSchema); err != nil {
+	if err := loadSQLiteColumns(ctx, db, models, tableSQL, targetSchema); err != nil {
 		return nil, err
 	}
-	if err := loadSQLiteIndexes(ctx, db, models); err != nil {
+	if err := loadSQLiteIndexes(ctx, db, models, indexSQL); err != nil {
 		return nil, err
 	}
 	if err := loadSQLiteForeignKeys(ctx, db, models); err != nil {
@@ -1836,38 +1836,46 @@ ORDER BY kcu.table_name, kcu.constraint_name, kcu.ordinal_position`)
 	return nil
 }
 
-func loadSQLiteTables(ctx context.Context, db sqlRunner) (map[string]*ir.Model, error) {
+func loadSQLiteTables(ctx context.Context, db sqlRunner) (map[string]*ir.Model, map[string]string, map[string]string, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT name
+SELECT type, name, sql
 FROM sqlite_master
-WHERE type = 'table'
+WHERE type IN ('table', 'index')
   AND name NOT LIKE 'sqlite_%'
 ORDER BY name`)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 
 	models := make(map[string]*ir.Model)
+	tableSQL := make(map[string]string)
+	indexSQL := make(map[string]string)
 	for rows.Next() {
-		var tableName string
-		if err := rows.Scan(&tableName); err != nil {
-			return nil, err
+		var kind, name string
+		var createSQL sql.NullString
+		if err := rows.Scan(&kind, &name, &createSQL); err != nil {
+			return nil, nil, nil, err
 		}
-		if sqlname.IsInternalTable("sqlite", tableName) {
-			continue
+		switch kind {
+		case "table":
+			if sqlname.IsInternalTable("sqlite", name) {
+				continue
+			}
+			models[name] = &ir.Model{Name: name, DBName: name}
+			tableSQL[name] = createSQL.String
+		case "index":
+			if createSQL.Valid {
+				indexSQL[name] = createSQL.String
+			}
 		}
-		models[tableName] = &ir.Model{Name: tableName, DBName: tableName}
 	}
-	return models, rows.Err()
+	return models, tableSQL, indexSQL, rows.Err()
 }
 
-func loadSQLiteColumns(ctx context.Context, db sqlRunner, models map[string]*ir.Model, targetSchema *ir.Schema) error {
+func loadSQLiteColumns(ctx context.Context, db sqlRunner, models map[string]*ir.Model, tableSQL map[string]string, targetSchema *ir.Schema) error {
 	for tableName, model := range models {
-		autoIncrementColumns, err := loadSQLiteAutoIncrementColumns(ctx, db, tableName)
-		if err != nil {
-			return err
-		}
+		autoIncrementColumns := sqliteAutoIncrementColumns(tableSQL[tableName])
 		targetModel := findSQLiteTargetModel(targetSchema, tableName)
 
 		if err := func() error {
@@ -1963,14 +1971,6 @@ func applySQLiteNativeType(field *ir.Field, dataType string, targetField *ir.Fie
 
 func normalizeSQLiteDeclaredType(dataType string) string {
 	return strings.ToUpper(strings.Join(strings.Fields(dataType), ""))
-}
-
-func loadSQLiteAutoIncrementColumns(ctx context.Context, db sqlRunner, tableName string) (map[string]bool, error) {
-	var createSQL sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).Scan(&createSQL); err != nil {
-		return nil, err
-	}
-	return sqliteAutoIncrementColumns(createSQL.String), nil
 }
 
 func sqliteAutoIncrementColumns(createSQL string) map[string]bool {
@@ -2121,7 +2121,7 @@ func sqliteToSnakeCase(s string) string {
 	return string(result)
 }
 
-func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.Model) error {
+func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.Model, indexSQL map[string]string) error {
 	type sqliteIndex struct {
 		name    string
 		unique  bool
@@ -2169,9 +2169,11 @@ func loadSQLiteIndexes(ctx context.Context, db sqlRunner, models map[string]*ir.
 				if idx.unique && len(columns) > 0 {
 					return fmt.Errorf("SQLite partial unique index %q has a non-default collation or sort order that @@unique cannot represent", idx.name)
 				}
-				var createSQL string
-				if err := db.QueryRowContext(ctx, "SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = ?", idx.name).Scan(&createSQL); err != nil {
-					return err
+				createSQL, ok := indexSQL[idx.name]
+				if !ok {
+					if err := db.QueryRowContext(ctx, "SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = ?", idx.name).Scan(&createSQL); err != nil {
+						return err
+					}
 				}
 				where := sqlitelex.IndexPredicate(createSQL)
 				if where == "" {

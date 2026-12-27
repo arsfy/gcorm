@@ -34,6 +34,9 @@ func openPostgresMigrationDB(t *testing.T) *postgresMigrationDB {
 	t.Helper()
 	rawURL := os.Getenv("GCO_TEST_POSTGRES_URL")
 	if rawURL == "" {
+		rawURL = os.Getenv("GCORM_TEST_POSTGRES_URL")
+	}
+	if rawURL == "" {
 		t.Skip("set GCO_TEST_POSTGRES_URL to run PostgreSQL migration tests")
 	}
 	admin, err := sql.Open("pgx", rawURL)

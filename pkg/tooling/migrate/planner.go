@@ -556,6 +556,19 @@ func compareIndexes(cs *Changeset, model string, oldSchema, newSchema *ir.Schema
 	newMap := mapIndexes(provider, newM, newM.Indexes)
 	allKeys := mergedSortedKeys(oldMap, newMap)
 
+	var oldNorm, newNorm indexNormalizer
+	var oldNormReady, newNormReady bool
+	sig := func(schema *ir.Schema, m *ir.Model, idx *ir.Index, norm *indexNormalizer, ready *bool) string {
+		if idx == nil {
+			return ""
+		}
+		if !*ready && (strings.TrimSpace(idx.Where) != "" || indexHasExpressions(idx)) {
+			*norm = newIndexNormalizer(schema, m)
+			*ready = true
+		}
+		return indexSignatureWithNormalizer(schema, idx, *norm)
+	}
+
 	for _, k := range allKeys {
 		oi, inOld := oldMap[k]
 		ni, inNew := newMap[k]
@@ -578,7 +591,7 @@ func compareIndexes(cs *Changeset, model string, oldSchema, newSchema *ir.Schema
 				Details: indexDetails(oi),
 			})
 		default:
-			if indexSignature(oldSchema, oldM, oi) != indexSignature(newSchema, newM, ni) {
+			if sig(oldSchema, oldM, oi, &oldNorm, &oldNormReady) != sig(newSchema, newM, ni, &newNorm, &newNormReady) {
 				cs.add(Change{
 					Type: DropIndex, Model: model, OldValue: oi.Name,
 					Details: indexDetails(oi),
@@ -625,12 +638,16 @@ func indexSignature(schema *ir.Schema, model *ir.Model, idx *ir.Index) string {
 		return ""
 	}
 	var normalizer indexNormalizer
-	cols := effectiveIndexColumns(idx)
-	predicate := strings.TrimSpace(idx.Where)
-	if predicate != "" || indexHasExpressions(idx) {
+	if strings.TrimSpace(idx.Where) != "" || indexHasExpressions(idx) {
 		normalizer = newIndexNormalizer(schema, model)
 	}
-	if schema == nil || schema.Datasource == nil || schema.Datasource.Provider != "sqlite" {
+	return indexSignatureWithNormalizer(schema, idx, normalizer)
+}
+
+func indexSignatureWithNormalizer(schema *ir.Schema, idx *ir.Index, normalizer indexNormalizer) string {
+	cols := effectiveIndexColumns(idx)
+	predicate := strings.TrimSpace(idx.Where)
+	if predicate != "" && (schema == nil || schema.Datasource == nil || schema.Datasource.Provider != "sqlite") {
 		predicate = normalizer.predicate(predicate)
 	}
 	return strings.Join([]string{
@@ -641,6 +658,9 @@ func indexSignature(schema *ir.Schema, model *ir.Model, idx *ir.Index) string {
 			return c.Field
 		}), ","),
 		strings.Join(indexColumnValues(cols, func(c ir.IndexColumn) string {
+			if strings.TrimSpace(c.Expression) == "" {
+				return ""
+			}
 			return normalizer.expression(c.Expression)
 		}), ","),
 		boolStr(idx.IsUnique),
@@ -1267,7 +1287,7 @@ func compareUniques(cs *Changeset, model string, oldM, newM *ir.Model) {
 				Type: DropUnique, Model: model, OldValue: ou.Name,
 				Details: map[string]string{"fields": strings.Join(ou.Fields, ",")},
 			})
-		case nu.Name != "" && ou.Name != nu.Name:
+		case nu.Name != "" && ou.Name != nu.Name && !(schemaProvider(cs.New, cs.Old) == "sqlite" && strings.HasPrefix(ou.Name, "sqlite_autoindex_")):
 			cs.add(Change{
 				Type: DropUnique, Model: model, OldValue: ou.Name,
 				Details: map[string]string{"fields": strings.Join(ou.Fields, ",")},

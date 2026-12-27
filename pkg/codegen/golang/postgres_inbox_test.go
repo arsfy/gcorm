@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,8 +15,13 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
+var postgresInboxClientSeq atomic.Int64
+
 func TestGeneratedClientPostgresInbox(t *testing.T) {
 	raw := os.Getenv("GCO_TEST_POSTGRES_URL")
+	if raw == "" {
+		raw = os.Getenv("GCORM_TEST_POSTGRES_URL")
+	}
 	if raw == "" {
 		t.Skip("GCO_TEST_POSTGRES_URL not set")
 	}
@@ -23,7 +29,7 @@ func TestGeneratedClientPostgresInbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := fmt.Sprintf("gco_client_%d", time.Now().UnixNano())
+	base := fmt.Sprintf("gco_client_%d_%d", time.Now().UnixNano(), postgresInboxClientSeq.Add(1))
 	params := u.Query()
 	params.Set("search_path", base)
 	u.RawQuery = params.Encode()
@@ -32,7 +38,11 @@ func TestGeneratedClientPostgresInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	defer db.Exec("DROP SCHEMA IF EXISTS " + base + "_inbox, " + base + " CASCADE")
+	defer func() {
+		if _, err := db.Exec("DROP SCHEMA IF EXISTS " + base + "_inbox, " + base + " CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}()
 	files := inbox.Project(t, base)
 	if _, err := dbpush.Push(t.Context(), db, dbpush.Options{SchemaFS: files, DatabaseURL: u.String()}); err != nil {
 		t.Fatal(err)

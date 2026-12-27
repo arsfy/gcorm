@@ -24,7 +24,7 @@ import (
 // generated columns and two FKs to one table, then compiles the generated
 // schema text. It requires GCO_TEST_POSTGRES_URL.
 func TestIntrospectPostgresSchemaCompiles(t *testing.T) {
-	baseURL := os.Getenv("GCO_TEST_POSTGRES_URL")
+	baseURL := postgresIntrospectTestURL()
 	if baseURL == "" {
 		t.Skip("GCO_TEST_POSTGRES_URL not set")
 	}

@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -180,11 +181,20 @@ func TestCompileTriggerReference(t *testing.T) {
 	if tr.FunctionName != "watch" || tr.FunctionSchema != "inbox" || len(tr.Events) != 2 || len(tr.Args) != 2 || tr.Args[0] != "" {
 		t.Fatal(tr)
 	}
-	for _, bad := range []string{
-		args + ", event:Delete", args + `, body:"x"`, `events:[],function:Watch`, `events:[Update,UPDATE],function:Watch`, `events:[Insert],columns:[id],function:Watch`, `event:Update,function:Unknown`, `event:Update,body:"x",args:[]`, `event:Update,function:Watch,args:[id]`,
+	for _, bad := range []struct{ expr, want string }{
+		{args + ", event:Delete", "mutually exclusive"},
+		{args + `, body:"x"`, "mutually exclusive"},
+		{`events:[],function:Watch`, "non-empty"},
+		{`events:[Update,UPDATE],function:Watch`, "duplicate"},
+		{`events:[Insert],columns:[id],function:Watch`, "Update"},
+		{`event:Update,function:Unknown`, "must reference a declared function"},
+		{`event:Update,body:"x",args:[]`, "function"},
+		{`event:Update,function:Watch,args:[id]`, "string"},
 	} {
-		if r := CompileFile("tr.gcorm", []byte(strings.Replace(decl, "%s", bad, 1))); !r.HasErrors() {
-			t.Error(bad)
+		r := CompileFile("tr.gcorm", []byte(strings.Replace(decl, "%s", bad.expr, 1)))
+		msg := fmt.Sprint(r.Errors)
+		if !r.HasErrors() || !strings.Contains(msg, "tr.gcorm:") || !strings.Contains(strings.ToLower(msg), strings.ToLower(bad.want)) {
+			t.Errorf("%s: want %q, got %v", bad.expr, bad.want, r.Errors)
 		}
 	}
 }

@@ -21,7 +21,7 @@ func (v *validator) validateSeeds(ds *ast.DocumentSet) {
 			if v.provider != "" && v.provider != "postgresql" {
 				v.addError(d.Span.Start, "seed is only supported by postgresql")
 			}
-			if names[d.Name] || dependency(d.Name) {
+			if names[d.Name] || v.typeKinds[d.Name] != "" || functions[d.Name] {
 				v.addError(d.Span.Start, "duplicate seed logical name "+d.Name)
 			}
 			names[d.Name] = true

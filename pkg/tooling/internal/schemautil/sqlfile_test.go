@@ -108,7 +108,7 @@ model Item {
 	data := fmt.Sprintf(content, `"script.sql"`)
 	for _, body := range [][]byte{nil, []byte("  "), {0xff}, {0}} {
 		_, err := LoadFS(fstest.MapFS{"main.gcorm": {Data: []byte(data)}, "script.sql": {Data: body}}, ".")
-		if err == nil || !strings.Contains(err.Error(), "script.sql") {
+		if err == nil || !strings.Contains(err.Error(), "main.gcorm:4:") || !strings.Contains(err.Error(), "script.sql") {
 			t.Fatal(err)
 		}
 	}
@@ -117,10 +117,10 @@ model Item {
 	if err := os.Symlink(filepath.Join(outside, "outside.sql"), filepath.Join(dir, "script.sql")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadFromConfig(dir, ""); err == nil || !strings.Contains(err.Error(), "script.sql") {
+	if _, err := LoadFromConfig(dir, ""); err == nil || !strings.Contains(err.Error(), "main.gcorm:4:") || !strings.Contains(err.Error(), "script.sql") {
 		t.Fatal(err)
 	}
-	if _, err := LoadFS(os.DirFS(dir), "."); err == nil || !strings.Contains(err.Error(), "script.sql") {
+	if _, err := LoadFS(os.DirFS(dir), "."); err == nil || !strings.Contains(err.Error(), "main.gcorm:4:") || !strings.Contains(err.Error(), "script.sql") {
 		t.Fatal(err)
 	}
 }

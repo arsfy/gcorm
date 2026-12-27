@@ -145,9 +145,11 @@ func (g DDLGenerator) guardTrigger(o registeredObject, t *ir.Trigger) DDLStep {
 		args.WriteString(arg)
 		args.WriteByte(0)
 	}
-	var columns []string
-	for _, col := range t.Columns {
-		columns = append(columns, quotePostgresString(col))
+	sortedCols := slices.Clone(t.Columns)
+	slices.Sort(sortedCols)
+	columns := make([]string, len(sortedCols))
+	for i, col := range sortedCols {
+		columns[i] = quotePostgresString(col)
 	}
 	fn := g.qualifiedName(t.FunctionSchema, t.FunctionName) + "()"
 	extra := fmt.Sprintf(` AND digest=%s AND EXISTS (
@@ -155,9 +157,9 @@ func (g DDLGenerator) guardTrigger(o registeredObject, t *ir.Trigger) DDLStep {
     WHERE t.oid=object_oid AND t.tgparentid=0 AND t.tgfoid=pg_catalog.to_regprocedure(%s)
       AND t.tgtype=%d AND t.tgnargs=%d AND t.tgargs=pg_catalog.decode('%x','hex')
       AND t.tgqual IS NULL AND t.tgconstraint=0 AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
-      AND ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(t.tgattr::int2[]) WITH ORDINALITY u(num, pos)
+      AND ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(t.tgattr::int2[]) u(num)
                 JOIN pg_catalog.pg_attribute a ON a.attrelid=t.tgrelid AND a.attnum=u.num
-                ORDER BY u.pos) = ARRAY[%s]::text[])`, quotePostgresString(o.digest), quotePostgresString(fn), flags, len(t.Args), args.String(), strings.Join(columns, ", "))
+                ORDER BY a.attname) = ARRAY[%s]::text[])`, quotePostgresString(o.digest), quotePostgresString(fn), flags, len(t.Args), args.String(), strings.Join(columns, ", "))
 	return g.guardObject(o, extra)
 }
 

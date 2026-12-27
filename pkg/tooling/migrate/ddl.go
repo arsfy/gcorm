@@ -282,6 +282,7 @@ func (g DDLGenerator) GenerateDown(cs *Changeset) string {
 			writeChange(c)
 		}
 	}
+	slices.Reverse(replacements)
 	for _, c := range append(replacements, triggers...) {
 		writeChange(c)
 	}

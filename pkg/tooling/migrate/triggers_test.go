@@ -223,6 +223,18 @@ func TestTriggerDownUsesExactDroppedTable(t *testing.T) {
 	}
 }
 
+func TestGuardTriggerSortsUpdateColumns(t *testing.T) {
+	g := DDLGenerator{Dialect: "postgresql"}
+	tr := &ir.Trigger{
+		Name: "watch", Timing: "AFTER", Events: []string{"UPDATE"},
+		Columns: []string{"z_col", "a_col"}, Function: "Watch", FunctionSchema: "inbox", FunctionName: "watch",
+	}
+	step := g.guardTrigger(g.triggerObject("public", "entry", tr), tr)
+	if !strings.Contains(step.SQL, "ORDER BY a.attname") || !strings.Contains(step.SQL, "ARRAY['a_col', 'z_col']::text[]") {
+		t.Fatalf("guardTrigger should compare UPDATE OF columns order-independently:\n%s", step.SQL)
+	}
+}
+
 func TestPostgresMigrationRefusesReboundTrigger(t *testing.T) {
 	p := openPostgresMigrationDB(t)
 	if p.query("SELECT current_setting('server_version_num')::int >= 140000") != "true" {
