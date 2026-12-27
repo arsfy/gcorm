@@ -11,6 +11,7 @@ import (
 // stored on the generated client or checked during a database operation.
 type generationPlan struct {
 	ir.GeneratorFeatures
+	targets                                 map[string]bool
 	split, configured                       bool
 	cuid, lists, wide, keyTime, updatedTime bool
 }
@@ -49,8 +50,15 @@ func (p generationPlan) aggregates() bool { return p.Aggregate || p.GroupBy }
 // Raw[T] can scan slices even if the schema itself declares no lists.
 func (p generationPlan) scanLists() bool { return p.lists || p.Raw }
 
-func (p generationPlan) emitHelpers(w *codeWriter) {
+func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 	w.str(clientStaticHelpers)
+	w.str(observerHelpers)
+	if p.targets != nil {
+		w.str(relationRuntime(metas))
+	}
+	if p.Bulk || p.targets != nil {
+		w.str(bindLimitHelper)
+	}
 	w.str(orderingHelpers)
 	if p.Bulk {
 		w.str(bulkHelpers)

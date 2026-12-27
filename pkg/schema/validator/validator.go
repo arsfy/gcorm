@@ -863,12 +863,46 @@ func (v *validator) validateRelation(a ast.Attribute, f ast.FieldDecl, m ast.Mod
 		}
 	}
 
+	// A named inverse points to the foreign key on the other model. Check
+	// the pair once all documents and their fields have been collected.
+	if inverseName(a) != "" {
+		return
+	}
 	if !hasFields {
 		v.addError(a.Span.Start, "@relation requires a \"fields\" argument")
 	}
 	if !hasReferences {
 		v.addError(a.Span.Start, "@relation requires a \"references\" argument")
 	}
+}
+
+func inverseName(a ast.Attribute) string {
+	if len(a.Args) == 1 && (a.Args[0].Name == "" || a.Args[0].Name == "name") {
+		if s, ok := a.Args[0].Value.(ast.StringLiteral); ok && strings.TrimSpace(s.Value) != "" {
+			return s.Value
+		}
+	}
+	return ""
+}
+
+func namedOwners(fields map[string]*ast.FieldDecl, target, name string) int {
+	matches := 0
+	for _, f := range fields {
+		if f.Type.Name != target {
+			continue
+		}
+		for _, a := range f.Attributes {
+			if a.Name != "relation" || !hasArgument(a, "fields") || !hasArgument(a, "references") {
+				continue
+			}
+			for _, arg := range a.Args {
+				if (arg.Name == "" || arg.Name == "name") && indexOptionValue(arg.Value) == name {
+					matches++
+				}
+			}
+		}
+	}
+	return matches
 }
 
 func (v *validator) validateModelAttribute(a ast.Attribute, m ast.ModelDecl) {
@@ -1329,6 +1363,12 @@ func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
 					refModel := f.Type.Name
 					refFields, ok := modelFields[refModel]
 					if !ok {
+						continue
+					}
+					if name := inverseName(a); name != "" {
+						if namedOwners(refFields, m.Name, name) != 1 {
+							v.addError(a.Span.Start, fmt.Sprintf("@relation %q requires exactly one matching foreign key on model %q", name, refModel))
+						}
 						continue
 					}
 					var localNames, refNames []string

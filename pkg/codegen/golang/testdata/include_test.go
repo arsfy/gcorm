@@ -70,6 +70,7 @@ func TestIncludeQueryCount(t *testing.T) {
 			c.executor = log
 			checkIncludes(t, c, log)
 			checkGroupedCounts(t, c, log)
+			checkRelations(t, db, tc.dialect)
 		})
 	}
 }

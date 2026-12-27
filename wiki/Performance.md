@@ -78,6 +78,10 @@ users, err := c.User.Query().
 	Do(ctx)
 ```
 
+For pages that display related rows, see
+[Avoiding N+1 queries](Querying.md#avoiding-n1-queries) for eager loading,
+per-parent limits, grouped counts, and SQL observation.
+
 ### Generated Client Fast Paths
 
 - **Precomputed SQL constants:** quoted identifiers, select lists, and common

@@ -122,6 +122,14 @@ func (g *Generator) Generate() ([]*GeneratedFile, error) {
 	var includes map[string][]includeSpec
 	if plan.Relations {
 		includes = buildModelIncludes(g.schema)
+		for _, specs := range includes {
+			for _, spec := range specs {
+				if plan.targets == nil {
+					plan.targets = make(map[string]bool)
+				}
+				plan.targets[spec.RemoteModel] = true
+			}
+		}
 	}
 	clientFile, err := g.generateClient(sortedModels, metas, baseImport, plan, includes)
 	if err != nil {
@@ -324,12 +332,20 @@ func (g *Generator) generateClient(models []*ir.Model, metas []*modelMeta, baseI
 	if plan.configured || plan.split || clientTmpl == defaultClientTmplSrc {
 		content = emitClient(metas, includes, baseImport, g.dialect, plan)
 	} else {
+		loads := make(map[string]string)
+		for _, m := range metas {
+			w := newCodeWriter(4096)
+			emitIncludes(&w, m, includes[m.model.Name])
+			loads[m.model.Name] = string(w.buf)
+		}
 		content, err = g.renderTemplate("client", clientTmpl, map[string]any{
-			"Package":    g.pkg,
-			"Models":     models,
-			"Includes":   includes,
-			"BaseImport": baseImport,
-			"Dialect":    g.dialect,
+			"RelationRuntime": relationRuntime(metas),
+			"Loads":           loads,
+			"Package":         g.pkg,
+			"Models":          models,
+			"Includes":        includes,
+			"BaseImport":      baseImport,
+			"Dialect":         g.dialect,
 		})
 		if err != nil {
 			return nil, err
@@ -342,12 +358,10 @@ func (g *Generator) generateClient(models []*ir.Model, metas []*modelMeta, baseI
 }
 
 type includeSpec struct {
+	Local, Remote  []*ir.Field
 	RelationName   string
 	GoField        string
 	RemoteModel    string
-	LocalGoField   string
-	LocalOptional  bool
-	RemoteCol      string
 	RemoteGoField  string
 	RemoteOptional bool
 	IsList         bool
@@ -375,92 +389,67 @@ func isComparableKeyField(f *ir.Field) bool {
 }
 
 func buildModelIncludes(schema *ir.Schema) map[string][]includeSpec {
-	result := make(map[string][]includeSpec, len(schema.Models))
+	result := make(map[string][]includeSpec)
 	if schema == nil {
 		return result
 	}
-	modelByName := make(map[string]*ir.Model, len(schema.Models))
+	models := make(map[string]*ir.Model)
 	for _, m := range schema.Models {
-		modelByName[m.Name] = m
+		models[m.Name] = m
 	}
-
-	fieldByName := func(m *ir.Model, name string) *ir.Field {
-		for _, f := range m.ScalarFields() {
-			if f.Name == name {
-				return f
-			}
-		}
-		return nil
-	}
-
-	for _, m := range schema.Models {
-		var specs []includeSpec
-		for _, f := range m.Fields {
-			if f.Type != ir.FieldKindRelation {
-				continue
-			}
-			target := modelByName[f.ModelType]
-			if target == nil {
-				continue
-			}
-
-			// Case 1: Owning side — m declares @relation(fields: [local], references: [remote]).
-			var owned *ir.Relation
-			for _, rel := range m.Relations {
-				if rel.Field != nil && rel.Field.Name == f.Name && len(rel.Fields) == 1 && len(rel.References) == 1 {
-					owned = rel
+	fields := func(m *ir.Model, names []string) []*ir.Field {
+		var out []*ir.Field
+		for _, n := range names {
+			for _, f := range m.Fields {
+				if f.Name == n && isComparableKeyField(f) {
+					out = append(out, f)
 					break
 				}
 			}
-			if owned != nil {
-				localF := fieldByName(m, owned.Fields[0])
-				remoteF := fieldByName(target, owned.References[0])
-				if isComparableKeyField(localF) && isComparableKeyField(remoteF) {
-					specs = append(specs, includeSpec{
-						RelationName:   f.Name,
-						GoField:        toUpperFirst(f.Name),
-						RemoteModel:    target.Name,
-						LocalGoField:   toUpperFirst(localF.Name),
-						LocalOptional:  localF.IsOptional,
-						RemoteCol:      columnName(remoteF),
-						RemoteGoField:  toUpperFirst(remoteF.Name),
-						RemoteOptional: remoteF.IsOptional,
-						IsList:         f.IsList,
-						KeyGoType:      includeKeyGoType(localF, remoteF),
-					})
-				}
+		}
+		return out
+	}
+	for _, m := range schema.Models {
+		for _, f := range m.Fields {
+			target := models[f.ModelType]
+			if f.Type != ir.FieldKindRelation || target == nil {
 				continue
 			}
-
-			// Case 2: Inverse side — target declares @relation pointing to m.
-			var inverseMatches []*ir.Relation
-			for _, rel := range target.Relations {
-				if rel.ToModel == m.Name && len(rel.Fields) == 1 && len(rel.References) == 1 {
-					inverseMatches = append(inverseMatches, rel)
+			var local, remote []string
+			var name string
+			for _, rel := range m.Relations {
+				if rel.Field != nil && rel.Field.Name == f.Name {
+					local, remote, name = rel.Fields, rel.References, rel.Name
+					break
 				}
 			}
-			if len(inverseMatches) == 1 {
-				inv := inverseMatches[0]
-				localF := fieldByName(m, inv.References[0])
-				remoteF := fieldByName(target, inv.Fields[0])
-				if isComparableKeyField(localF) && isComparableKeyField(remoteF) {
-					specs = append(specs, includeSpec{
-						RelationName:   f.Name,
-						GoField:        toUpperFirst(f.Name),
-						RemoteModel:    target.Name,
-						LocalGoField:   toUpperFirst(localF.Name),
-						LocalOptional:  localF.IsOptional,
-						RemoteCol:      columnName(remoteF),
-						RemoteGoField:  toUpperFirst(remoteF.Name),
-						RemoteOptional: remoteF.IsOptional,
-						IsList:         f.IsList,
-						KeyGoType:      includeKeyGoType(localF, remoteF),
-					})
+			if len(local) == 0 {
+				// Resolve only an unambiguous inverse. Named relations may share a target.
+				for _, rel := range target.Relations {
+					if rel.ToModel != m.Name || len(rel.Fields) == 0 || name != "" && rel.Name != name {
+						continue
+					}
+					if len(local) > 0 {
+						local = nil
+						break
+					}
+					local, remote = rel.References, rel.Fields
 				}
 			}
-		}
-		if len(specs) > 0 {
-			result[m.Name] = specs
+			if len(local) == 0 || len(local) != len(remote) {
+				continue
+			}
+			left, right := fields(m, local), fields(target, remote)
+			if len(left) != len(local) || len(right) != len(remote) {
+				continue
+			}
+			a, b := left[0], right[0]
+			result[m.Name] = append(result[m.Name], includeSpec{
+				RelationName: f.Name, GoField: toUpperFirst(f.Name), RemoteModel: target.Name,
+				Local: left, Remote: right, IsList: f.IsList,
+				RemoteGoField: toUpperFirst(b.Name), RemoteOptional: b.IsOptional,
+				KeyGoType: includeKeyGoType(a, b),
+			})
 		}
 	}
 	return result

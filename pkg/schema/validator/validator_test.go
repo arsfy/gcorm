@@ -795,3 +795,30 @@ func TestFunctionNamespaceWhitelist(t *testing.T) {
 	requireErrors(t, validateSource(t, src), "not listed in datasource schemas")
 	requireNoErrors(t, validateSource(t, strings.Replace(src, "outside", "audit", 1)))
 }
+
+func TestNamedInverseRequiresUniqueOwner(t *testing.T) {
+	const schema = `
+datasource db { provider="sqlite" url="unused" }
+model Person {
+ id Int @id
+ written Document[] @relation("writer")
+}
+model Document {
+ id Int @id
+ writerId Int
+ reviewerId Int
+ writer Person @relation("writer",fields:[writerId],references:[id])
+ reviewer Person @relation("reviewer",fields:[reviewerId],references:[id])
+}
+`
+	requireNoErrors(t, validateSource(t, schema))
+	for _, src := range []string{
+		strings.Replace(schema, `"writer"`, `"typo"`, 1),
+		strings.Replace(schema, `"reviewer"`, `"writer"`, 1),
+	} {
+		requireErrors(t, validateSource(t, src), "requires exactly one matching foreign key")
+	}
+	for _, bad := range []string{`""`, `"writer",onDelete:Cascade`, `"writer",references:[id]`} {
+		requireErrors(t, validateSource(t, strings.Replace(schema, `"writer"`, bad, 1)), `@relation requires a "fields" argument`)
+	}
+}

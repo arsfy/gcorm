@@ -96,6 +96,107 @@ err := c.Tx(ctx, func(tx *client.Client) error {
 `Contains`, `StartsWith`, and `EndsWith` escape `%`, `_`, and `\` in input
 values so user text is matched literally (see [Security](Security.md#like-wildcards-are-escaped)).
 
+## Avoiding N+1 queries
+
+With the `relations` feature enabled, eager-load relations on the parent query
+instead of querying inside a loop. The client fetches parents, deduplicates
+non-null keys, and batch-loads each requested relation (two statements total
+for the page below; duplicate requests load once, and conflicting ones return
+an error):
+
+```go
+users, err := c.User.Query().
+	OrderBy(query.User.Id.Asc()).
+	Take(50).
+	Include(query.User.Posts.Fetch()).
+	Do(ctx)
+```
+
+### Filter, order, and limit each collection
+
+Use `With<Relation>` to apply filters, ordering, and per-parent `Skip`/`Take`
+(here: the 3 latest published posts **per user**), with an optional column
+projection:
+
+```go
+recent := c.Post.Query().
+	Where(query.Post.Published.Equals(true)).
+	OrderBy(query.Post.CreatedAt.Desc()).
+	OrderBy(query.Post.Id.Desc()).
+	Take(3)
+
+users, err := c.User.Query().
+	OrderBy(query.User.Id.Asc()).
+	Take(50).
+	WithPosts(recent, query.PostIdColumn, query.PostTitleColumn).
+	Do(ctx)
+```
+
+- **Projection:** omitted fields stay at Go zero values, while keys needed for
+  grouping and nested loads are always retained. Omit the column list to load
+  all scalar fields.
+- **Window functions:** child `Skip`/`Take` use
+  `ROW_NUMBER() OVER (PARTITION BY ...)`. Include a unique tie-breaker (such as
+  `id`) for deterministic ordering, and index the foreign key (for example
+  `@@index([authorId, published, createdAt, id])`).
+
+### Nested relations
+
+Pass a child builder with its own `Include` to batch-load multiple levels:
+
+```go
+posts, err := c.Post.Query().
+	OrderBy(query.Post.Id.Asc()).
+	Take(100).
+	WithAuthor(c.User.Query().Include(query.User.Profile.Fetch())).
+	Do(ctx)
+```
+
+The outer client executes all reads. Wrap them in a transaction with the
+isolation level you need for a consistent snapshot; locking reads cannot be
+combined with eager loading.
+
+### Count without loading rows
+
+Use `Count<Relation>` to run a grouped count aligned to the input slice
+(`counts[i]` matches `users[i]`, including `0` and repeated rows):
+
+```go
+users, err := c.User.Query().OrderBy(query.User.Id.Asc()).Take(50).Do(ctx)
+if err != nil {
+	return err
+}
+counts, err := c.User.CountPosts(ctx, users, query.Post.Published.Equals(true))
+```
+
+### Limits & requirements
+
+- **Keys & schema:** relation loaders support comparable scalar and enum keys
+  (not lists, `Bytes`, or `Json`). Match types and collations on both sides;
+  composite keys with any `NULL` component do not match. Name both sides with
+  `@relation("<name>")` when two models have multiple relations, and use
+  explicit join models for many-to-many.
+- **Batching & dialects:** single integer keys use `IN`; text and composite
+  keys use parameterized key tables (`VALUES` / `json_each` on SQLite), split
+  automatically across batches as needed. Tested on PostgreSQL 17, MySQL 8.4,
+  and SQLite 3.54—check `VALUES ROW` support on older MySQL versions.
+
+### Observe statement counts
+
+Pass `client.WithSQLObserver` to inspect executed SQL synchronously before each
+attempt (without bound arguments; raw SQL literals may still appear):
+
+```go
+var calls atomic.Int64
+c := client.New(db, client.WithDialect("postgresql"),
+	client.WithSQLObserver(func(ctx context.Context, statement string) {
+		calls.Add(1)
+	}))
+```
+
+Includes transaction and savepoint statements; excludes driver-internal calls
+and direct `c.DB()` usage.
+
 ## Writing Rows
 
 ### Create

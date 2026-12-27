@@ -403,6 +403,7 @@ import (
 	"sync/atomic"
 {{- if .Models}}
 	"time"
+    "unicode/utf8"
 
 	"{{.BaseImport}}/model"
 	"{{.BaseImport}}/query"
@@ -501,7 +502,12 @@ func (c *Client) DB() *sql.DB {
 
 {{- if .Models}}
 
-` + mysqlUpsertHelpers + queryExtensions + `
+` + observerHelpers + mysqlUpsertHelpers + queryExtensions + orderingHelpers + `
+{{.RelationRuntime}}
+func writePair(b *strings.Builder, x, y string) { b.WriteString(x); b.WriteString(y) }
+func driverArg(v any) any { return v }
+func (c *Client) appendPlaceholder(b *strings.Builder, n int) { b.WriteString(c.placeholder(n)) }
+
 // placeholder returns the parameter placeholder for the nth parameter (1-based).
 func (c *Client) placeholder(n int) string {
 	if c.dialect == "postgresql" {
@@ -1384,7 +1390,7 @@ func (c *Client) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*client
 }
 
 func (c *Client) withTx(state *clientTx) *Client {
-	txClient := &Client{db: c.db, tx: state{{if .Models}}, executor: state.sqlTx, dialect: c.dialect, errorHandler: c.errorHandler{{end}}}
+	txClient := &Client{db: c.db, tx: state{{if .Models}}, executor: c.observe(state.sqlTx), dialect: c.dialect, errorHandler: c.errorHandler{{end}}}
 {{- range .Models}}
 	txClient.{{.Name}} = {{.Name}}Actions{client: txClient}
 {{- end}}
@@ -1395,7 +1401,7 @@ func (c *Client) withTx(state *clientTx) *Client {
 func (c *Client) savepointTx(ctx context.Context, fn func(*clientTx) error) (err error) {
 	spID := c.tx.savepoints.Add(1)
 	name := fmt.Sprintf("gco_sp_%d", spID)
-	if _, err := c.tx.sqlTx.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
+	if _, err := {{if .Models}}c.executor{{else}}c.tx.sqlTx{{end}}.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
@@ -1405,19 +1411,19 @@ func (c *Client) savepointTx(ctx context.Context, fn func(*clientTx) error) (err
 			return
 		}
 		// A canceled or failed RELEASE must undo the nested writes too.
-		if _, rbErr := c.tx.sqlTx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name); rbErr != nil {
+		if _, rbErr := {{if .Models}}c.executor{{else}}c.tx.sqlTx{{end}}.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name); rbErr != nil {
 			// The outer callback may handle the error and attempt to commit.
 			_ = c.tx.sqlTx.Rollback()
 			err = fmt.Errorf("%w (rollback to savepoint: %w)", err, {{if .Models}}c.dbError(rbErr){{else}}rbErr{{end}})
 			return
 		}
-		_, _ = c.tx.sqlTx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+name)
+		_, _ = {{if .Models}}c.executor{{else}}c.tx.sqlTx{{end}}.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+name)
 	}()
 
 	if err := fn(c.tx); err != nil {
 		return err
 	}
-	if _, err := c.tx.sqlTx.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
+	if _, err := {{if .Models}}c.executor{{else}}c.tx.sqlTx{{end}}.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
 	released = true
@@ -1776,6 +1782,7 @@ func (b {{$model.Name}}CreateManyBuilder) DoReturningValues(ctx context.Context)
 type {{$model.Name}}QueryBuilder struct {
 	action {{$model.Name}}Actions
 	opts   []query.{{$model.Name}}QueryOption
+	includes []relationRequest
 	lock rowLock
 }
 
@@ -1787,6 +1794,7 @@ func (a {{$model.Name}}Actions) Query() {{$model.Name}}QueryBuilder {
 func (b {{$model.Name}}QueryBuilder) withOptions(opts ...query.{{$model.Name}}QueryOption) {{$model.Name}}QueryBuilder {
 	next := {{$model.Name}}QueryBuilder{
 		action: b.action,
+		includes: b.includes,
 		lock: b.lock,
 		opts:   make([]query.{{$model.Name}}QueryOption, 0, len(b.opts)+len(opts)),
 	}
@@ -1811,11 +1819,8 @@ func (b {{$model.Name}}QueryBuilder) OrderBy(clause query.{{$model.Name}}OrderBy
 
 // Include appends include clauses to the staged query.
 func (b {{$model.Name}}QueryBuilder) Include(clauses ...query.{{$model.Name}}IncludeClause) {{$model.Name}}QueryBuilder {
-	opts := make([]query.{{$model.Name}}QueryOption, len(clauses))
-	for i, clause := range clauses {
-		opts[i] = clause
-	}
-	return b.withOptions(opts...)
+	b.includes = addRelations(b.includes, clauses)
+	return b
 }
 
 // Take applies a LIMIT to the staged query.
@@ -1836,12 +1841,12 @@ func (b {{$model.Name}}QueryBuilder) ForUpdate(policy ...query.LockPolicy) {{$mo
 
 // Do executes the staged query and returns all matching rows.
 func (b {{$model.Name}}QueryBuilder) Do(ctx context.Context) ([]model.{{$model.Name}}, error) {
-	return b.action.findMany(ctx, b.lock, b.opts...)
+	return b.action.findMany(ctx, b.lock, b.includes, b.opts...)
 }
 
 // First executes the staged query and returns the first matching row.
 func (b {{$model.Name}}QueryBuilder) First(ctx context.Context) (*model.{{$model.Name}}, error) {
-	return b.action.findFirst(ctx, b.lock, b.opts...)
+	return b.action.findFirst(ctx, b.lock, b.includes, b.opts...)
 }
 
 // Count executes the staged query as a COUNT over its WHERE clauses.
@@ -1961,11 +1966,12 @@ func (b {{$model.Name}}DeleteBuilder) DoMany(ctx context.Context) (int64, error)
 
 // FindMany retrieves multiple {{$model.Name}} records.
 func (a {{$model.Name}}Actions) FindMany(ctx context.Context, opts ...query.{{$model.Name}}QueryOption) ([]model.{{$model.Name}}, error) {
-	return a.findMany(ctx, 0, opts...)
+	return a.findMany(ctx, 0, nil, opts...)
 }
 
-func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, opts ...query.{{$model.Name}}QueryOption) ([]model.{{$model.Name}}, error) {
+func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, includes []relationRequest, opts ...query.{{$model.Name}}QueryOption) ([]model.{{$model.Name}}, error) {
 	cfg := query.Apply{{$model.Name}}Options(opts)
+	includes = addRelations(includes, cfg.Includes)
 	q := "SELECT "+quoted{{$model.Name}}Columns(a.client)+" FROM "+quoted{{$model.Name}}Table(a.client)
 	argIdx := 0
 	where, args, err := build{{$model.Name}}Where(a.client, cfg.Wheres, &argIdx)
@@ -2001,7 +2007,7 @@ func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, opts
 		q += fmt.Sprintf(" OFFSET %d", *cfg.Skip)
 	}
 	if lock != 0 {
-		clause, err := a.client.lockClause(lock, len(cfg.Includes))
+		clause, err := a.client.lockClause(lock, len(includes))
 		if err != nil { return nil, err }
 		q += clause
 	}
@@ -2021,106 +2027,52 @@ func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, opts
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.FindMany: %w", a.client.dbError(err))
 	}
-	if len(cfg.Includes) > 0 && len(results) > 0 {
-		if err := a.loadIncludes(ctx, results, cfg.Includes); err != nil {
+	if len(includes) > 0 && len(results) > 0 {
+		if err := a.loadIncludes(ctx, results, includes); err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.FindMany include: %w", err)
 		}
 	}
 	return results, nil
 }
 
-func (a {{$model.Name}}Actions) loadIncludes(ctx context.Context, results []model.{{$model.Name}}, includes []query.{{$model.Name}}IncludeClause) error {
-{{- $incSpecs := index $.Includes $model.Name}}
-	for _, inc := range includes {
-		switch inc.Relation {
-{{- range $inc := $incSpecs}}
-		case {{quote $inc.RelationName}}:
-			keys := make([]any, 0, len(results))
-			seen := make(map[any]struct{}, len(results))
-			for i := range results {
-{{- if $inc.LocalOptional}}
-				if results[i].{{$inc.LocalGoField}} == nil {
-					continue
-				}
-				k := *results[i].{{$inc.LocalGoField}}
-{{- else}}
-				k := results[i].{{$inc.LocalGoField}}
-{{- end}}
-				if _, ok := seen[k]; !ok {
-					seen[k] = struct{}{}
-					keys = append(keys, k)
-				}
-			}
-			if len(keys) == 0 {
-				continue
-			}
-			related, err := a.client.{{$inc.RemoteModel}}.FindMany(ctx, query.{{$inc.RemoteModel}}WhereClause{Field: {{quote $inc.RemoteCol}}, Operator: "IN", Value: keys})
-			if err != nil {
-				return err
-			}
-{{- if $inc.IsList}}
-			grouped := make(map[any][]*model.{{$inc.RemoteModel}}, len(keys))
-			for i := range related {
-{{- if $inc.RemoteOptional}}
-				if related[i].{{$inc.RemoteGoField}} == nil {
-					continue
-				}
-				rk := *related[i].{{$inc.RemoteGoField}}
-{{- else}}
-				rk := related[i].{{$inc.RemoteGoField}}
-{{- end}}
-				grouped[rk] = append(grouped[rk], &related[i])
-			}
-			for i := range results {
-{{- if $inc.LocalOptional}}
-				if results[i].{{$inc.LocalGoField}} != nil {
-					results[i].{{$inc.GoField}} = grouped[*results[i].{{$inc.LocalGoField}}]
-				}
-{{- else}}
-				results[i].{{$inc.GoField}} = grouped[results[i].{{$inc.LocalGoField}}]
-{{- end}}
-			}
-{{- else}}
-			byKey := make(map[any]*model.{{$inc.RemoteModel}}, len(related))
-			for i := range related {
-{{- if $inc.RemoteOptional}}
-				if related[i].{{$inc.RemoteGoField}} == nil {
-					continue
-				}
-				rk := *related[i].{{$inc.RemoteGoField}}
-{{- else}}
-				rk := related[i].{{$inc.RemoteGoField}}
-{{- end}}
-				byKey[rk] = &related[i]
-			}
-			for i := range results {
-{{- if $inc.LocalOptional}}
-				if results[i].{{$inc.LocalGoField}} != nil {
-					results[i].{{$inc.GoField}} = byKey[*results[i].{{$inc.LocalGoField}}]
-				}
-{{- else}}
-				results[i].{{$inc.GoField}} = byKey[results[i].{{$inc.LocalGoField}}]
-{{- end}}
-			}
-{{- end}}
-{{- end}}
-		default:
-			return fmt.Errorf("unsupported include relation %q on {{$model.Name}}", inc.Relation)
-		}
+{{index $.Loads $model.Name}}
+
+func (b {{$model.Name}}QueryBuilder) relation(a {{$model.Name}}Actions, fields, columns []string) (*relationQuery[model.{{$model.Name}}], error) {
+	c := a.client
+	cfg := query.Apply{{$model.Name}}Options(b.opts)
+	q := &relationQuery[model.{{$model.Name}}]{c: c, table: quoted{{$model.Name}}Table(c), cols: quoted{{$model.Name}}Columns(c)}
+	if cfg.Take != nil { q.limited, q.take = true, *cfg.Take }
+	if cfg.Skip != nil { q.skip = *cfg.Skip }
+	if b.lock != 0 || q.take < 0 || q.skip < 0 {
+		return nil, fmt.Errorf("invalid relation lock or pagination")
 	}
-	return nil
+	var idx int
+	var err error
+	q.filter, q.args, err = build{{$model.Name}}Where(c, cfg.Wheres, &idx)
+	if err != nil { return nil, err }
+	var order strings.Builder
+	if err := appendOrderBy(&order, c, cfg.OrderBys, quote{{$model.Name}}Field); err != nil { return nil, err }
+	q.order = order.String()
+	q.dest = scan{{$model.Name}}Dest(c, &q.item)
+	if len(b.includes) > 0 {
+		q.next = func(ctx context.Context, rows []model.{{$model.Name}}) error { return a.loadIncludes(ctx, rows, b.includes) }
+		{{- range $spec := index $.Includes $model.Name}}{{range $key := $spec.Local}}
+		fields = append(fields, {{quote (columnName $key)}})
+		{{- end}}{{end}}
+	}
+	return q, q.project([]string{ {{scalarColNamesCSV $model}} }, columns, fields)
 }
 
 // FindFirst retrieves the first matching {{$model.Name}} record.
 func (a {{$model.Name}}Actions) FindFirst(ctx context.Context, opts ...query.{{$model.Name}}QueryOption) (*model.{{$model.Name}}, error) {
-	return a.findFirst(ctx, 0, opts...)
+	return a.findFirst(ctx, 0, nil, opts...)
 }
 
-func (a {{$model.Name}}Actions) findFirst(ctx context.Context, lock rowLock, opts ...query.{{$model.Name}}QueryOption) (*model.{{$model.Name}}, error) {
+func (a {{$model.Name}}Actions) findFirst(ctx context.Context, lock rowLock, includes []relationRequest, opts ...query.{{$model.Name}}QueryOption) (*model.{{$model.Name}}, error) {
 	firstOpts := make([]query.{{$model.Name}}QueryOption, len(opts)+1)
 	copy(firstOpts, opts)
 	firstOpts[len(opts)] = query.{{$model.Name}}TakeOption{N: 1}
-	results, err := a.findMany(ctx, lock, firstOpts...)
+	results, err := a.findMany(ctx, lock, includes, firstOpts...)
 	if err != nil {
 		return nil, err
 	}

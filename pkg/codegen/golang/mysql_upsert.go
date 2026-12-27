@@ -93,27 +93,34 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 	}
 
 	run := func(state *clientTx) error {
+		// Keep the concrete transaction so variadic arguments stay on the stack.
 		exec := state.sqlTx
+		observe := func(s string) string {
+			if o, ok := c.executor.(*observedSQL); ok {
+				o.fn(ctx, s)
+			}
+			return s
+		}
 		var err error
 		if guard != "" {
 			var allowed bool
-			err = exec.QueryRowContext(ctx, lockQ, guardExecArgs...).Scan(&allowed)
+			err = exec.QueryRowContext(ctx, observe(lockQ), guardExecArgs...).Scan(&allowed)
 			if err == nil && !allowed {
 				skipped = true
 				return nil
 			}
 		} else if update != "" {
 			var one int
-			err = exec.QueryRowContext(ctx, lockQ, keyArgs...).Scan(&one)
+			err = exec.QueryRowContext(ctx, observe(lockQ), keyArgs...).Scan(&one)
 		} else {
-			err = exec.QueryRowContext(ctx, readQ, keyArgs...).Scan(dest...)
+			err = exec.QueryRowContext(ctx, observe(readQ), keyArgs...).Scan(dest...)
 		}
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if conflict != nil {
 				return c.dbError(conflict)
 			}
-			if _, err := exec.ExecContext(ctx, insert, createArgs...); err != nil {
+			if _, err := exec.ExecContext(ctx, observe(insert), createArgs...); err != nil {
 				if c.tx == nil && mysqlInsertConflict(err) {
 					conflict = err
 					return err
@@ -125,11 +132,11 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 		case update == "":
 			return nil
 		default:
-			if _, err := exec.ExecContext(ctx, updateQ, updateExecArgs...); err != nil {
+			if _, err := exec.ExecContext(ctx, observe(updateQ), updateExecArgs...); err != nil {
 				return c.dbError(err)
 			}
 		}
-		return c.dbError(exec.QueryRowContext(ctx, readQ, keyArgs...).Scan(dest...))
+		return c.dbError(exec.QueryRowContext(ctx, observe(readQ), keyArgs...).Scan(dest...))
 	}
 	err := c.runTx(ctx, mysqlReadCommitted, run)
 	if conflict != nil && ctx.Err() == nil {
