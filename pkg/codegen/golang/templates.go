@@ -240,20 +240,18 @@ func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Not(v {{queryGoType $fie
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "!=", Value: v}
 }
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) In(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
-	iVals := make([]any, len(vals))
-	for i, v := range vals {
-		iVals[i] = v
-	}
-	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IN", Value: iVals}
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IN", Value: inValues(vals)}
 }
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) NotIn(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
-	iVals := make([]any, len(vals))
-	for i, v := range vals {
-		iVals[i] = v
-	}
-	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "NOT IN", Value: iVals}
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "NOT IN", Value: inValues(vals)}
 }
 {{- if or (eq $field.ScalarType "Int") (eq $field.ScalarType "SmallInt") (eq $field.ScalarType "BigInt") (eq $field.ScalarType "Float") (eq $field.ScalarType "Decimal") (eq $field.ScalarType "DateTime")}}
+func ({{lower $.Model.Name}}{{upper $field.Name}}Field) LtExcluded() {{$.Model.Name}}WhereClause {
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "< EXCLUDED"}
+}
+func ({{lower $.Model.Name}}{{upper $field.Name}}Field) GtExcluded() {{$.Model.Name}}WhereClause {
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "> EXCLUDED"}
+}
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Lt(v {{queryGoType $field}}) {{$.Model.Name}}WhereClause {
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "<", Value: v}
 }
@@ -284,6 +282,9 @@ func ({{lower $.Model.Name}}{{upper $field.Name}}Field) IsNull() {{$.Model.Name}
 }
 {{- end}}
 {{- if not $field.ReadOnly}}
+func ({{lower $.Model.Name}}{{upper $field.Name}}Field) SetExcluded() {{$.Model.Name}}SetClause {
+	return {{$.Model.Name}}SetClause{Value: ExcludedColumn({{quote (columnName $field)}})}
+}
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Set(v {{if $field.IsOptional}}{{setGoType $field}}{{else}}{{queryGoType $field}}{{end}}) {{$.Model.Name}}SetClause {
 	return {{$.Model.Name}}SetClause{Field: {{quote (columnName $field)}}, Value: v}
 }
@@ -437,6 +438,7 @@ type Client struct {
 type clientTx struct {
 	sqlTx      *sql.Tx
 	savepoints atomic.Int64
+	readOnly   bool
 }
 
 // New creates a new Client from a database connection.
@@ -499,7 +501,7 @@ func (c *Client) DB() *sql.DB {
 
 {{- if .Models}}
 
-` + mysqlUpsertHelpers + `
+` + mysqlUpsertHelpers + queryExtensions + `
 // placeholder returns the parameter placeholder for the nth parameter (1-based).
 func (c *Client) placeholder(n int) string {
 	if c.dialect == "postgresql" {
@@ -707,6 +709,14 @@ func (c *Client) singleRowWhere(table string, pkColumns []string, whereSQL strin
 	default:
 		return filter
 	}
+}
+
+func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operator string, value any, encode func(*Client, string, any) any, argIdx *int, args *[]any) error {
+	part, values, err := c.buildLeafCondition(field, operator, value, func(v any) any { return encode(c, rawField, v) }, argIdx)
+	if err != nil { return err }
+	b.WriteString(part)
+	*args = append(*args, values...)
+	return nil
 }
 
 // buildLeafCondition renders a single field predicate. Only whitelisted
@@ -1352,7 +1362,7 @@ func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
 
-	txClient := c.withTx(&clientTx{sqlTx: sqlTx})
+	txClient := c.withTx(&clientTx{sqlTx: sqlTx, readOnly: opts != nil && opts.ReadOnly})
 	completed := false
 
 	defer func() {
@@ -1508,7 +1518,7 @@ func fill{{$model.Name}}UpdatedAt(sets []query.{{$model.Name}}SetClause) []query
 
 func has{{$model.Name}}Set(sets []query.{{$model.Name}}SetClause, field string) bool {
 	for _, s := range sets {
-		if s.Field == field {
+		if assignmentField(setData(s)) == field {
 			return true
 		}
 	}
@@ -1556,115 +1566,40 @@ func {{lower $model.Name}}CreateInputRow(c *Client, d query.{{$model.Name}}Creat
 
 // build{{$model.Name}}Where builds an AND-joined WHERE clause string and arguments.
 func build{{$model.Name}}Where(c *Client, wheres []query.{{$model.Name}}WhereClause, argIdx *int) (string, []any, error) {
-	parts := make([]string, 0, len(wheres))
+	var b strings.Builder
 	var args []any
-	for _, w := range wheres {
-		part, partArgs, err := build{{$model.Name}}Condition(c, w, argIdx)
-		if err != nil {
+	for i, w := range wheres {
+		if i != 0 { b.WriteString(" AND ") }
+		if err := appendPredicate(&b, c, w, argIdx, &args, quote{{$model.Name}}Field, encode{{$model.Name}}Value, false); err != nil {
 			return "", nil, err
 		}
-		parts = append(parts, part)
-		args = append(args, partArgs...)
 	}
-	return strings.Join(parts, " AND "), args, nil
-}
-
-// build{{$model.Name}}Condition renders one where clause. Unknown fields,
-// unsupported operators and malformed AND/OR/NOT values are errors.
-func build{{$model.Name}}Condition(c *Client, w query.{{$model.Name}}WhereClause, argIdx *int) (string, []any, error) {
-	switch w.Field {
-	case "__AND__":
-		subs, ok := w.Value.([]query.{{$model.Name}}WhereClause)
-		if !ok {
-			return "", nil, fmt.Errorf("{{$model.Name}} where: AND expects []query.{{$model.Name}}WhereClause, got %T", w.Value)
-		}
-		if len(subs) == 0 {
-			return "1 = 1", nil, nil
-		}
-		sub, args, err := build{{$model.Name}}Where(c, subs, argIdx)
-		if err != nil {
-			return "", nil, err
-		}
-		return "(" + sub + ")", args, nil
-	case "__OR__":
-		subs, ok := w.Value.([]query.{{$model.Name}}WhereClause)
-		if !ok {
-			return "", nil, fmt.Errorf("{{$model.Name}} where: OR expects []query.{{$model.Name}}WhereClause, got %T", w.Value)
-		}
-		if len(subs) == 0 {
-			return "1 = 0", nil, nil
-		}
-		orParts := make([]string, 0, len(subs))
-		var args []any
-		for _, sc := range subs {
-			sub, subArgs, err := build{{$model.Name}}Condition(c, sc, argIdx)
-			if err != nil {
-				return "", nil, err
-			}
-			orParts = append(orParts, sub)
-			args = append(args, subArgs...)
-		}
-		return "(" + strings.Join(orParts, " OR ") + ")", args, nil
-	case "__NOT__":
-		sc, ok := w.Value.(query.{{$model.Name}}WhereClause)
-		if !ok {
-			return "", nil, fmt.Errorf("{{$model.Name}} where: NOT expects query.{{$model.Name}}WhereClause, got %T", w.Value)
-		}
-		sub, args, err := build{{$model.Name}}Condition(c, sc, argIdx)
-		if err != nil {
-			return "", nil, err
-		}
-		return "NOT (" + sub + ")", args, nil
-	}
-	field, err := quote{{$model.Name}}Field(c, w.Field)
-	if err != nil {
-		return "", nil, err
-	}
-	return c.buildLeafCondition(field, w.Operator, w.Value, func(v any) any { return encode{{$model.Name}}Value(c, w.Field, v) }, argIdx)
+	return b.String(), args, nil
 }
 
 // build{{$model.Name}}Set renders "col = $n" assignments for writable columns.
-func build{{$model.Name}}Set(c *Client, sets []query.{{$model.Name}}SetClause, argIdx *int) (string, []any, error) {
+func build{{$model.Name}}Set(c *Client, sets []query.{{$model.Name}}SetClause, argIdx *int, allowExcluded bool) (string, []any, error) {
 	parts := make([]string, len(sets))
-	args := make([]any, len(sets))
+	args := make([]any, 0, len(sets))
 	for i, s := range sets {
+		if col, ok := s.Value.(query.ExcludedColumn); ok {
+			if !allowExcluded || s.Field != "" {
+				return "", nil, fmt.Errorf("SetExcluded requires PostgreSQL or SQLite UpsertOneIf")
+			}
+			field, err := quote{{$model.Name}}WritableField(c, string(col))
+			if err != nil { return "", nil, err }
+			parts[i] = field + " = EXCLUDED." + field
+			continue
+		}
 		field, err := quote{{$model.Name}}WritableField(c, s.Field)
 		if err != nil {
 			return "", nil, err
 		}
 		*argIdx++
 		parts[i] = field + " = " + c.placeholder(*argIdx)
-		args[i] = encode{{$model.Name}}Value(c, s.Field, s.Value)
+		args = append(args, encode{{$model.Name}}Value(c, s.Field, s.Value))
 	}
 	return strings.Join(parts, ", "), args, nil
-}
-
-// {{lower $model.Name}}ConflictColumns returns the ON CONFLICT target of an upsert:
-// the columns of an equality or an AND of equalities.
-func {{lower $model.Name}}ConflictColumns(c *Client, where query.{{$model.Name}}WhereClause) ([]string, error) {
-	if where.Field == "__AND__" {
-		subs, ok := where.Value.([]query.{{$model.Name}}WhereClause)
-		if !ok || len(subs) == 0 {
-			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: AND where clause needs equality clauses")
-		}
-		var cols []string
-		for _, sub := range subs {
-			subCols, err := {{lower $model.Name}}ConflictColumns(c, sub)
-			if err != nil {
-				return nil, err
-			}
-			cols = append(cols, subCols...)
-		}
-		return cols, nil
-	}
-	if where.Operator != "=" || strings.HasPrefix(where.Field, "__") {
-		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: where must be an equality or an AND of equalities on unique fields")
-	}
-	field, err := quote{{$model.Name}}Field(c, where.Field)
-	if err != nil {
-		return nil, err
-	}
-	return []string{field}, nil
 }
 
 // {{$model.Name}}Actions provides database operations for the {{$model.Name}} model.
@@ -1841,6 +1776,7 @@ func (b {{$model.Name}}CreateManyBuilder) DoReturningValues(ctx context.Context)
 type {{$model.Name}}QueryBuilder struct {
 	action {{$model.Name}}Actions
 	opts   []query.{{$model.Name}}QueryOption
+	lock rowLock
 }
 
 // Query starts a staged {{$model.Name}} query.
@@ -1851,6 +1787,7 @@ func (a {{$model.Name}}Actions) Query() {{$model.Name}}QueryBuilder {
 func (b {{$model.Name}}QueryBuilder) withOptions(opts ...query.{{$model.Name}}QueryOption) {{$model.Name}}QueryBuilder {
 	next := {{$model.Name}}QueryBuilder{
 		action: b.action,
+		lock: b.lock,
 		opts:   make([]query.{{$model.Name}}QueryOption, 0, len(b.opts)+len(opts)),
 	}
 	next.opts = append(next.opts, b.opts...)
@@ -1891,18 +1828,27 @@ func (b {{$model.Name}}QueryBuilder) Skip(n int) {{$model.Name}}QueryBuilder {
 	return b.withOptions(query.{{$model.Name}}SkipOption{N: n})
 }
 
+// ForUpdate locks selected rows until the transaction ends.
+func (b {{$model.Name}}QueryBuilder) ForUpdate(policy ...query.LockPolicy) {{$model.Name}}QueryBuilder {
+	b.lock = b.lock.forUpdate(policy)
+	return b
+}
+
 // Do executes the staged query and returns all matching rows.
 func (b {{$model.Name}}QueryBuilder) Do(ctx context.Context) ([]model.{{$model.Name}}, error) {
-	return b.action.FindMany(ctx, b.opts...)
+	return b.action.findMany(ctx, b.lock, b.opts...)
 }
 
 // First executes the staged query and returns the first matching row.
 func (b {{$model.Name}}QueryBuilder) First(ctx context.Context) (*model.{{$model.Name}}, error) {
-	return b.action.FindFirst(ctx, b.opts...)
+	return b.action.findFirst(ctx, b.lock, b.opts...)
 }
 
 // Count executes the staged query as a COUNT over its WHERE clauses.
 func (b {{$model.Name}}QueryBuilder) Count(ctx context.Context) (int64, error) {
+	if b.lock != 0 {
+		return 0, fmt.Errorf("ForUpdate cannot be combined with Count")
+	}
 	cfg := query.Apply{{$model.Name}}Options(b.opts)
 	return b.action.Count(ctx, cfg.Wheres...)
 }
@@ -2015,6 +1961,10 @@ func (b {{$model.Name}}DeleteBuilder) DoMany(ctx context.Context) (int64, error)
 
 // FindMany retrieves multiple {{$model.Name}} records.
 func (a {{$model.Name}}Actions) FindMany(ctx context.Context, opts ...query.{{$model.Name}}QueryOption) ([]model.{{$model.Name}}, error) {
+	return a.findMany(ctx, 0, opts...)
+}
+
+func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, opts ...query.{{$model.Name}}QueryOption) ([]model.{{$model.Name}}, error) {
 	cfg := query.Apply{{$model.Name}}Options(opts)
 	q := "SELECT "+quoted{{$model.Name}}Columns(a.client)+" FROM "+quoted{{$model.Name}}Table(a.client)
 	argIdx := 0
@@ -2049,6 +1999,11 @@ func (a {{$model.Name}}Actions) FindMany(ctx context.Context, opts ...query.{{$m
 			}
 		}
 		q += fmt.Sprintf(" OFFSET %d", *cfg.Skip)
+	}
+	if lock != 0 {
+		clause, err := a.client.lockClause(lock, len(cfg.Includes))
+		if err != nil { return nil, err }
+		q += clause
 	}
 	rows, err := a.client.executor.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -2158,10 +2113,14 @@ func (a {{$model.Name}}Actions) loadIncludes(ctx context.Context, results []mode
 
 // FindFirst retrieves the first matching {{$model.Name}} record.
 func (a {{$model.Name}}Actions) FindFirst(ctx context.Context, opts ...query.{{$model.Name}}QueryOption) (*model.{{$model.Name}}, error) {
+	return a.findFirst(ctx, 0, opts...)
+}
+
+func (a {{$model.Name}}Actions) findFirst(ctx context.Context, lock rowLock, opts ...query.{{$model.Name}}QueryOption) (*model.{{$model.Name}}, error) {
 	firstOpts := make([]query.{{$model.Name}}QueryOption, len(opts)+1)
 	copy(firstOpts, opts)
 	firstOpts[len(opts)] = query.{{$model.Name}}TakeOption{N: 1}
-	results, err := a.FindMany(ctx, firstOpts...)
+	results, err := a.findMany(ctx, lock, firstOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -2255,7 +2214,7 @@ func (a {{$model.Name}}Actions) UpdateOne(ctx context.Context, where query.{{$mo
 	sets = fill{{$model.Name}}UpdatedAt(sets)
 {{- end}}
 	argIdx := 0
-	setSQL, args, err := build{{$model.Name}}Set(a.client, sets, &argIdx)
+	setSQL, args, err := build{{$model.Name}}Set(a.client, sets, &argIdx, false)
 	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.UpdateOne: %w", err)
 	}
@@ -2293,7 +2252,7 @@ func (a {{$model.Name}}Actions) UpdateMany(ctx context.Context, wheres []query.{
 	sets = fill{{$model.Name}}UpdatedAt(sets)
 {{- end}}
 	argIdx := 0
-	setSQL, args, err := build{{$model.Name}}Set(a.client, sets, &argIdx)
+	setSQL, args, err := build{{$model.Name}}Set(a.client, sets, &argIdx, false)
 	if err != nil {
 		return 0, fmt.Errorf("{{$model.Name}}.UpdateMany: %w", err)
 	}
@@ -2321,6 +2280,16 @@ func (a {{$model.Name}}Actions) UpdateMany(ctx context.Context, wheres []query.{
 // equality, or an AND of equalities, over a unique key; it is the conflict
 // target. With no update fields an existing row is left unchanged and returned.
 func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$model.Name}}WhereClause, create []query.{{$model.Name}}SetClause, update []query.{{$model.Name}}SetClause) (*model.{{$model.Name}}, error) {
+	return a.upsertOne(ctx, where, create, update, nil)
+}
+
+// UpsertOneIf inserts or conditionally updates. A skipped write returns nil, false, nil.
+func (a {{$model.Name}}Actions) UpsertOneIf(ctx context.Context, where query.{{$model.Name}}WhereClause, create, update []query.{{$model.Name}}SetClause, condition query.{{$model.Name}}WhereClause) (*model.{{$model.Name}}, bool, error) {
+	item, err := a.upsertOne(ctx, where, create, update, &condition)
+	return item, item != nil && err == nil, err
+}
+
+func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$model.Name}}WhereClause, create, update []query.{{$model.Name}}SetClause, condition *query.{{$model.Name}}WhereClause) (*model.{{$model.Name}}, error) {
 	if len(create) == 0 {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: no create fields provided")
 	}
@@ -2342,29 +2311,47 @@ func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$mo
 		phs[i] = a.client.placeholder(argIdx)
 		args = append(args, encode{{$model.Name}}Value(a.client, s.Field, s.Value))
 	}
-	q := "INSERT INTO " + quoted{{$model.Name}}Table(a.client) + " (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(phs, ", ") + ")"
-	updateSQL, updateArgs, err := build{{$model.Name}}Set(a.client, update, &argIdx)
+	q := "INSERT INTO " + quoted{{$model.Name}}Table(a.client)
+	if condition != nil && a.client.dialect != "mysql" {
+		q += " AS gco_target"
+	}
+	q += " (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(phs, ", ") + ")"
+	updateSQL, updateArgs, err := build{{$model.Name}}Set(a.client, update, &argIdx, condition != nil && a.client.dialect != "mysql")
 	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 	}
-	conflictCols, err := {{lower $model.Name}}ConflictColumns(a.client, where)
+	conflictCols, err := conflictColumns(a.client, where, quote{{$model.Name}}Field)
 	if err != nil { return nil, err }
+	var guard string
+	var guardArgs []any
+	if condition != nil || a.client.dialect == "mysql" {
+		if err := checkUpsertTarget(where, create, update, condition != nil, {{upsertKeys $model}}); err != nil {
+			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
+		}
+	}
+	if condition != nil {
+		guard, guardArgs, err = upsertGuard(a.client, *condition, len(create), update, quote{{$model.Name}}Field, encode{{$model.Name}}Value)
+		if err != nil { return nil, err }
+	}
 	if a.client.dialect == "mysql" {
 		predicate, keyArgs, err := build{{$model.Name}}Where(a.client, []query.{{$model.Name}}WhereClause{where}, &argIdx)
 		if err != nil { return nil, err }
-		if err := mysqlCheckTarget(cols, conflictCols, args, keyArgs, {{mysqlKeys $model}}); err != nil {
-			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
-		}
 		var item model.{{$model.Name}}
-		if err := a.client.mysqlUpsert(ctx, quoted{{$model.Name}}Table(a.client), quoted{{$model.Name}}Columns(a.client), q, updateSQL, predicate, args, updateArgs, keyArgs, scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
+		applied, err := a.client.mysqlUpsert(ctx, quoted{{$model.Name}}Table(a.client), quoted{{$model.Name}}Columns(a.client), q, updateSQL, predicate, args, updateArgs, keyArgs, guard, guardArgs, scan{{$model.Name}}Dest(a.client, &item)...)
+		if err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 		}
+		if !applied { return nil, nil }
 		return &item, nil
 	}
 	args = append(args, updateArgs...)
 {{upsertIndexGuard $model}}	q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
 	if len(update) > 0 {
 		q += " UPDATE SET " + updateSQL
+		if condition != nil {
+			q += " WHERE " + guard
+			args = append(args, guardArgs...)
+		}
 	} else {
 		q += " NOTHING"
 	}
@@ -2373,6 +2360,7 @@ func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$mo
 		row := a.client.executor.QueryRowContext(ctx, q, args...)
 		var item model.{{$model.Name}}
 		if err := row.Scan(scan{{$model.Name}}Dest(a.client, &item)...); err != nil {
+			if condition != nil && errors.Is(err, sql.ErrNoRows) { return nil, nil }
 			if !errors.Is(err, sql.ErrNoRows) || len(update) > 0 {
 				return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", a.client.dbError(err))
 			}

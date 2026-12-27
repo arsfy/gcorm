@@ -59,6 +59,26 @@ directly into structs with **no reflection**, staying close to handwritten
 - **Indexes & query plans:** declare `@@index` / `@@unique` for frequent
   filters and sorts, keep transactions short, and verify plans with `EXPLAIN`.
 
+## Builder Concurrency & Raw Scanning
+
+- **Locking reads:** `ForUpdate` appends a SQL locking suffix without an extra
+  version lookup; a select followed by a claim update still executes two
+  statements.
+- **Conditional upserts:** on PostgreSQL and SQLite, a skipped `UpsertOneIf`
+  issues no follow-up `SELECT`; on MySQL, an existing row failing the guard
+  executes only the locking read inside the transaction.
+- **Custom projections:** benchmark `RawScan` (direct `rows.Scan`) against
+  `Raw[T]` (reflection) and plain `database/sql` using identical projections.
+
+Run the live concurrency matrix against **disposable** PostgreSQL and MySQL
+instances via `GCO_TEST_POSTGRES_URL` and `GCO_TEST_MYSQL_DSN` (SQLite uses a
+temporary file). The matrix tests 1/8/32 consumers, batches of 1/32/128, and
+0/50/100% conflict loads, and verifies SQLite rejects unsupported locks:
+
+```sh
+GCO_RUN_LIVE=builder go test -count=1 -v -run '^TestLiveGeneratedClient$' ./pkg/tooling/dbpush
+```
+
 ## Running Benchmarks
 
 ```sh

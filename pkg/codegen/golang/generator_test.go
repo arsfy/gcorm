@@ -617,6 +617,11 @@ func TestGenerateNameConflicts(t *testing.T) {
 			wantErr: `conflicts with generated type "UserCreateInput"`,
 		},
 		{
+			name:    "lock policy name collision",
+			models:  []*ir.Model{modelWithFields("SkipLocked", scalarField("id"))},
+			wantErr: "conflicts with a generated",
+		},
+		{
 			name: "cross-model field helper collision",
 			models: []*ir.Model{
 				modelWithFields("User", scalarField("nameX")),

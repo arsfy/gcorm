@@ -1,0 +1,296 @@
+package golang
+
+// Emit shared types and helpers once in the query package, without adding a
+// file for every schema or an extra dependency on the generator at runtime.
+const sharedQueryTypes = `
+func inValues[T any](values []T) []any {
+	out := make([]any, len(values))
+	for i, v := range values {
+		out[i] = v
+	}
+	return out
+}
+
+// ExcludedColumn marks a SetExcluded assignment, never an arbitrary SQL fragment.
+type ExcludedColumn string
+
+// LockPolicy controls what ForUpdate does when a matching row is locked.
+type LockPolicy uint8
+
+const (
+	NoWait LockPolicy = iota + 1
+	SkipLocked
+)
+`
+
+// Shared by the direct emitter and the template fallback.
+const queryExtensions = `
+type rowLock uint8
+
+const (
+	lockWait rowLock = iota + 1
+	lockNoWait
+	lockSkip
+	lockInvalid
+)
+
+func (l rowLock) forUpdate(policy []query.LockPolicy) rowLock {
+	if l == 0 {
+		switch {
+		case len(policy) == 0:
+			return lockWait
+		case len(policy) == 1 && policy[0] == query.NoWait:
+			return lockNoWait
+		case len(policy) == 1 && policy[0] == query.SkipLocked:
+			return lockSkip
+		}
+	}
+	return lockInvalid
+}
+
+func (c *Client) lockClause(lock rowLock, includes int) (string, error) {
+	switch {
+	case c.dialect != "postgresql" && c.dialect != "mysql":
+		return "", fmt.Errorf("ForUpdate unsupported on %s", c.dialect)
+	case c.tx == nil || c.tx.readOnly:
+		return "", fmt.Errorf("ForUpdate requires a writable transaction")
+	case includes != 0:
+		return "", fmt.Errorf("ForUpdate cannot be combined with Include")
+	}
+	switch lock {
+	case lockWait:
+		return " FOR UPDATE", nil
+	case lockNoWait:
+		return " FOR UPDATE NOWAIT", nil
+	case lockSkip:
+		return " FOR UPDATE SKIP LOCKED", nil
+	}
+	return "", fmt.Errorf("invalid or repeated ForUpdate policy")
+}
+
+// RawScan lets scan consume the result directly on this client's executor.
+// Rows are closed when scan returns. Do not retain them after the callback.
+func (c *Client) RawScan(ctx context.Context, statement string, scan func(*sql.Rows) error, args ...any) (err error) {
+	if scan == nil {
+		return fmt.Errorf("RawScan requires a scan callback")
+	}
+	rows, err := c.executor.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return c.dbError(err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); err == nil && closeErr != nil {
+			err = c.dbError(closeErr)
+		}
+	}()
+	if err := scan(rows); err != nil {
+		return err
+	}
+	return c.dbError(rows.Err())
+}
+
+// All generated predicates have the same layout but retain distinct model types.
+type predicateData struct {
+	Field    string
+	Operator string
+	Value    any
+}
+
+type predicateType interface {
+	~struct {
+		Field    string
+		Operator string
+		Value    any
+	}
+}
+
+func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, argIdx *int, args *[]any, quote func(*Client, string) (string, error), encode func(*Client, string, any) any, guard bool) error {
+	w := predicateData(clause)
+	switch w.Field {
+	case "__AND__", "__OR__":
+		subs, ok := w.Value.([]W)
+		if !ok || (guard && len(subs) == 0) {
+			return fmt.Errorf("invalid %s predicate", w.Field)
+		}
+		if len(subs) == 0 {
+			if w.Field == "__OR__" {
+				b.WriteString("1 = 0")
+			} else {
+				b.WriteString("1 = 1")
+			}
+			return nil
+		}
+		sep := " AND "
+		if w.Field == "__OR__" {
+			sep = " OR "
+		}
+		b.WriteByte('(')
+		for i, sub := range subs {
+			if i != 0 {
+				b.WriteString(sep)
+			}
+			if err := appendPredicate(b, c, sub, argIdx, args, quote, encode, guard); err != nil {
+				return err
+			}
+		}
+		b.WriteByte(')')
+		return nil
+	case "__NOT__":
+		sub, ok := w.Value.(W)
+		if !ok {
+			return fmt.Errorf("invalid NOT predicate")
+		}
+		b.WriteString("NOT (")
+		if err := appendPredicate(b, c, sub, argIdx, args, quote, encode, guard); err != nil {
+			return err
+		}
+		b.WriteByte(')')
+		return nil
+	}
+	field, err := quote(c, w.Field)
+	if err != nil {
+		return err
+	}
+	if w.Operator == "< EXCLUDED" || w.Operator == "> EXCLUDED" {
+		if !guard || c.dialect == "mysql" {
+			return fmt.Errorf("excluded comparison requires PostgreSQL or SQLite UpsertOneIf")
+		}
+		b.WriteString("gco_target." + field + " " + w.Operator + "." + field)
+		return nil
+	}
+	if guard && c.dialect != "mysql" {
+		field = "gco_target." + field
+	}
+	return c.appendLeafCondition(b, field, w.Field, w.Operator, w.Value, encode, argIdx, args)
+}
+
+func conflictColumns[W predicateType](c *Client, clause W, quote func(*Client, string) (string, error)) ([]string, error) {
+	w := predicateData(clause)
+	if w.Field == "__AND__" {
+		subs, ok := w.Value.([]W)
+		if !ok || len(subs) == 0 {
+			return nil, fmt.Errorf("UpsertOne: AND where clause needs equality clauses")
+		}
+		cols := make([]string, 0, len(subs))
+		for _, sub := range subs {
+			fields, err := conflictColumns(c, sub, quote)
+			if err != nil {
+				return nil, err
+			}
+			cols = append(cols, fields...)
+		}
+		return cols, nil
+	}
+	if w.Operator != "=" || strings.HasPrefix(w.Field, "__") {
+		return nil, fmt.Errorf("UpsertOne: expected equality on a unique key")
+	}
+	field, err := quote(c, w.Field)
+	if err != nil {
+		return nil, err
+	}
+	return []string{field}, nil
+}
+
+type setData struct {
+	Field string
+	Value any
+}
+
+type setType interface {
+	~struct {
+		Field string
+		Value any
+	}
+}
+
+func assignmentField(s setData) string {
+	if col, ok := s.Value.(query.ExcludedColumn); ok && s.Field == "" {
+		return string(col)
+	}
+	return s.Field
+}
+
+func sameKeyValue(a, b any) bool {
+	x, y := reflect.Indirect(reflect.ValueOf(a)), reflect.Indirect(reflect.ValueOf(b))
+	// A typed nil slice (for example []byte(nil)) can bind SQL NULL.
+	return x.IsValid() && y.IsValid() && !(x.Kind() == reflect.Slice && x.IsNil()) && reflect.DeepEqual(x.Interface(), y.Interface())
+}
+
+// Check the actual key values as well as the fields. An unrelated unique
+// constraint must never redirect an update. Use raw, mapped column names.
+func checkUpsertTarget[W predicateType, S setType](where W, create, update []S, conditional bool, keys [][]string) error {
+	var target []string
+	var visit func(W) error
+	visit = func(clause W) error {
+		w := predicateData(clause)
+		if w.Field == "__AND__" {
+			subs, ok := w.Value.([]W)
+			if !ok || len(subs) == 0 {
+				return fmt.Errorf("invalid conflict key")
+			}
+			for _, sub := range subs {
+				if err := visit(sub); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		target = append(target, w.Field)
+		found := false
+		for _, value := range create {
+			s := setData(value)
+			if s.Field != w.Field {
+				continue
+			}
+			if found || !sameKeyValue(s.Value, w.Value) {
+				return fmt.Errorf("create must match the conflict key %s", w.Field)
+			}
+			found = true
+		}
+		if !found {
+			return fmt.Errorf("missing conflict column %s in create", w.Field)
+		}
+		for _, value := range update {
+			s := setData(value)
+			// Legacy MySQL UpsertOne accepts the same key on both sides.
+			if assignmentField(s) == w.Field && (conditional || !sameKeyValue(w.Value, s.Value)) {
+				return fmt.Errorf("cannot update conflict column %s", w.Field)
+			}
+		}
+		return nil
+	}
+	if err := visit(where); err != nil {
+		return err
+	}
+	slices.Sort(target)
+	for _, key := range keys {
+		if slices.Equal(target, key) {
+			return nil
+		}
+	}
+	return fmt.Errorf("expected a global unique key")
+}
+
+func upsertGuard[W predicateType, S setType](c *Client, condition W, create int, update []S, quote func(*Client, string) (string, error), encode func(*Client, string, any) any) (string, []any, error) {
+	if len(update) == 0 {
+		return "", nil, fmt.Errorf("UpsertOneIf requires update fields")
+	}
+	switch c.dialect {
+	case "postgresql", "sqlite", "mysql":
+	default:
+		return "", nil, fmt.Errorf("UpsertOneIf unsupported on %s", c.dialect)
+	}
+	var b strings.Builder
+	var args []any
+	idx := create
+	for _, set := range update {
+		if _, excluded := setData(set).Value.(query.ExcludedColumn); !excluded {
+			idx++
+		}
+	}
+	if err := appendPredicate(&b, c, condition, &idx, &args, quote, encode, true); err != nil {
+		return "", nil, fmt.Errorf("UpsertOneIf: %w", err)
+	}
+	return b.String(), args, nil
+}
+`

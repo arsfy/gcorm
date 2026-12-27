@@ -326,9 +326,10 @@ model Post {
 // fallback path in templates.go stays in sync with the direct emitter,
 // including zero-row query behavior.
 func TestGeneratedClientTemplateFallbackSQLite(t *testing.T) {
-	old := clientTmpl
+	old, oldQuery := clientTmpl, queryTmpl
 	clientTmpl = clientTmpl + "\n"
-	defer func() { clientTmpl = old }()
+	queryTmpl = queryTmpl + "\n"
+	defer func() { clientTmpl, queryTmpl = old, oldQuery }()
 	TestGeneratedClientEndToEndSQLite(t)
 }
 
@@ -387,6 +388,32 @@ func openTestSQLiteClient(t *testing.T) *client.Client {
 	c := client.New(db, client.WithDialect("sqlite"))
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+func TestConditionalDefaults(t *testing.T) {
+	c := openTestSQLiteClient(t)
+	ctx := t.Context()
+	f := query.User
+	for i, score := range []int{1, 3, 2} {
+		row, ok, err := c.User.UpsertOneIf(ctx, f.Email.Equals("sample@example.com"),
+			[]query.UserSetClause{f.Email.Set("sample@example.com"), f.Score.Set(score)},
+			[]query.UserSetClause{f.Score.SetExcluded()}, f.Score.LtExcluded())
+		if err != nil || ok != (i < 2) || (row != nil) != ok || ok && row.Score != score {
+			t.Fatal(row, ok, err)
+		}
+	}
+	if _, err := c.User.Query().ForUpdate().Where(f.Score.Equals(3)).First(ctx); err == nil {
+		t.Fatal("dropped lock")
+	}
+	if _, err := c.RawExec(ctx, "CREATE TRIGGER skip_write BEFORE UPDATE ON users BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, err := c.User.UpsertOneIf(ctx, f.Email.Equals("sample@example.com"),
+		[]query.UserSetClause{f.Email.Set("sample@example.com"), f.Score.Set(4)},
+		[]query.UserSetClause{f.Score.SetExcluded()}, f.Score.LtExcluded())
+	if err != nil || ok || row != nil {
+		t.Fatal(row, ok, err)
+	}
 }
 
 func TestE2EFullCRUDAndBuilders(t *testing.T) {

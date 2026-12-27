@@ -235,7 +235,8 @@ func TestGoldenQueryOutput(t *testing.T) {
 	}
 
 	// In method should convert to []any for type-safe SQL building.
-	if !strings.Contains(userQuery, "iVals := make([]any, len(vals))") {
+	if !strings.Contains(userQuery, "Value: inValues(vals)") ||
+		!strings.Contains(fileContent(t, files, "query/post.go")+userQuery, "out := make([]any, len(values))") {
 		t.Error("query/user.go In() should convert to []any")
 	}
 

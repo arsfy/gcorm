@@ -1,3 +1,23 @@
+## Unreleased
+
+### Added
+
+- Generated queries support `ForUpdate()`, `ForUpdate(query.NoWait)` and
+  `ForUpdate(query.SkipLocked)` inside PostgreSQL and MySQL transactions.
+- `UpsertOneIf` applies a predicate to an existing row on PostgreSQL, SQLite
+  and MySQL. PostgreSQL and SQLite also support `SetExcluded`, `LtExcluded`
+  and `GtExcluded` in conditional upserts.
+- `Client.RawScan` exposes direct row scanning on the current transaction
+  or connection pool and closes the result when the callback returns.
+
+### Compatibility
+
+- Regenerate the client and query packages together. The new generated
+  identifiers reserve `LockPolicy`, `NoWait`, `SkipLocked`, `ExcludedColumn`
+  and `RawScan` as model names. MySQL upserts now reject changes to the
+  conflict key before issuing SQL. Existing `UpsertOne` calls may still
+  assign the identical key value.
+
 ## v0.3.1
 
 ### Added

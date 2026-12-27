@@ -136,6 +136,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"os"
 	"testing"
 	"time"
@@ -280,6 +281,36 @@ func TestMySQLGeneratedClient(t *testing.T) {
 	)
 	if err != nil || up3 == nil || up3.Score != 55 {
 		t.Fatalf("UpsertOne empty update = (%#v, %v)", up3, err)
+	}
+
+	key := query.User.Email.Equals("bob@example.com")
+	same := []query.UserSetClause{query.User.Email.Set("bob@example.com"), query.User.Score.Set(55)}
+	if _, err := c.User.UpsertOne(ctx, key, same, same); err != nil {
+		t.Fatalf("same key assignment: %v", err)
+	}
+	if _, err := c.User.UpsertOne(ctx, key, same, []query.UserSetClause{query.User.Email.Set("moved@example.com")}); err == nil {
+		t.Fatal("allowed a key change")
+	}
+
+	// Verify both code generation paths with a real guarded lookup.
+	for _, limit := range []int{55, 56} {
+		row, ok, err := c.User.UpsertOneIf(ctx, query.User.Email.Equals("bob@example.com"),
+			[]query.UserSetClause{query.User.Email.Set("bob@example.com"), query.User.Score.Set(1)},
+			[]query.UserSetClause{query.User.Score.Set(55)}, query.User.Score.Lt(limit))
+		if err != nil || ok != (limit == 56) || ok != (row != nil) || ok && row.Score != 55 {
+			t.Fatal(row, ok, err)
+		}
+	}
+	err = c.Tx(ctx, func(tx *client.Client) error {
+		_, err := tx.User.Query().ForUpdate(query.NoWait).Include(query.UserIncludeClause{Relation: "posts"}).Do(ctx)
+		if err == nil || !strings.Contains(err.Error(), "ForUpdate") {
+			return fmt.Errorf("expected Include rejection: %v", err)
+		}
+		_, err = tx.User.Query().ForUpdate(query.SkipLocked).Where(query.User.Email.Equals("bob@example.com")).First(ctx)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// A different unique key must not redirect the update. Check the row

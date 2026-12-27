@@ -48,6 +48,49 @@ Single-row queries (`First`/`FindFirst`/`FindUnique`) return wrapped
 `sql.ErrNoRows` when no row matches (preserving `errors.Is` even with
 `WithErrorHandler`).
 
+### Locking Reads
+
+Inside a writable transaction, use `ForUpdate()` to wait for row locks,
+`ForUpdate(query.NoWait)` to fail immediately on a conflicting lock, or
+`ForUpdate(query.SkipLocked)` to skip locked rows (tested on PostgreSQL 17/18
+and MySQL 8.4 InnoDB; requires a database version supporting the chosen
+syntax):
+
+```go
+err := c.Tx(ctx, func(tx *client.Client) error {
+	f := query.Job
+	jobs, err := tx.Job.Query().Where(f.State.Equals("ready")).
+		OrderBy(f.Id.Asc()).Take(32).ForUpdate(query.SkipLocked).Do(ctx)
+	if err != nil || len(jobs) == 0 {
+		return err
+	}
+	ids := make([]int, len(jobs))
+	for i, job := range jobs {
+		ids[i] = job.Id
+	}
+	n, err := tx.Job.Update().Where(f.Id.In(ids...), f.State.Equals("ready")).
+		Set(f.State.Set("claimed")).DoMany(ctx)
+	if err != nil {
+		return err
+	}
+	if int(n) != len(ids) {
+		return fmt.Errorf("claimed %d of %d jobs", n, len(ids))
+	}
+	return nil
+})
+```
+
+- **Restrictions:** SQLite rejects locking reads. The client also rejects
+  duplicate policies, `Count`, `Include`, queries outside a transaction, and
+  transactions opened with `ReadOnly: true`.
+- **Queue semantics:** both `First` and `Do` lock matching rows. An empty
+  result with `SkipLocked` may mean other workers hold all matching rows—use it
+  only when skipping locked work is acceptable.
+- **Operational hygiene:** set a context timeout even with `NoWait` or
+  `SkipLocked` (other locks can still block), pair a matching index with a
+  deterministic `OrderBy`, keep transactions short, run external work after
+  commit, and plan retries/recovery for abandoned jobs.
+
 ### LIKE Helpers
 
 `Contains`, `StartsWith`, and `EndsWith` escape `%`, `_`, and `\` in input
@@ -131,6 +174,40 @@ member, err := c.Member.UpsertOne(ctx,
   concurrent insert races (`1062`/`1213`); inside an existing transaction,
   `UpsertOne` uses a savepoint and leaves isolation and retries to the caller.
 
+### Conditional Upsert
+
+Use `UpsertOneIf` when a conflict should update an existing row only if a
+guard predicate holds. A missing key still inserts—use a conditional `Update`
+instead when a missing key must stay absent:
+
+```go
+f := query.Record
+row, applied, err := c.Record.UpsertOneIf(ctx, f.Id.Equals(id),
+	[]query.RecordSetClause{f.Id.Set(id), f.Version.Set(version), f.Value.Set(value)},
+	[]query.RecordSetClause{f.Version.Set(version), f.Value.Set(value)},
+	f.Version.Lt(version),
+)
+```
+
+- **Key & predicate rules:** target a global unique key, supply the same
+  non-null key values in `create`, and omit conflict columns from `update`.
+  Empty updates, empty logical groups, and malformed predicates are rejected.
+  Guards use database comparison semantics—both `FALSE` and SQL `NULL` skip the
+  update.
+- **Return values:** check `err` first. An insert or accepted update returns
+  `row, true, nil`; a skipped update (or a trigger suppressing a `RETURNING`
+  row) returns `nil, false, nil`. The `applied` flag does not distinguish
+  inserts from updates or imply that an enclosing transaction has committed.
+- **PostgreSQL & SQLite:** executes a single `ON CONFLICT ... DO UPDATE ...
+  WHERE ... RETURNING` statement (requires a SQLite build supporting
+  `RETURNING`). Updates can use `f.Value.SetExcluded()` to copy the proposed
+  value, and guards can use `f.Version.LtExcluded()` / `GtExcluded()` to
+  compare stored vs incoming values (each referencing its own column).
+- **MySQL:** evaluates the guard in the projection of the locking lookup on the
+  requested key without entering the insert path when rejected. Use bound
+  values—`EXCLUDED` references are rejected. The same transaction, savepoint,
+  and retry rules as `UpsertOne` apply.
+
 ### Bulk Create
 
 ```go
@@ -188,3 +265,33 @@ res, err := c.RawExec(ctx, "UPDATE users SET name = $1 WHERE id = $2", name, id)
 Always pass untrusted values as bind parameters, never concatenated into SQL
 text (see [Security](Security.md#raw-sql-is-trusted-code)). `client.Raw[T]`
 uses reflection to map projection structs; prefer generated CRUD on hot paths.
+
+### Direct Scanning Inside a Transaction
+
+For custom projections or database-specific data-modifying CTEs, write raw SQL
+with driver placeholders and run it through the transaction client
+(`client.Raw[T]`, `tx.RawExec`, or `tx.RawScan`). Avoid `tx.DB()`, which
+returns the underlying pool and can execute outside the transaction:
+
+```go
+err := c.Tx(ctx, func(tx *client.Client) error {
+	return tx.RawScan(ctx, "SELECT id FROM jobs WHERE state = $1", func(rows *sql.Rows) error {
+		for rows.Next() {
+			var id int
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			// Consume id here.
+		}
+		return nil
+	}, "ready")
+})
+```
+
+- `RawScan` closes `rows` on return and checks `rows.Err()`. Return scan or
+  application errors from the callback to abort the transaction.
+- Do not retain `*sql.Rows` past the callback or issue additional SQL on the
+  same transaction while iterating.
+- Multi-table write CTEs follow database-specific snapshot and result
+  semantics—validate the expected result before committing (GCORM never
+  decomposes CTEs into separate statements).

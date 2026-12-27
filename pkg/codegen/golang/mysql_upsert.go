@@ -8,9 +8,9 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
-// mysqlKeyLiterals lists the global keys accepted by a generated MySQL
-// upsert. Use physical column names, matching ConflictColumns at runtime.
-func mysqlKeyLiterals(m *ir.Model) string {
+// upsertKeyLiterals lists the global keys accepted by a generated
+// upsert. Use physical column names, before quoting at runtime.
+func upsertKeyLiterals(m *ir.Model) string {
 	var b strings.Builder
 	b.WriteString("[][]string{")
 	add := func(fields []string) {
@@ -23,7 +23,7 @@ func mysqlKeyLiterals(m *ir.Model) string {
 			if i < 0 {
 				return
 			}
-			cols = append(cols, quoteMySQLIdent(columnName(m.Fields[i])))
+			cols = append(cols, columnName(m.Fields[i]))
 		}
 		slices.Sort(cols)
 		if b.Len() > len("[][]string{") {
@@ -62,14 +62,29 @@ func mysqlKeyLiterals(m *ir.Model) string {
 const mysqlUpsertHelpers = `
 // MySQL's ON DUPLICATE KEY UPDATE can select a different unique key. Lock
 // the requested row and read the result in the same transaction instead.
-func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, dest ...any) error {
+func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, dest ...any) (bool, error) {
+	var skipped bool
 	var conflict error
 	run := func(tx *Client) error {
 		lookup := "SELECT " + columns + " FROM " + table + " WHERE " + predicate + " LIMIT 1 FOR UPDATE"
 		read := func() error {
 			return tx.executor.QueryRowContext(ctx, lookup, keyArgs...).Scan(dest...)
 		}
-		switch err := read(); {
+		// The filter belongs in the projection. Putting it in WHERE would
+		// confuse a rejected update with a missing key and attempt an insert.
+		var err error
+		if guard == "" {
+			err = read()
+		} else {
+			q := "SELECT (" + guard + ") IS TRUE FROM " + table + " WHERE " + predicate + " LIMIT 1 FOR UPDATE"
+			var allowed bool
+			err = tx.executor.QueryRowContext(ctx, q, append(guardArgs, keyArgs...)...).Scan(&allowed)
+			if err == nil && !allowed {
+				skipped = true
+				return nil
+			}
+		}
+		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if conflict != nil {
 				return c.dbError(conflict)
@@ -101,12 +116,11 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 	opts := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	err := c.TxWithOptions(ctx, opts, run)
 	if conflict != nil && ctx.Err() == nil {
-		return c.TxWithOptions(ctx, opts, run)
+		err = c.TxWithOptions(ctx, opts, run)
+	} else if conflict != nil {
+		err = c.dbError(conflict)
 	}
-	if conflict != nil {
-		return c.dbError(conflict)
-	}
-	return err
+	return !skipped && err == nil, err
 }
 
 // Read the driver's error number without requiring a MySQL dependency.
@@ -117,25 +131,5 @@ func mysqlInsertConflict(err error) bool {
 	}
 	n := v.FieldByName("Number")
 	return n.CanUint() && (n.Uint() == 1062 || n.Uint() == 1213)
-}
-
-func mysqlCheckTarget(cols, target []string, values, args []any, keys [][]string) error {
-	for i, col := range target {
-		j := slices.Index(cols, col)
-		if j < 0 {
-			return fmt.Errorf("missing conflict column %s in create", col)
-		}
-		x, y := reflect.Indirect(reflect.ValueOf(values[j])), reflect.Indirect(reflect.ValueOf(args[i]))
-		if !x.IsValid() || !y.IsValid() || !reflect.DeepEqual(x.Interface(), y.Interface()) {
-			return fmt.Errorf("create must match the conflict key %s", col)
-		}
-	}
-	slices.Sort(target)
-	for _, key := range keys {
-		if slices.Equal(target, key) {
-			return nil
-		}
-	}
-	return fmt.Errorf("expected a global unique key")
 }
 `

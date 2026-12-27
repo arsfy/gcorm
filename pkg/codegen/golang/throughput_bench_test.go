@@ -339,6 +339,71 @@ func BenchmarkGeneratedUpsertOne(b *testing.B) {
 	}
 }
 
+func BenchmarkGeneratedUpsertOneIf(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	f := query.Account
+	b.ReportAllocs()
+	for b.Loop() {
+		row, ok, err := c.Account.UpsertOneIf(ctx, f.Email.Equals("ada@example.com"),
+			[]query.AccountSetClause{f.Id.Set("c0001"), f.Email.Set("ada@example.com"), f.Score.Set(42)},
+			[]query.AccountSetClause{f.Score.SetExcluded()}, f.Score.LtExcluded())
+		if err != nil || !ok || row == nil {
+			b.Fatal(row, ok, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedRawRead100(b *testing.B) {
+	c := openBenchClient(b, "100", "postgresql")
+	ctx := context.Background()
+	const statement = "SELECT id, email, name, score, tags, created_at, updated_at FROM accounts"
+	type projection struct {
+		ID        string    "db:\"id\""
+		Email     string    "db:\"email\""
+		Name      string    "db:\"name\""
+		Score     int       "db:\"score\""
+		Tags      string    "db:\"tags\""
+		CreatedAt time.Time "db:\"created_at\""
+		UpdatedAt time.Time "db:\"updated_at\""
+	}
+	for _, mode := range []string{"Raw", "RawScan", "Direct"} {
+		b.Run(mode, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var out []projection
+				scan := func(rows *sql.Rows) error {
+					for rows.Next() {
+						var p projection
+						if err := rows.Scan(&p.ID, &p.Email, &p.Name, &p.Score, &p.Tags, &p.CreatedAt, &p.UpdatedAt); err != nil {
+							return err
+						}
+						out = append(out, p)
+					}
+					return rows.Err()
+				}
+				var err error
+				switch mode {
+				case "Raw":
+					out, err = client.Raw[projection](ctx, c, statement)
+				case "RawScan":
+					err = c.RawScan(ctx, statement, scan)
+				case "Direct":
+					rows, e := c.DB().QueryContext(ctx, statement)
+					if e != nil {
+						b.Fatal(e)
+					}
+					err = scan(rows)
+					rows.Close()
+				}
+				if err != nil || len(out) != 100 || out[0].ID == "" || out[0].CreatedAt.IsZero() {
+					b.Fatal(len(out), err)
+				}
+			}
+		})
+	}
+}
+
 func openRealSQLiteClient(b *testing.B) *client.Client {
 	b.Helper()
 	db, err := sql.Open("sqlite", ":memory:")

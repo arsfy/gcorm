@@ -414,6 +414,53 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 	}
 }
 
+func TestConditionalNilKey(t *testing.T) {
+	for _, dialect := range []string{"postgresql", "sqlite", "mysql"} {
+		c := openFeatureClient(t, dialect)
+		key := query.AccountWhereClause{Field: "code", Operator: "=", Value: []byte(nil)}
+		create := []query.AccountSetClause{{Field: "code", Value: []byte(nil)}}
+		_, ok, err := c.Account.UpsertOneIf(context.Background(), key, create,
+			[]query.AccountSetClause{query.Account.Note.Set("changed")}, query.Account.Note.IsNull())
+		if err == nil || ok || len(captured()) != 0 {
+			t.Fatalf("%s accepted a typed nil key: %v", dialect, err)
+		}
+	}
+}
+
+func TestConditionalSQL(t *testing.T) {
+	ctx := t.Context()
+	for _, dialect := range []string{"postgresql", "sqlite"} {
+		c := openFeatureClient(t, dialect)
+		f := query.Account
+		row, applied, err := c.Account.UpsertOneIf(ctx, f.Code.Equals("a"),
+			[]query.AccountSetClause{f.Code.Set("a"), f.Email.Set("mail")},
+			[]query.AccountSetClause{f.Email.SetExcluded(), f.Tenant.Set("tenant")},
+			f.AND(f.Note.IsNull(), f.Tenant.Equals("previous")))
+		if err != nil || applied || row != nil {
+			t.Fatal(row, applied, err)
+		}
+		stmts := captured()
+		want := "DO UPDATE SET \"email\" = EXCLUDED.\"email\", \"tenant\" = $3 WHERE (gco_target.\"note\" IS NULL AND gco_target.\"tenant\" = $4) RETURNING"
+		if dialect == "sqlite" {
+			want = strings.NewReplacer("$3", "?", "$4", "?").Replace(want)
+		}
+		if len(stmts) != 1 || !strings.Contains(stmts[0].query, want) || !reflect.DeepEqual(stmts[0].args, []driver.Value{"a", "mail", "tenant", "previous"}) {
+			t.Fatalf("unexpected SQL: %#v", stmts)
+		}
+	}
+	for _, dialect := range []string{"postgresql", "mysql"} {
+		c := openFeatureClient(t, dialect)
+		err := c.Tx(ctx, func(tx *client.Client) error {
+			_, err := tx.Account.Query().Take(5).ForUpdate(query.SkipLocked).Do(ctx)
+			return err
+		})
+		stmts := captured()
+		if err != nil || len(stmts) != 1 || !strings.HasSuffix(stmts[0].query, " LIMIT 5 FOR UPDATE SKIP LOCKED") {
+			t.Fatal(stmts, err)
+		}
+	}
+}
+
 func TestUpsertConflictTargets(t *testing.T) {
 	ctx := context.Background()
 

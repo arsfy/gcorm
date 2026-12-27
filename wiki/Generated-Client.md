@@ -7,6 +7,12 @@
 - `gen/query`: type-safe predicates, setters, ordering, and input structs.
 - `gen/model`: Go structs and enum constants.
 
+Regenerate all three packages together when upgrading. The model names
+`LockPolicy`, `NoWait`, `SkipLocked`, `ExcludedColumn`, and `RawScan` conflict
+with generated identifiers. See [locking reads](Querying.md#locking-reads),
+[conditional upsert](Querying.md#conditional-upsert), and
+[transactional scanning](Querying.md#direct-scanning-inside-a-transaction).
+
 ## Setup & Lifetime
 
 Import the matching `database/sql` driver (see [Installation](Installation.md#database-drivers))

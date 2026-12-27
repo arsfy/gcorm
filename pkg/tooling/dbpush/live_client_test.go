@@ -14,7 +14,7 @@ import (
 // only its own schema, database or file as the workload target.
 func TestLiveGeneratedClient(t *testing.T) {
 	mode := os.Getenv("GCO_RUN_LIVE")
-	if mode != "1" && mode != "load" {
+	if mode != "1" && mode != "load" && mode != "builder" {
 		t.Skip("set GCO_RUN_LIVE=1 to run the live client workload")
 	}
 	for _, provider := range []string{"postgresql", "mysql", "sqlite"} {
@@ -31,7 +31,7 @@ func TestLiveGeneratedClient(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := t.TempDir()
-			for _, path := range []string{"../../../go.mod", "../../../go.sum", "testdata/ledger_test.go"} {
+			for _, path := range []string{"../../../go.mod", "../../../go.sum", "testdata/ledger_test.go", "testdata/builder_test.go"} {
 				data, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
@@ -52,6 +52,8 @@ func TestLiveGeneratedClient(t *testing.T) {
 			args := []string{"test", "-count=1", "-v"}
 			if mode == "load" {
 				args = append(args, "-run", "^TestMixedLoad$")
+			} else if mode == "builder" {
+				args = append(args, "-run", "^TestBuilder")
 			}
 			cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
 			cmd.Dir = dir

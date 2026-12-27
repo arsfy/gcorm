@@ -213,6 +213,9 @@ func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, base
 				return nil, err
 			}
 		}
+		if i == 0 {
+			content = append(content, sharedQueryTypes...)
+		}
 		files = append(files, &GeneratedFile{
 			Path:    filepath.Join("query", strings.ToLower(model.Name)+".go"),
 			Content: content,
@@ -239,6 +242,10 @@ func validateSchemaNames(s *ir.Schema) error {
 	// file (strings.ToLower(name) + ".go") and would overwrite each other.
 	seenLower := make(map[string]string, len(s.Models))
 	for _, m := range s.Models {
+		switch m.Name {
+		case "NoWait", "SkipLocked", "LockPolicy", "ExcludedColumn", "RawScan":
+			return fmt.Errorf("model name %q conflicts with a generated client or query identifier", m.Name)
+		}
 		key := strings.ToLower(m.Name)
 		if prev, ok := seenLower[key]; ok {
 			return fmt.Errorf("model names %q and %q collide: both generate query/%s.go", prev, m.Name, key)
@@ -458,7 +465,7 @@ var (
 		"isNumeric":         isNumericField,
 		"uniqueFields":      uniqueFields,
 		"upsertIndexGuard":  upsertIndexGuard,
-		"mysqlKeys":         mysqlKeyLiterals,
+		"upsertKeys":        upsertKeyLiterals,
 		"hasRelations":      hasRelationFields,
 		"createInputValues": createInputValues,
 		"scalarColNamesCSV": scalarColNamesCSV,
