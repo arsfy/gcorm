@@ -40,9 +40,9 @@ GCO_RUN_GENERATED_BENCH=1 go test -v -count=1 ./pkg/codegen/golang \
 go test -run '^$' -bench '^Benchmark(Compile|Codegen)' -benchmem \
   -cpu=1 -benchtime=1s -count=3 ./pkg/schema/compiler ./pkg/codegen/golang
 
-# Inbox fixture (10 models, 2 PG schemas, checks, partial indexes, 3 functions, 3 shared triggers, 1 seed)
-# Set GCO_TEST_POSTGRES_URL to also run BenchmarkPostgresInboxPush against a live PostgreSQL.
-go test -run '^$' -bench '^(BenchmarkInbox|BenchmarkPostgresInboxPush)$' \
+# Multi-schema fixture (10 models, 2 PG schemas, checks, partial indexes, 3 functions, 3 shared triggers, 1 seed)
+# Set GCO_TEST_POSTGRES_URL to also run BenchmarkPostgresMultiSchemaPush against a live PostgreSQL.
+go test -run '^$' -bench '^(BenchmarkMultiSchema|BenchmarkPostgresMultiSchemaPush)$' \
   -benchmem -benchtime=1s -count=3 ./pkg/tooling/dbpush
 ```
 
@@ -55,10 +55,28 @@ Sample medians on Apple M1 Pro (`darwin/arm64`, Go 1.27):
 | Compile 4-model schema (`testdata/full_schema.gcorm`) | ~40 µs | ~42 KB | ~240 |
 | Generate Go client (4-model schema) | ~151 µs | ~315 KB | ~610 |
 | Compile wide indexed model (100 cols, 40 unique indexes) | ~148 µs | ~237 KB | ~1,035 |
-| Inbox fixture: compile `MapFS` (10 models + SQL files) | ~107 µs | ~134 KB | ~847 |
-| Inbox fixture: diff unchanged schemas | ~34 µs | ~26 KB | ~489 |
-| Inbox fixture: plan & render initial DDL | ~57 µs | ~83 KB | ~945 |
-| Live local PG 17 inbox dry-run / no-op push (warm pool) | ~20–26 ms | — | — |
+| Previous 10-model baseline, compile `MapFS` | ~107 µs | ~134 KB | ~847 |
+| Previous 10-model baseline, diff unchanged schemas | ~34 µs | ~26 KB | ~489 |
+| Previous 10-model baseline, plan and render initial DDL | ~57 µs | ~83 KB | ~945 |
+| Previous local PG 17 baseline, dry-run / no-op push (warm pool) | ~20–26 ms | — | — |
+
+### Multi-schema benchmarks
+
+The current fixture in `testdata/multischema` keeps the same model and schema
+counts. It exercises a cross-schema foreign key, a partial unique index,
+identity columns, checks, shared audit triggers and an idempotent seed.
+The table shows medians of three runs on Apple M1 Pro with Go 1.27.5.
+The live cases include compilation and use a warm pool against local
+PostgreSQL 17.12 in Docker.
+
+| Workload | Time/op | Bytes/op | Allocs/op |
+| --- | ---: | ---: | ---: |
+| Compile schema and SQL files (`CompileMapFS`) | 115.9 µs | 135,822 | 861 |
+| Diff identical schemas (`DiffUnchanged`) | 35.3 µs | 27,000 | 515 |
+| Plan and render initial DDL (`InitialDDL`) | 62.0 µs | 83,789 | 943 |
+| Preview a push (`DryRun`) | 20.4 ms | 456,731 | 5,007 |
+| Push without a seed (`NoSeed`) | 26.7 ms | 473,225 | 5,082 |
+| Push with an idempotent seed (`Idempotent`) | 24.2 ms | 474,310 | 5,152 |
 
 **Tooling performance notes:**
 - In live PostgreSQL pushes, catalog round trips, advisory lock acquisition,

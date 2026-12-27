@@ -110,17 +110,17 @@ jobs:
           set -o pipefail
           {
             go test -race -v -count=1 ./pkg/runtime/dialect -run '^TestPostgreSQLClassifyErrorAgainstServer$'
-            go test -race -v -count=1 ./pkg/tooling/introspect -run '^TestIntrospectPostgres(SchemaCompiles|InboxRoundTrip)$'
+            go test -race -v -count=1 ./pkg/tooling/introspect -run '^TestIntrospectPostgres(SchemaCompiles|MultiSchemaRoundTrip)$'
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPostgres(Push|Preview|Partition|Function|Probes|IndexNormalization)'
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTrigger(Lifecycle|UpdateOfColumns)$/^postgresql$'
             go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestPostgres(Migration|Index(Predicate|Expression|Normalizer))'
-            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientPostgres(Runtime|Inbox)$'
+            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientPostgres(Runtime|MultiSchema)$'
           } | tee pg-integration.log
           if grep -E '^--- SKIP:|^\s+--- SKIP:' pg-integration.log; then
             echo "Unexpected skipped PostgreSQL integration test!"
             exit 1
           fi
-          for test in TestPostgresPushInboxRoundTrip TestPostgresPushInboxEdits \
+          for test in TestPostgresPushMultiSchemaRoundTrip TestPostgresPushMultiSchemaEdits \
             TestPostgresPushPartialUnique TestPostgresPushUnmanagedIndex \
             TestPostgresPushChecks TestPostgresPushIdentityMode \
             TestPostgresPushFunctions TestPostgresPushSharedTrigger \
@@ -129,9 +129,9 @@ jobs:
             TestPostgresPartitionTriggerDoesNotForceFunctionReview \
             TestPostgresFunctionPreservesUnsupportedReason \
             TestPostgresProbesWithExistingTempTablesAndQuotedNames \
-            TestPostgresMigrationInboxLifecycle TestPostgresMigrationFunctionDependencies \
+            TestPostgresMigrationMultiSchemaLifecycle TestPostgresMigrationFunctionDependencies \
             TestPostgresMigrationRefusesReboundTrigger \
-            TestIntrospectPostgresInboxRoundTrip TestGeneratedClientPostgresInbox; do
+            TestIntrospectPostgresMultiSchemaRoundTrip TestGeneratedClientPostgresMultiSchema; do
             if ! grep -q "^--- PASS: $test (" pg-integration.log; then
               echo "Missing PostgreSQL test result for $test"
               exit 1

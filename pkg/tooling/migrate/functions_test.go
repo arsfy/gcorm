@@ -8,7 +8,7 @@ import (
 )
 
 func TestFunctionDiff(t *testing.T) {
-	f := &ir.Function{Schema: "inbox", Name: "Test", DBName: "test", Body: "SELECT 'a  b';", Language: "sql", Returns: "text"}
+	f := &ir.Function{Schema: "aux", Name: "Test", DBName: "test", Body: "SELECT 'a  b';", Language: "sql", Returns: "text"}
 	old := &ir.Schema{Functions: []*ir.Function{f}}
 	edit := *f
 	edit.Body = "SELECT 'a b';"
@@ -23,7 +23,7 @@ func TestFunctionDiff(t *testing.T) {
 		t.Fatal(cs)
 	}
 	// Renaming a parameter while keeping input types identical cannot use CREATE OR REPLACE blindly.
-	paramOld := &ir.Function{Schema: "inbox", Name: "ParamFn", DBName: "param_fn", Parameters: []ir.Parameter{{Name: "p_old", Type: "bigint"}}, Body: "SELECT p_old;", Language: "sql", Returns: "bigint"}
+	paramOld := &ir.Function{Schema: "aux", Name: "ParamFn", DBName: "param_fn", Parameters: []ir.Parameter{{Name: "p_old", Type: "bigint"}}, Body: "SELECT p_old;", Language: "sql", Returns: "bigint"}
 	paramNew := *paramOld
 	paramNew.Parameters = []ir.Parameter{{Name: "p_new", Type: "bigint"}}
 	paramNew.Body = "SELECT p_new;"
@@ -31,21 +31,21 @@ func TestFunctionDiff(t *testing.T) {
 		t.Fatalf("expected parameter rename rejection, got %+v", cs)
 	}
 	// Multiple replaced functions restore in dependency order during down migration.
-	depOld := &ir.Function{Schema: "inbox", Name: "Base", DBName: "base", Body: "SELECT 1;", Language: "sql", Returns: "integer"}
+	depOld := &ir.Function{Schema: "aux", Name: "Base", DBName: "base", Body: "SELECT 1;", Language: "sql", Returns: "integer"}
 	depNew := *depOld
 	depNew.Body = "SELECT 2;"
-	useOld := &ir.Function{Schema: "inbox", Name: "Top", DBName: "top", Body: "SELECT inbox.base();", Language: "sql", Returns: "integer", DependsOn: []string{"Base"}}
+	useOld := &ir.Function{Schema: "aux", Name: "Top", DBName: "top", Body: "SELECT aux.base();", Language: "sql", Returns: "integer", DependsOn: []string{"Base"}}
 	useNew := *useOld
-	useNew.Body = "SELECT inbox.base() + 1;"
+	useNew.Body = "SELECT aux.base() + 1;"
 	downRepl := DDLGenerator{Dialect: "postgresql"}.GenerateDown(Diff(
 		&ir.Schema{Functions: []*ir.Function{useOld, depOld}},
 		&ir.Schema{Functions: []*ir.Function{&useNew, &depNew}},
 	))
-	requireOrder(t, downRepl, `CREATE OR REPLACE FUNCTION "inbox"."base"`, `CREATE OR REPLACE FUNCTION "inbox"."top"`)
+	requireOrder(t, downRepl, `CREATE OR REPLACE FUNCTION "aux"."base"`, `CREATE OR REPLACE FUNCTION "aux"."top"`)
 
 	edit.Returns = "text"
 	edit.Parameters = []ir.Parameter{{Name: "x", Type: "bigint"}}
-	if cs := Diff(old, next); len(cs.Changes) != 2 || !strings.Contains(gen.GenerateUp(cs), `DROP FUNCTION "inbox"."test"();`) {
+	if cs := Diff(old, next); len(cs.Changes) != 2 || !strings.Contains(gen.GenerateUp(cs), `DROP FUNCTION "aux"."test"();`) {
 		t.Fatal(cs)
 	}
 	f.External = true

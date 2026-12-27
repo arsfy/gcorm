@@ -1,0 +1,104 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schema   = "{{b}}"
+}
+
+model Dataset {
+  datasetId BigInt   @id @map("dataset_id")
+  samples   Sample[]
+
+  @@map("dataset")
+}
+
+model Sample {
+  id        BigInt    @id @default(autoincrement())
+  datasetId BigInt    @map("dataset_id")
+  dataset   Dataset   @relation(fields: [datasetId], references: [datasetId], onDelete: Cascade)
+  slot      BigInt?
+  kind      String    @db.Text
+  retiredAt DateTime? @map("retired_at") @db.Timestamptz(6)
+  total     Int       @default(1)
+
+  @@unique([datasetId, slot], name: "one_active_sample", where: "kind = 'primary' AND retired_at IS NULL")
+  @@unmanagedIndex("by_total")
+  @@schema("{{b}}_aux")
+  @@map("sample")
+}
+
+model RunState {
+  singleton Boolean @id @default(true)
+  revision  BigInt  @default(0)
+
+  @@check(name: "singleton_only", expression: "singleton")
+  @@schema("{{b}}_aux")
+  @@map("run_state")
+}
+
+model TreeNode {
+  id       BigInt  @id @identity(ByDefault)
+  kind     String  @db.Text
+  encoding String  @db.Text
+  parentId BigInt? @map("parent_id")
+
+  @@check(name: "node_kind", expression: "kind IN ('root', 'child')")
+  @@check(name: "node_encoding", expression: "encoding IN ('plain', 'binary')")
+  @@check(name: "node_parent", expression: "(kind = 'child') = (parent_id IS NOT NULL)")
+  @@schema("{{b}}_aux")
+  @@map("tree_node")
+}
+
+model ImportRow {
+  id        BigInt @id @identity(Always)
+  slot      BigInt
+  sourceKey BigInt @unique @map("source_key")
+
+  @@schema("{{b}}_aux")
+  @@map("import_row")
+}
+
+model ScanLog {
+  id        BigInt @id @default(autoincrement())
+  datasetId BigInt @map("dataset_id")
+
+  @@schema("{{b}}_aux")
+  @@map("scan_log")
+}
+
+model Audit {
+  id          BigInt @id @default(autoincrement())
+  sourceTable String @map("source_table") @db.Text
+  sourceId    BigInt @map("source_id")
+  op          String @db.Text
+
+  @@schema("{{b}}_aux")
+  @@map("audit")
+}
+
+model SourceA {
+  aKey    BigInt @id @map("a_key")
+  payload String @db.Text
+  version Int    @default(0)
+
+  @@map("source_a")
+  @@index([version], name: "by_total")
+  @@trigger(name: "audit_a", timing: After, events: [Insert, Delete, Update], columns: [payload], function: AuditChange, args: ["a_key"])
+}
+
+model SourceB {
+  bKey    BigInt @id @map("b_key")
+  payload String @db.Text
+  version Int    @default(0)
+
+  @@map("source_b")
+  @@trigger(name: "audit_b", timing: After, events: [Insert, Delete, Update], columns: [payload], function: AuditChange, args: ["b_key"])
+}
+
+model SourceC {
+  cKey    BigInt @id @map("c_key")
+  payload String @db.Text
+  version Int    @default(0)
+
+  @@map("source_c")
+  @@trigger(name: "audit_c", timing: After, events: [Insert, Delete, Update], columns: [payload], function: AuditChange, args: ["c_key"])
+}

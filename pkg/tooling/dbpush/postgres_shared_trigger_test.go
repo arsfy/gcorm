@@ -28,21 +28,21 @@ const sharedAudit = `model Audit {
 
 func TestPostgresPushSharedTrigger(t *testing.T) {
 	p := openPostgresPushDB(t)
-	tables := []string{"comment", "reply", "message"}
-	keys := []string{"cid", "rid", "mid"}
-	models := []string{"Comment", "Reply", "SystemMessage"}
+	tables := []string{"source_a", "source_b", "source_c"}
+	keys := []string{"a_key", "b_key", "c_key"}
+	models := []string{"SourceA", "SourceB", "SourceC"}
 	schema := func(first int) string {
 		var b strings.Builder
 		b.WriteString(sharedAudit)
 		for i, table := range tables {
 			fmt.Fprintf(&b, `model %s {
  %s BigInt @id
- content String @map("body")
- likes Int @default(0)
+ payload String @map("body")
+ version Int @default(0)
  @@map(%q)
 `, models[i], keys[i], table)
 			if i >= first {
-				fmt.Fprintf(&b, ` @@trigger(name:"watch",timing:After,events:[Insert,Delete,Update],columns:[content],function:Watch,args:[%q,"a'b",""])
+				fmt.Fprintf(&b, ` @@trigger(name:"watch",timing:After,events:[Insert,Delete,Update],columns:[payload],function:Watch,args:[%q,"a'b",""])
 `, keys[i])
 			}
 			b.WriteString("}\n")
@@ -54,7 +54,7 @@ func TestPostgresPushSharedTrigger(t *testing.T) {
 	audit := p.base + "_log.audit"
 	for i, table := range tables {
 		p.exec("INSERT INTO " + table + " (" + keys[i] + ",body) VALUES(7,'one')")
-		p.exec("UPDATE " + table + " SET likes=1")
+		p.exec("UPDATE " + table + " SET version=1")
 		p.exec("UPDATE " + table + " SET body='two'")
 		p.exec("DELETE FROM " + table)
 		p.check("INSERT,UPDATE,DELETE", "SELECT string_agg(op,',' ORDER BY id) FROM "+audit+" WHERE src=$1 AND key=7 AND arg=$2", table, "a'b")
@@ -75,12 +75,12 @@ func TestPostgresPushSharedTrigger(t *testing.T) {
 	p.push(schema(3), true)
 	p.requireNoop(schema(3))
 	p.check("true", "SELECT to_regprocedure('"+p.base+"_log.watch()') IS NOT NULL")
-	p.exec("CREATE TRIGGER watch AFTER INSERT OR DELETE OR UPDATE OF body ON message FOR EACH ROW EXECUTE FUNCTION " + p.base + "_log.watch('mid','a''b','')")
+	p.exec("CREATE TRIGGER watch AFTER INSERT OR DELETE OR UPDATE OF body ON source_c FOR EACH ROW EXECUTE FUNCTION " + p.base + "_log.watch('c_key','a''b','')")
 	opts := Options{SchemaFS: triggerFS(p.content(schema(2))), DatabaseURL: p.dsn, AllowDestructive: true}
 	if _, err := Push(t.Context(), p.db, opts); err == nil || !strings.Contains(err.Error(), "external trigger") {
 		t.Fatal(err)
 	}
-	opts.AdoptTriggers = []string{"SystemMessage.watch"}
+	opts.AdoptTriggers = []string{"SourceC.watch"}
 	if result, err := Push(t.Context(), p.db, opts); err != nil || !result.Noop || len(result.AppliedAdoptions) != 1 {
 		t.Fatal(result, err)
 	}
@@ -137,33 +137,33 @@ model Other {
 
 func TestPostgresPushExternalTriggerDependencies(t *testing.T) {
 	p := openPostgresPushDB(t)
-	const keep = `model Clock { id Int @id }`
+	const keep = `model RunState { id Int @id }`
 	const source = keep + `
-model Comment {
+model SourceA {
  id Int @id
- content String? @map("body")
- likes Int?
- @@map("comment")
+ payload String? @map("body")
+ version Int?
+ @@map("source_a")
 }`
 	p.push(source, false)
 	p.exec("CREATE FUNCTION outside() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$")
-	p.exec("CREATE TRIGGER other BEFORE UPDATE OF body ON comment FOR EACH ROW EXECUTE FUNCTION outside()")
-	p.exec("CREATE TRIGGER statement AFTER TRUNCATE ON comment FOR EACH STATEMENT EXECUTE FUNCTION outside()")
+	p.exec("CREATE TRIGGER other BEFORE UPDATE OF body ON source_a FOR EACH ROW EXECUTE FUNCTION outside()")
+	p.exec("CREATE TRIGGER statement AFTER TRUNCATE ON source_a FOR EACH STATEMENT EXECUTE FUNCTION outside()")
 	p.requireNoop(source)
-	withoutLikes := strings.Replace(source, "likes Int?", "", 1)
-	p.push(withoutLikes, true)
-	for _, target := range []string{keep, strings.Replace(withoutLikes, `content String? @map("body")`, "", 1)} {
+	withoutVersion := strings.Replace(source, "version Int?", "", 1)
+	p.push(withoutVersion, true)
+	for _, target := range []string{keep, strings.Replace(withoutVersion, `payload String? @map("body")`, "", 1)} {
 		for _, dryRun := range []bool{true, false} {
 			_, err := Push(t.Context(), p.db, Options{
 				SchemaFS: triggerFS(p.content(target)), DatabaseURL: p.dsn, DryRun: dryRun, AllowDestructive: true,
 			})
-			if err == nil || !strings.Contains(err.Error(), "external trigger") || !strings.Contains(err.Error(), "comment") {
+			if err == nil || !strings.Contains(err.Error(), "external trigger") || !strings.Contains(err.Error(), "source_a") {
 				t.Fatal(err)
 			}
 		}
 	}
-	p.check("2", "SELECT count(*) FROM pg_trigger WHERE tgrelid='comment'::regclass AND NOT tgisinternal")
-	p.requireNoop(withoutLikes)
+	p.check("2", "SELECT count(*) FROM pg_trigger WHERE tgrelid='source_a'::regclass AND NOT tgisinternal")
+	p.requireNoop(withoutVersion)
 }
 
 func TestPostgresPushDoesNotDropReboundSharedTrigger(t *testing.T) {

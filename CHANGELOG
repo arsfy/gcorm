@@ -18,7 +18,7 @@
 - CLI `db push --dry-run`, repeatable `--adopt-function` and
   `--adopt-trigger` flags, `introspect --schema` for project-aware exports,
   and `fmt --schema` for recursive formatting.
-- Inbox integration fixtures, generated-client tests, migration rollback
+- Cross-schema PostgreSQL integration fixtures, generated-client tests, migration rollback
   tests, concurrent CLI initialization and reproducible planner benchmarks.
 
 ### Changed

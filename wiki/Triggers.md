@@ -66,38 +66,38 @@ model Audit {
   op       String
 
   @@map("audit")
-  @@schema("inbox")
+  @@schema("aux")
 }
 
-function InboxSourceChange {
-  schema     = "inbox"
-  name       = "source_change"
+function AuditChange {
+  schema     = "aux"
+  name       = "audit_change"
   parameters = []
   returns    = "trigger"
   language   = "plpgsql"
-  body       = sqlFile("functions/source_change.sql")
+  body       = sqlFile("functions/audit_change.sql")
   dependsOn  = [Audit]
 }
 
-model Comment {
-  cid     BigInt @id
-  content String @map("body")
-  likes   Int    @default(0)
+model SourceA {
+  aKey    BigInt @id @map("a_key")
+  payload String @map("body")
+  version Int    @default(0)
 
-  @@map("comment")
+  @@map("source_a")
   @@trigger(
-    name: "inbox_comment",
+    name: "audit_a",
     timing: After,
     events: [Insert, Delete, Update],
-    columns: [content],
-    function: InboxSourceChange,
-    args: ["cid"]
+    columns: [payload],
+    function: AuditChange,
+    args: ["a_key"]
   )
 }
 ```
 
 ```sql
--- functions/source_change.sql
+-- functions/audit_change.sql
 DECLARE
   row_data jsonb;
 BEGIN
@@ -106,7 +106,7 @@ BEGIN
   ELSE
     row_data := to_jsonb(NEW);
   END IF;
-  INSERT INTO inbox.audit(source, source_id, op)
+  INSERT INTO aux.audit(source, source_id, op)
   VALUES (TG_TABLE_NAME, (row_data ->> TG_ARGV[0])::bigint, TG_OP);
   RETURN NULL;
 END;

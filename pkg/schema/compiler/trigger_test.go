@@ -161,7 +161,7 @@ func TestCompileRejectsInvalidTriggerColumns(t *testing.T) {
 
 func TestCompileTriggerReference(t *testing.T) {
 	const decl = `function Watch {
- schema="inbox"
+ schema="aux"
  name="watch"
  parameters=[]
  language="plpgsql"
@@ -178,7 +178,7 @@ func TestCompileTriggerReference(t *testing.T) {
 		t.Fatal(r.Errors)
 	}
 	tr := r.Schema.Models[0].Triggers[0]
-	if tr.FunctionName != "watch" || tr.FunctionSchema != "inbox" || len(tr.Events) != 2 || len(tr.Args) != 2 || tr.Args[0] != "" {
+	if tr.FunctionName != "watch" || tr.FunctionSchema != "aux" || len(tr.Events) != 2 || len(tr.Args) != 2 || tr.Args[0] != "" {
 		t.Fatal(tr)
 	}
 	for _, bad := range []struct{ expr, want string }{

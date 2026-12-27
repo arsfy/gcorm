@@ -98,8 +98,8 @@ Declare `@@unmanagedIndex("by_total")` on the model to delegate ownership:
 
    ```sh
    gco db push --schema schema --dry-run \
-     --adopt-function InboxSourceChange \
-     --adopt-trigger Comment.inbox_comment
+     --adopt-function AuditChange \
+     --adopt-trigger SourceA.audit_a
    ```
 
 4. **Apply and verify:** inspect signatures, bodies (internal whitespace is

@@ -87,8 +87,8 @@ path and bytes are included in `SchemaHash`).
 | `Warnings` | Missing external indexes and preserved unsupported catalog objects |
 
 For reviewed adoption of existing PostgreSQL objects, set
-`Options.AdoptFunctions` (e.g. `[]string{"InboxSourceChange"}`) and
-`Options.AdoptTriggers` (e.g. `[]string{"Comment.inbox_comment"}`). Live
+`Options.AdoptFunctions` (e.g. `[]string{"AuditChange"}`) and
+`Options.AdoptTriggers` (e.g. `[]string{"SourceA.audit_a"}`). Live
 introspection is required; see
 [Adopting an existing PostgreSQL project](DB-Push.md#adopting-an-existing-postgresql-project).
 

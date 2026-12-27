@@ -525,7 +525,7 @@ func TestIndexWithFieldReferences(t *testing.T) {
 func TestIndexWithPredicateAndColumnOptions(t *testing.T) {
 	doc := &ast.Document{
 		Models: []ast.ModelDecl{{
-			Name: "Announcement",
+			Name: "Dataset",
 			Fields: []ast.FieldDecl{
 				{Name: "id", Type: ast.FieldType{Name: "Int"}},
 				{Name: "status", Type: ast.FieldType{Name: "Int"}},
@@ -536,7 +536,7 @@ func TestIndexWithPredicateAndColumnOptions(t *testing.T) {
 				IsModelLevel: true,
 				Args: []ast.AttributeArg{
 					posArg(arrayLit(ident("status"), ident("publishedAt"))),
-					namedArg("name", strLit("IDX_ANNOUNCEMENTS_USER")),
+					namedArg("name", strLit("IDX_DATASETS_ACTIVE")),
 					namedArg("where", strLit("status = 1 AND published_at IS NOT NULL")),
 					namedArg("sort", arrayLit(ident("Desc"), ident("Asc"))),
 					namedArg("nulls", arrayLit(ident("Last"), ident("Last"))),
@@ -720,7 +720,7 @@ func TestRejectsMalformedDatasource(t *testing.T) {
 }
 
 func TestPostgresIndexOwnershipDefaultScope(t *testing.T) {
-	for _, settings := range []string{"", "  schemas = [\"public\",\"inbox\"]\n"} {
+	for _, settings := range []string{"", "  schemas = [\"public\",\"aux\"]\n"} {
 		src := datasourceBlock("postgresql", settings) + `
 model First {
  id Int @id
@@ -734,7 +734,7 @@ model Second {
 		requireErrors(t, validateSource(t, src), "conflicts with a managed index or key")
 		requireErrors(t, validateSource(t, strings.Replace(src, `@@unmanagedIndex("shared")`, `@@index([id],name:"shared")`, 1)), "duplicate index name")
 		requireErrors(t, validateSource(t, strings.Replace(src, `@@unmanagedIndex("shared")`, `@@unmanagedIndex("First_pkey")`, 1)), "conflicts with a managed index or key")
-		requireNoErrors(t, validateSource(t, strings.Replace(src, `@@schema("public")`, `@@schema("inbox")`, 1)))
+		requireNoErrors(t, validateSource(t, strings.Replace(src, `@@schema("public")`, `@@schema("aux")`, 1)))
 	}
 }
 

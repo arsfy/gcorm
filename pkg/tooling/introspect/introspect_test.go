@@ -934,17 +934,17 @@ func TestPartialUniqueExport(t *testing.T) {
 }
 
 func TestCheckConstraintExport(t *testing.T) {
-	src := GenerateSchema("postgresql", []TableInfo{{Name: "clock", Columns: []ColumnInfo{{Name: "singleton", DataType: "boolean", IsPrimaryKey: true}}, Checks: []*ir.Check{{Name: "clock_true", Expression: "singleton"}, {Name: "legacy", Expression: "false", Unsupported: "NOT VALID"}}}})
-	r := compiler.CompileFile("clock.gcorm", []byte(src))
+	src := GenerateSchema("postgresql", []TableInfo{{Name: "run_state", Columns: []ColumnInfo{{Name: "singleton", DataType: "boolean", IsPrimaryKey: true}}, Checks: []*ir.Check{{Name: "singleton_only", Expression: "singleton"}, {Name: "legacy", Expression: "false", Unsupported: "NOT VALID"}}}})
+	r := compiler.CompileFile("run_state.gcorm", []byte(src))
 	if r.HasErrors() || len(r.Schema.Models[0].Checks) != 1 || !strings.Contains(src, "NOT VALID") {
 		t.Fatalf("%s: %v", src, r.Errors)
 	}
 }
 
 func TestFunctionExportPreservesLogicalReferences(t *testing.T) {
-	s := &ir.Schema{Live: true, Models: []*ir.Model{{Name: "notes", DBName: "notes", Schema: "inbox", Fields: []*ir.Field{{Name: "id", ScalarType: "Int", IsID: true}}}},
-		Functions: []*ir.Function{{Name: "NoteCount", Schema: "inbox", DBName: "note_count", Language: "sql", Body: "SELECT count(*) FROM inbox.notes;", Returns: "bigint", DependsOn: []string{"Note"}}, {Name: "External", DBName: "outside", External: true}}}
-	prior := &ir.Schema{Models: []*ir.Model{{Name: "Note", DBName: "notes", Schema: "inbox"}}}
+	s := &ir.Schema{Live: true, Models: []*ir.Model{{Name: "notes", DBName: "notes", Schema: "aux", Fields: []*ir.Field{{Name: "id", ScalarType: "Int", IsID: true}}}},
+		Functions: []*ir.Function{{Name: "NoteCount", Schema: "aux", DBName: "note_count", Language: "sql", Body: "SELECT count(*) FROM aux.notes;", Returns: "bigint", DependsOn: []string{"Note"}}, {Name: "External", DBName: "outside", External: true}}}
+	prior := &ir.Schema{Models: []*ir.Model{{Name: "Note", DBName: "notes", Schema: "aux"}}}
 	source := GenerateProject("postgresql", "public", s, prior)
 	r := compiler.CompileFile("new.gcorm", []byte(source))
 	if r.HasErrors() || len(r.Schema.Functions) != 1 || r.Schema.Functions[0].DependsOn[0] != "Note" {

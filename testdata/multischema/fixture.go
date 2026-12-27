@@ -1,5 +1,6 @@
-// Package inbox holds the shared PostgreSQL acceptance fixtures.
-package inbox
+// Package multischema provides a PostgreSQL project for testing cross-schema
+// references, constraint changes, shared trigger functions and seed execution.
+package multischema
 
 import (
 	"embed"
@@ -16,7 +17,7 @@ var Files embed.FS
 //go:embed existing.sql
 var existing string
 
-// Existing provisions a pre-existing application without using gcorm DDL.
+// Existing creates tables, functions, grants and sample data without using gcorm DDL.
 func Existing(base string) string { return strings.ReplaceAll(existing, "{{b}}", base) }
 
 // Project assigns the isolated test namespaces to all schema and SQL inputs.

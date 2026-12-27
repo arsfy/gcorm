@@ -844,11 +844,11 @@ func TestLegacyV029ManifestSnapshotRoundTrip(t *testing.T) {
   "createdAt": "2026-04-19T00:00:00Z",
   "toolVersion": "0.2.9",
   "schemaSnapshot": {
-    "Datasource": {"Name": "db", "Provider": "postgresql", "URL": "env(\"DATABASE_URL\")", "URLIsEnv": true, "EnvVar": "DATABASE_URL", "Schema": "inbox"},
+    "Datasource": {"Name": "db", "Provider": "postgresql", "URL": "env(\"DATABASE_URL\")", "URLIsEnv": true, "EnvVar": "DATABASE_URL", "Schema": "aux"},
     "Models": [{
       "Name": "Item",
       "DBName": "item",
-      "Schema": "inbox",
+      "Schema": "aux",
       "Fields": [
         {"Name": "id", "DBName": "id", "Type": 0, "ScalarType": "BigInt", "IsID": true, "Default": {"IsFunction": true, "FuncName": "autoincrement"}},
         {"Name": "note", "DBName": "note", "Type": 0, "ScalarType": "String"}
@@ -885,13 +885,13 @@ func TestLegacyV029ManifestSnapshotRoundTrip(t *testing.T) {
 	const src = `datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
-  schema   = "inbox"
+  schema   = "aux"
 }
 model Item {
   id   BigInt @id @default(autoincrement())
   note String
   @@map("item")
-  @@schema("inbox")
+  @@schema("aux")
   @@trigger(name: "item_audit", timing: After, event: Update, columns: [note], body: "BEGIN RETURN NEW; END;")
 }`
 	compile := func(text string) *ir.Schema {

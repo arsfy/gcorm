@@ -8,15 +8,15 @@ import (
 
 func TestCompilePartialUnique(t *testing.T) {
 	compile := func(provider, attr string) *CompileResult {
-		return CompileFile("notice.gcorm", []byte(fmt.Sprintf(`datasource db {provider = %q url = "unused"}
- model Notice {
+		return CompileFile("sample.gcorm", []byte(fmt.Sprintf(`datasource db {provider = %q url = "unused"}
+ model Sample {
  id Int @id
- uid Int
+ dataset_id Int
  %s
  }`, provider, attr)))
 	}
 	for _, provider := range []string{"postgresql", "sqlite"} {
-		r := compile(provider, `@@unique([uid], name:"open", where:"id > 0")`)
+		r := compile(provider, `@@unique([dataset_id], name:"open", where:"id > 0")`)
 		if r.HasErrors() {
 			t.Fatal(r.Errors)
 		}
@@ -26,24 +26,24 @@ func TestCompilePartialUnique(t *testing.T) {
 		}
 	}
 	for _, tt := range []struct{ provider, attr, want string }{
-		{"sqlite", `@@unique([uid],name:"open",where:"id > 0; DELETE FROM Notice")`, "statement delimiter"},
-		{"postgresql", `@@unique([uid],name:"open",where:"id > 0",expression:"coalesce(uid,0)); DROP TABLE t; --")`, "@@unique expression"},
-		{"sqlite", `@@unique([uid],name:"open",where:"id > 0",expression:"lower(uid)")`, "only supported by postgresql"},
-		{"mysql", `@@unique([uid],name:"open",where:"id>0")`, "not supported by mysql"},
-		{"postgresql", `@@unique([uid],where:"uid>0")`, "explicit non-empty name"},
-		{"postgresql", `@@unique([uid],name:"bad",where:" ")`, "non-empty SQL"},
-		{"postgresql", `@@unique([uid],name:"bad",where:true)`, "non-empty SQL"},
-		{"postgresql", `@@unique([uid],name:"bad",where:"a",where:"b")`, "duplicate @@unique"},
-		{"postgresql", `@@index([uid],unique:true)`, "use @@unique"},
-		{"postgresql", `@@id([uid],where:"a")`, "unknown @@id"},
-		{"postgresql", `@@unique([uid],name:"open",where:"id>0")
+		{"sqlite", `@@unique([dataset_id],name:"open",where:"id > 0; DELETE FROM Sample")`, "statement delimiter"},
+		{"postgresql", `@@unique([dataset_id],name:"open",where:"id > 0",expression:"coalesce(dataset_id,0)); DROP TABLE t; --")`, "@@unique expression"},
+		{"sqlite", `@@unique([dataset_id],name:"open",where:"id > 0",expression:"lower(dataset_id)")`, "only supported by postgresql"},
+		{"mysql", `@@unique([dataset_id],name:"open",where:"id>0")`, "not supported by mysql"},
+		{"postgresql", `@@unique([dataset_id],where:"dataset_id>0")`, "explicit non-empty name"},
+		{"postgresql", `@@unique([dataset_id],name:"bad",where:" ")`, "non-empty SQL"},
+		{"postgresql", `@@unique([dataset_id],name:"bad",where:true)`, "non-empty SQL"},
+		{"postgresql", `@@unique([dataset_id],name:"bad",where:"a",where:"b")`, "duplicate @@unique"},
+		{"postgresql", `@@index([dataset_id],unique:true)`, "use @@unique"},
+		{"postgresql", `@@id([dataset_id],where:"a")`, "unknown @@id"},
+		{"postgresql", `@@unique([dataset_id],name:"open",where:"id>0")
  }
  model Child {
  id Int @id
- parent Notice @relation(fields:[id],references:[uid])`, "must match an id or unique"},
+ parent Sample @relation(fields:[id],references:[dataset_id])`, "must match an id or unique"},
 	} {
 		r := compile(tt.provider, tt.attr)
-		if got := fmt.Sprint(r.Errors); !strings.Contains(got, tt.want) || !strings.Contains(got, "notice.gcorm:") {
+		if got := fmt.Sprint(r.Errors); !strings.Contains(got, tt.want) || !strings.Contains(got, "sample.gcorm:") {
 			t.Errorf("%s: %s", tt.attr, got)
 		}
 	}

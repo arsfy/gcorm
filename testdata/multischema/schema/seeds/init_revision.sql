@@ -1,3 +1,3 @@
-INSERT INTO {{b}}_inbox.clock(singleton, revision)
+INSERT INTO {{b}}_aux.run_state(singleton, revision)
 VALUES (true, 0)
 ON CONFLICT (singleton) DO NOTHING;

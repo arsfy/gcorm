@@ -13,41 +13,41 @@ import (
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
 
-const seedSchema = `model Clock {
+const seedSchema = `model RunState {
  singleton Boolean @id @default(true)
  revision BigInt @default(0)
  updates Int @default(0)
- @@check(name:"clock_true",expression:"singleton")
- @@map("clock")
+ @@check(name:"singleton_only",expression:"singleton")
+ @@map("run_state")
 }
-seed EnsureClock {
+seed EnsureRunState {
  mode=Idempotent
  source=sqlFile("init.sql")
- dependsOn=[Clock]
+ dependsOn=[RunState]
 }
 seed Count {
  mode=Once
  source=sqlFile("count.sql")
- dependsOn=[Clock]
+ dependsOn=[RunState]
 }`
 
-func clockSeedFiles(p *postgresPushDB) fstest.MapFS {
+func runStateSeedFiles(p *postgresPushDB) fstest.MapFS {
 	files := triggerFS(p.content(seedSchema))
-	files["init.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO clock DEFAULT VALUES ON CONFLICT(singleton) DO NOTHING;")}
-	files["count.sql"] = &fstest.MapFile{Data: []byte("/* marker */ UPDATE clock SET updates=updates+1 WHERE $$a;b$$='a;b';")}
+	files["init.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO run_state DEFAULT VALUES ON CONFLICT(singleton) DO NOTHING;")}
+	files["count.sql"] = &fstest.MapFile{Data: []byte("/* marker */ UPDATE run_state SET updates=updates+1 WHERE $$a;b$$='a;b';")}
 	return files
 }
 
 func TestPostgresPushSeedRace(t *testing.T) {
 	p := openPostgresPushDB(t)
-	files := clockSeedFiles(p)
+	files := runStateSeedFiles(p)
 	opts := Options{SchemaFS: files, DatabaseURL: p.dsn, DryRun: true}
 	ctx := t.Context()
 	result, err := Push(ctx, p.db, opts)
 	if err != nil || len(result.PlannedSeeds) != 2 || len(result.AppliedSeeds) != 0 || strings.Contains(fmt.Sprint(result), "a;b") {
 		t.Fatal(result, err)
 	}
-	p.check("true", "SELECT to_regclass('clock') IS NULL AND to_regclass('__gco_seeds') IS NULL AND to_regclass('__gco_schema_pushes') IS NULL")
+	p.check("true", "SELECT to_regclass('run_state') IS NULL AND to_regclass('__gco_seeds') IS NULL AND to_regclass('__gco_schema_pushes') IS NULL")
 	opts.DryRun = false
 	opts.DisableLock = true // A seed project must still serialize its Once check.
 	type response struct {
@@ -74,19 +74,19 @@ func TestPostgresPushSeedRace(t *testing.T) {
 	if total != 3 {
 		t.Fatal(total)
 	}
-	p.check("1", "SELECT updates FROM clock")
+	p.check("1", "SELECT updates FROM run_state")
 	p.check("1", "SELECT count(*) FROM __gco_seeds")
-	p.exec("UPDATE clock SET revision=99")
+	p.exec("UPDATE run_state SET revision=99")
 	result, err = Push(ctx, p.db, opts)
 	if err != nil || !result.Noop || result.ChangeCount != 0 || len(result.Statements) != 0 || len(result.AppliedSeeds) != 1 || result.AppliedSeeds[0].Mode != "Idempotent" {
 		t.Fatal(result, err)
 	}
-	p.check("99", "SELECT revision FROM clock")
-	p.exec("DELETE FROM clock")
+	p.check("99", "SELECT revision FROM run_state")
+	p.exec("DELETE FROM run_state")
 	if _, err := Push(ctx, p.db, opts); err != nil {
 		t.Fatal(err)
 	}
-	p.check("0:0", "SELECT revision||':'||updates FROM clock")
+	p.check("0:0", "SELECT revision||':'||updates FROM run_state")
 	opts.DryRun = true
 	opts.SkipIntrospection = true
 	if r, err := Push(ctx, p.db, opts); err != nil || len(r.PlannedSeeds) != 1 || strings.Contains(fmt.Sprint(r), "a;b") {
@@ -101,7 +101,7 @@ func TestPostgresPushSeedRace(t *testing.T) {
 	if r, err := Push(ctx, p.db, opts); err != nil || len(r.PlannedSeeds) != 1 {
 		t.Fatal(r, err)
 	}
-	files["count.sql"].Data = []byte("UPDATE clock SET updates=2")
+	files["count.sql"].Data = []byte("UPDATE run_state SET updates=2")
 	for _, skip := range []bool{true, false} {
 		opts.SkipIntrospection = skip
 		if _, err := Push(ctx, p.db, opts); err == nil || !strings.Contains(err.Error(), "checksum") {
@@ -112,28 +112,28 @@ func TestPostgresPushSeedRace(t *testing.T) {
 
 func TestPostgresPushSeedRollback(t *testing.T) {
 	p := openPostgresPushDB(t)
-	files := clockSeedFiles(p)
+	files := runStateSeedFiles(p)
 	opts := Options{SchemaFS: files, DatabaseURL: p.dsn}
 	original := files["count.sql"].Data
-	files["count.sql"].Data = []byte("UPDATE clock SET updates=1; INSERT INTO clock(singleton) VALUES(false) /*secret-text*/;")
+	files["count.sql"].Data = []byte("UPDATE run_state SET updates=1; INSERT INTO run_state(singleton) VALUES(false) /*secret-text*/;")
 	_, err := Push(t.Context(), p.db, opts)
 	if err == nil || !strings.Contains(err.Error(), "23514") || strings.Contains(err.Error(), "secret-text") {
 		t.Fatal(err)
 	}
-	p.check("true", "SELECT to_regclass('clock') IS NULL AND to_regclass('__gco_seeds') IS NULL")
+	p.check("true", "SELECT to_regclass('run_state') IS NULL AND to_regclass('__gco_seeds') IS NULL")
 	files["count.sql"].Data = original
 	if _, err := Push(t.Context(), p.db, opts); err != nil {
 		t.Fatal(err)
 	}
-	p.check("1", "SELECT updates FROM clock")
+	p.check("1", "SELECT updates FROM run_state")
 }
 
 func TestPostgresPushSeedWithDeploy(t *testing.T) {
 	p := openPostgresPushDB(t)
-	files := clockSeedFiles(p)
+	files := runStateSeedFiles(p)
 	opts := Options{SchemaFS: files, DatabaseURL: p.dsn}
 	// Give Push and a seed-only migration the same Once ID and checksum.
-	p.push(strings.Split(seedSchema, "seed EnsureClock")[0], false)
+	p.push(strings.Split(seedSchema, "seed EnsureRunState")[0], false)
 	result, err := Push(t.Context(), p.db, opts)
 	if err != nil || !result.Noop {
 		t.Fatal(result, err)
@@ -146,7 +146,7 @@ func TestPostgresPushSeedWithDeploy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p.check("1", "SELECT updates FROM clock")
+	p.check("1", "SELECT updates FROM run_state")
 }
 
 func writeSeedMigration(t *testing.T, dir, id string, files fstest.MapFS) {
@@ -242,9 +242,9 @@ seed Finish {
 
 func TestPostgresPushSeedAfterDeploy(t *testing.T) {
 	p := openPostgresPushDB(t)
-	p.push(strings.Split(seedSchema, "seed EnsureClock")[0], false)
-	files := clockSeedFiles(p)
-	files["init.sql"].Data = []byte(`INSERT INTO clock DEFAULT VALUES ON CONFLICT(singleton) DO UPDATE SET revision=clock.revision+1;`)
+	p.push(strings.Split(seedSchema, "seed EnsureRunState")[0], false)
+	files := runStateSeedFiles(p)
+	files["init.sql"].Data = []byte(`INSERT INTO run_state DEFAULT VALUES ON CONFLICT(singleton) DO UPDATE SET revision=run_state.revision+1;`)
 	dir := t.TempDir()
 	writeSeedMigration(t, dir, "001", files)
 	errs := make(chan error, 2)
@@ -256,10 +256,10 @@ func TestPostgresPushSeedAfterDeploy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p.check("0:1", "SELECT revision||':'||updates FROM clock")
+	p.check("0:1", "SELECT revision||':'||updates FROM run_state")
 	result, err := Push(t.Context(), p.db, Options{SchemaFS: files, DatabaseURL: p.dsn})
 	if err != nil || !result.Noop || len(result.AppliedSeeds) != 1 {
 		t.Fatal(result, err)
 	}
-	p.check("1:1", "SELECT revision||':'||updates FROM clock")
+	p.check("1:1", "SELECT revision||':'||updates FROM run_state")
 }

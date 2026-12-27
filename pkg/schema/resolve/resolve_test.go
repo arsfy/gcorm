@@ -429,7 +429,7 @@ func TestResolveIndex(t *testing.T) {
 func TestResolveIndexPredicateAndColumnOptions(t *testing.T) {
 	ds := docSet(&ast.Document{
 		Models: []ast.ModelDecl{{
-			Name: "Announcement",
+			Name: "Dataset",
 			Fields: []ast.FieldDecl{
 				{Name: "id", Type: ast.FieldType{Name: "Int"}},
 				{Name: "status", Type: ast.FieldType{Name: "Int"}},
@@ -441,7 +441,7 @@ func TestResolveIndexPredicateAndColumnOptions(t *testing.T) {
 						ast.Identifier{Name: "status"},
 						ast.Identifier{Name: "publishedAt"},
 					}}},
-					{Name: "name", Value: ast.StringLiteral{Value: "IDX_ANNOUNCEMENTS_USER"}},
+					{Name: "name", Value: ast.StringLiteral{Value: "IDX_DATASETS_ACTIVE"}},
 					{Name: "where", Value: ast.StringLiteral{Value: "status = 1 AND published_at IS NOT NULL"}},
 					{Name: "sort", Value: ast.ArrayLiteral{Elements: []ast.Expression{
 						ast.Identifier{Name: "Desc"},

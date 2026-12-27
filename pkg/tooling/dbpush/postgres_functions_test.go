@@ -8,47 +8,47 @@ import (
 
 func TestPostgresPushFunctions(t *testing.T) {
 	p := openPostgresPushDB(t)
-	const schema = `model Outbox {
+	const schema = `model ImportRow {
  id BigInt @id @identity(Always)
- bid BigInt
- chapterId BigInt @unique @map("chapter_id")
- @@schema("{{b}}_inbox")
- @@map("outbox")
+ slot BigInt
+ sourceKey BigInt @unique @map("source_key")
+ @@schema("{{b}}_aux")
+ @@map("import_row")
  }
  function Summary {
- schema="{{b}}_inbox"
+ schema="{{b}}_aux"
  name="summary"
  parameters=[]
  returns="bigint"
  language="sql"
- body="SELECT {{b}}_inbox.chapter(1);"
- dependsOn=[ReadChapter]
+ body="SELECT {{b}}_aux.put_row(1);"
+ dependsOn=[ReadRow]
  }
- function Chapter {
- schema="{{b}}_inbox"
- name="chapter"
- parameters=[param("p_bid","int8"),param("p_chapter","bigint")]
+ function PutRow {
+ schema="{{b}}_aux"
+ name="put_row"
+ parameters=[param("p_slot","int8"),param("p_key","bigint")]
  returns="void"
  language="plpgsql"
- body=sqlFile("chapter.sql")
- dependsOn=[Outbox]
+ body=sqlFile("put_row.sql")
+ dependsOn=[ImportRow]
  }
- function ReadChapter {
- schema="{{b}}_inbox"
- name="chapter"
- parameters=[param("bid","bigint")]
+ function ReadRow {
+ schema="{{b}}_aux"
+ name="put_row"
+ parameters=[param("slot","bigint")]
  returns="bigint"
  language="sql"
- body="SELECT bid;"
+ body="SELECT slot;"
  }`
-	const chapter = `BEGIN
+	const putRow = `BEGIN
  -- comment ; $$ $gco$
  PERFORM $msg$hello ' ;$msg$;
- INSERT INTO {{b}}_inbox.outbox(bid,chapter_id) VALUES (p_bid,p_chapter) ON CONFLICT(chapter_id) DO NOTHING;
+ INSERT INTO {{b}}_aux.import_row(slot,source_key) VALUES (p_slot,p_key) ON CONFLICT(source_key) DO NOTHING;
  END;`
 	files := triggerFS(p.content(schema))
-	ns := p.base + "_inbox."
-	files["chapter.sql"] = &fstest.MapFile{Data: []byte(strings.ReplaceAll(chapter, "{{b}}", p.base))}
+	ns := p.base + "_aux."
+	files["put_row.sql"] = &fstest.MapFile{Data: []byte(strings.ReplaceAll(putRow, "{{b}}", p.base))}
 	opts := Options{SchemaFS: files, DatabaseURL: p.dsn}
 	push := func() *Result {
 		t.Helper()
@@ -62,41 +62,41 @@ func TestPostgresPushFunctions(t *testing.T) {
 	if r := push(); !r.Noop {
 		t.Fatal(r.Statements)
 	}
-	call := "SELECT " + ns + "chapter(7,42)"
+	call := "SELECT " + ns + "put_row(7,42)"
 	p.exec(call)
 	p.exec(call)
-	p.check("1", "SELECT count(*) FROM "+ns+"outbox")
+	p.check("1", "SELECT count(*) FROM "+ns+"import_row")
 	tx, err := p.db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec("SELECT " + ns + "chapter(7,43)"); err != nil {
+	if _, err := tx.Exec("SELECT " + ns + "put_row(7,43)"); err != nil {
 		tx.Rollback()
 		t.Fatal(err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	p.check("1", "SELECT count(*) FROM "+ns+"outbox")
-	name := ns + "chapter(bigint,bigint)"
+	p.check("1", "SELECT count(*) FROM "+ns+"import_row")
+	name := ns + "put_row(bigint,bigint)"
 	p.exec("REVOKE EXECUTE ON FUNCTION " + name + " FROM PUBLIC")
 	query := "SELECT oid::text||':'||proacl::text FROM pg_proc WHERE oid='" + name + "'::regprocedure"
 	var before string
 	if err := p.db.QueryRow(query).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	files["chapter.sql"].Data = []byte(strings.Replace(string(files["chapter.sql"].Data), "p_bid,p_chapter", "p_bid+1,p_chapter", 1))
+	files["put_row.sql"].Data = []byte(strings.Replace(string(files["put_row.sql"].Data), "p_slot,p_key", "p_slot+1,p_key", 1))
 	if r := push(); r.ChangeCount != 1 || strings.Count(strings.Join(r.Statements, " "), "CREATE OR REPLACE FUNCTION") != 1 {
 		t.Fatal(r)
 	}
 	p.check(before, query)
-	p.exec("SELECT " + ns + "chapter(7,43)")
-	p.check("8", "SELECT bid FROM "+ns+"outbox WHERE chapter_id=43")
+	p.exec("SELECT " + ns + "put_row(7,43)")
+	p.check("8", "SELECT slot FROM "+ns+"import_row WHERE source_key=43")
 	p.check("1", "SELECT "+ns+"summary()")
 	if !push().Noop {
 		t.Fatal("did not converge")
 	}
-	files["schema.gcorm"].Data = []byte(p.content(schema[:strings.Index(schema, "function Chapter")] + schema[strings.Index(schema, "function ReadChapter"):]))
+	files["schema.gcorm"].Data = []byte(p.content(schema[:strings.Index(schema, "function PutRow")] + schema[strings.Index(schema, "function ReadRow"):]))
 	if _, err := Push(t.Context(), p.db, opts); err == nil || !strings.Contains(err.Error(), "DropFunction") {
 		t.Fatal(err)
 	}

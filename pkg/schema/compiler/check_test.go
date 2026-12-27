@@ -9,7 +9,7 @@ import (
 func TestCompileCheck(t *testing.T) {
 	compile := func(provider, attr string) *CompileResult {
 		return CompileFile("check.gcorm", []byte(fmt.Sprintf(`datasource db {provider=%q url="unused"}
- model Clock {
+ model RunState {
  id Int @id
  %s
  }`, provider, attr)))

@@ -106,7 +106,7 @@ func TestPostgresPushPreservesUnsupportedIndexes(t *testing.T) {
 
 func TestPostgresPushProtectsNativeKeyAttributes(t *testing.T) {
 	p := openPostgresPushDB(t)
-	const keep = `model Clock { id Int @id }`
+	const keep = `model RunState { id Int @id }`
 	const base = keep + `
 model Entry {
  id Int @id
@@ -125,7 +125,7 @@ model Entry {
 	p.exec("INSERT INTO entry VALUES (1, NULL, 20, 30)")
 	result := p.push(base, false)
 	if len(result.Warnings) != 3 || result.ChangeCount != 1 {
-		t.Fatalf("expected only Clock creation and three key warnings: %+v", result)
+		t.Fatalf("expected only RunState creation and three key warnings: %+v", result)
 	}
 	extended := strings.Replace(base, "included Int", "included Int\n note Int?", 1)
 	if result := p.push(extended, false); result.ChangeCount != 1 {

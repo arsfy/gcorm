@@ -14,7 +14,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/tooling/dbpush"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
-	"github.com/arsfy/gcorm/testdata/inbox"
+	"github.com/arsfy/gcorm/testdata/multischema"
 )
 
 var introspectPostgresSeq atomic.Int64
@@ -26,7 +26,7 @@ func postgresIntrospectTestURL() string {
 	return os.Getenv("GCORM_TEST_POSTGRES_URL")
 }
 
-func TestIntrospectPostgresInboxRoundTrip(t *testing.T) {
+func TestIntrospectPostgresMultiSchemaRoundTrip(t *testing.T) {
 	raw := postgresIntrospectTestURL()
 	if raw == "" {
 		t.Skip("set GCO_TEST_POSTGRES_URL to test PostgreSQL introspection")
@@ -45,38 +45,38 @@ func TestIntrospectPostgresInboxRoundTrip(t *testing.T) {
 			}
 			defer db.Close()
 			defer func() {
-				if _, err := db.Exec("DROP SCHEMA IF EXISTS " + base + "_inbox, " + base + " CASCADE"); err != nil {
+				if _, err := db.Exec("DROP SCHEMA IF EXISTS " + base + "_aux, " + base + " CASCADE"); err != nil {
 					t.Error(err)
 				}
 			}()
-			files := inbox.Project(t, base)
+			files := multischema.Project(t, base)
 			pushOpts := dbpush.Options{SchemaFS: files, DatabaseURL: dsn}
 			if existing {
 				if _, err := db.Exec("CREATE SCHEMA " + base); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.Exec(inbox.Existing(base)); err != nil {
+				if _, err := db.Exec(multischema.Existing(base)); err != nil {
 					t.Fatal(err)
 				}
-				pushOpts.AdoptFunctions = []string{"InboxChapter", "InboxSignalUser", "InboxSourceChange"}
-				pushOpts.AdoptTriggers = []string{"Comment.inbox_comment", "Reply.inbox_reply", "SystemMessage.inbox_message"}
+				pushOpts.AdoptFunctions = []string{"PutRow", "LogScan", "AuditChange"}
+				pushOpts.AdoptTriggers = []string{"SourceA.audit_a", "SourceB.audit_b", "SourceC.audit_c"}
 			}
 			if _, err := dbpush.Push(t.Context(), db, pushOpts); err != nil {
 				t.Fatal(err)
 			}
 			if !existing {
-				if _, err := db.Exec("CREATE INDEX by_total ON " + base + "_inbox.notification(total DESC)"); err != nil {
+				if _, err := db.Exec("CREATE INDEX by_total ON " + base + "_aux.sample(total DESC)"); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if _, err := db.Exec("CREATE UNIQUE INDEX by_likes ON comment(likes DESC) WHERE likes > 0"); err != nil {
+			if _, err := db.Exec("CREATE UNIQUE INDEX by_version ON source_a(version DESC) WHERE version > 0"); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := db.Exec(`CREATE FUNCTION external_watch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
-CREATE TRIGGER native_watch BEFORE UPDATE OF likes ON comment FOR EACH ROW EXECUTE FUNCTION external_watch()`); err != nil {
+CREATE TRIGGER native_watch BEFORE UPDATE OF version ON source_a FOR EACH ROW EXECUTE FUNCTION external_watch()`); err != nil {
 				t.Fatal(err)
 			}
-			original, output := inbox.Write(t, files), t.TempDir()
+			original, output := multischema.Write(t, files), t.TempDir()
 			args := []string{"--url", dsn, "--output", output, "--schema", original}
 			for range 2 {
 				if err := Run(args); err != nil {
@@ -88,12 +88,12 @@ CREATE TRIGGER native_watch BEFORE UPDATE OF likes ON comment FOR EACH ROW EXECU
 				t.Fatal(err)
 			}
 			src := string(data)
-			for _, want := range []string{`WARNING: index "by_likes" cannot be represented`, `@@unmanagedIndex("by_likes")`, `WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_open_book"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function InboxChapter", "sqlFile(\"functions/chapter.sql\")", "function: InboxSourceChange", `args: ["rid"]`, "seed InboxClock", `sqlFile("seeds/inbox_clock.sql")`} {
+			for _, want := range []string{`WARNING: index "by_version" cannot be represented`, `@@unmanagedIndex("by_version")`, `WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_active_sample"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function PutRow", "sqlFile(\"functions/put_row.sql\")", "function: AuditChange", `args: ["b_key"]`, "seed InitRevision", `sqlFile("seeds/init_revision.sql")`} {
 				if !strings.Contains(src, want) {
 					t.Errorf("missing %s in export\n%s", want, src)
 				}
 			}
-			if strings.Contains(src, `WARNING: index "one_open_book"`) || strings.Contains(src, `name: "by_likes"`) || strings.Contains(src, "__gco_") || strings.Contains(src, "VALUES (true, 0)") {
+			if strings.Contains(src, `WARNING: index "one_active_sample"`) || strings.Contains(src, `name: "by_version"`) || strings.Contains(src, "__gco_") || strings.Contains(src, "VALUES (true, 0)") {
 				t.Fatal(src)
 			}
 			for name, file := range files {
@@ -133,10 +133,10 @@ CREATE TRIGGER native_watch BEFORE UPDATE OF likes ON comment FOR EACH ROW EXECU
 			}
 			// A key constraint cannot be represented by @@unmanagedIndex. Refuse
 			// to overwrite the existing export with a weaker constraint.
-			if _, err := db.Exec("ALTER TABLE comment ADD CONSTRAINT manual UNIQUE NULLS NOT DISTINCT (content)"); err != nil {
+			if _, err := db.Exec("ALTER TABLE source_a ADD CONSTRAINT manual UNIQUE NULLS NOT DISTINCT (payload)"); err != nil {
 				t.Fatal(err)
 			}
-			if err := Run(args); err == nil || !strings.Contains(err.Error(), "comment.manual") || !strings.Contains(err.Error(), "NULLS NOT DISTINCT") {
+			if err := Run(args); err == nil || !strings.Contains(err.Error(), "source_a.manual") || !strings.Contains(err.Error(), "NULLS NOT DISTINCT") {
 				t.Fatal(err)
 			}
 			if after, err := os.ReadFile(filepath.Join(output, "schema.gcorm")); err != nil || !bytes.Equal(data, after) {

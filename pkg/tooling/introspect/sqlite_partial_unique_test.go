@@ -12,18 +12,18 @@ import (
 )
 
 func TestIntrospectSQLitePartialUniqueRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "orders.db")
+	path := filepath.Join(t.TempDir(), "samples.db")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE notices (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, bid INTEGER NOT NULL, state TEXT NOT NULL
+	if _, err := db.Exec(`CREATE TABLE samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, dataset_id INTEGER NOT NULL, slot INTEGER NOT NULL, state TEXT NOT NULL
     );
-    CREATE UNIQUE INDEX "one WHERE (open)" ON notices ("uid","bid")
+    CREATE UNIQUE INDEX "one WHERE (open)" ON samples ("dataset_id","slot")
       WHERE state = 'open; (where)';
-    INSERT INTO notices(uid,bid,state) VALUES(1,2,'closed'),(1,2,'closed'),(1,2,'open; (where)');`); err != nil {
+    INSERT INTO samples(dataset_id,slot,state) VALUES(1,2,'closed'),(1,2,'closed'),(1,2,'open; (where)');`); err != nil {
 		t.Fatal(err)
 	}
 	output := t.TempDir()
@@ -45,11 +45,11 @@ func TestIntrospectSQLitePartialUniqueRoundTrip(t *testing.T) {
 	if result, err := dbpush.Push(t.Context(), db, dbpush.Options{SchemaFS: os.DirFS(output), DatabaseURL: path}); err != nil || !result.Noop {
 		t.Fatalf("push of introspection: %v, %+v\n%s", err, result, src)
 	}
-	if _, err := db.Exec(`INSERT INTO notices(uid,bid,state) VALUES(1,2,'open; (where)')`); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+	if _, err := db.Exec(`INSERT INTO samples(dataset_id,slot,state) VALUES(1,2,'open; (where)')`); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
 		t.Fatalf("duplicate after export: %v", err)
 	}
 	for _, option := range []string{"COLLATE NOCASE", "DESC"} {
-		if _, err := db.Exec("CREATE UNIQUE INDEX special ON notices(state " + option + ") WHERE uid=0"); err != nil {
+		if _, err := db.Exec("CREATE UNIQUE INDEX special ON samples(state " + option + ") WHERE dataset_id=0"); err != nil {
 			t.Fatal(err)
 		}
 		if err := Run([]string{"--url", path, "--output", output}); err == nil || !strings.Contains(err.Error(), "special") {

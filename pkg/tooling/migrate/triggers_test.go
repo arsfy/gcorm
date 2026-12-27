@@ -210,15 +210,15 @@ func TestTriggerReferenceDiff(t *testing.T) {
 }
 
 func TestTriggerDownUsesExactDroppedTable(t *testing.T) {
-	a := &ir.Model{Name: "First", DBName: "comment", Schema: "s1", Triggers: []*ir.Trigger{{Name: "audit", Timing: "AFTER", Event: "INSERT", Body: "RETURN NEW;"}}}
-	b := &ir.Model{Name: "Second", DBName: "comment", Schema: "s2"}
+	a := &ir.Model{Name: "First", DBName: "source_a", Schema: "s1", Triggers: []*ir.Trigger{{Name: "audit", Timing: "AFTER", Event: "INSERT", Body: "RETURN NEW;"}}}
+	b := &ir.Model{Name: "Second", DBName: "source_a", Schema: "s2"}
 	g := DDLGenerator{Dialect: "postgresql"}
 	down := g.GenerateDown(Diff(testSchema(a, b), testSchema(b)))
 	if !strings.Contains(down, "restore table") || strings.Contains(down, "CREATE TRIGGER") {
 		t.Fatal(down)
 	}
 	down = g.GenerateDown(Diff(testSchema(a), testSchema(b)))
-	if !strings.Contains(down, `CREATE TRIGGER "audit"`) || !strings.Contains(down, `ON "s1"."comment"`) {
+	if !strings.Contains(down, `CREATE TRIGGER "audit"`) || !strings.Contains(down, `ON "s1"."source_a"`) {
 		t.Fatal(down)
 	}
 }
@@ -227,7 +227,7 @@ func TestGuardTriggerSortsUpdateColumns(t *testing.T) {
 	g := DDLGenerator{Dialect: "postgresql"}
 	tr := &ir.Trigger{
 		Name: "watch", Timing: "AFTER", Events: []string{"UPDATE"},
-		Columns: []string{"z_col", "a_col"}, Function: "Watch", FunctionSchema: "inbox", FunctionName: "watch",
+		Columns: []string{"z_col", "a_col"}, Function: "Watch", FunctionSchema: "aux", FunctionName: "watch",
 	}
 	step := g.guardTrigger(g.triggerObject("public", "entry", tr), tr)
 	if !strings.Contains(step.SQL, "ORDER BY a.attname") || !strings.Contains(step.SQL, "ARRAY['a_col', 'z_col']::text[]") {

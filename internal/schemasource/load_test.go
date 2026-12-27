@@ -12,7 +12,7 @@ import (
 
 func functionSource(name string) []byte {
 	return []byte(fmt.Sprintf(`function %s {
- schema = "inbox"
+ schema = "aux"
  name = %q
  parameters = []
  returns = "integer"

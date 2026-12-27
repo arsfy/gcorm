@@ -8,7 +8,7 @@ import (
 
 func TestSnakeCase(t *testing.T) {
 	for input, want := range map[string]string{
-		"": "", "chapter_id": "chapter_id", "chapterID": "chapter_i_d",
+		"": "", "source_id": "source_id", "sourceID": "source_i_d",
 		"Id": "id", "myÉvent": "my_évent", "数量Total": "数量_total", "ÜserID": "üser_i_d",
 	} {
 		if got := SnakeCase(input); got != want {
@@ -19,13 +19,13 @@ func TestSnakeCase(t *testing.T) {
 
 func TestIndexIdentifierLimits(t *testing.T) {
 	table := strings.Repeat("项", 19)
-	cols := []string{"owner_id", "book_id"}
-	full := "uq_" + table + "_owner_id_book_id"
+	cols := []string{"owner_id", "item_id"}
+	full := "uq_" + table + "_owner_id_item_id"
 	pg := Index("postgresql", table, cols, true)
 	if len(pg) > MaxIdentifierBytes || !utf8.ValidString(pg) || pg != Index("", table, cols, true) {
 		t.Fatal(pg)
 	}
-	if pg == Index("postgresql", table, []string{"owner_id", "bid"}, true) {
+	if pg == Index("postgresql", table, []string{"owner_id", "ref"}, true) {
 		t.Fatal("lost the distinct suffix")
 	}
 	if got := PrimaryKey(table + "测试"); got != table+"_pkey" {
@@ -36,7 +36,7 @@ func TestIndexIdentifierLimits(t *testing.T) {
 			t.Errorf("%s: %q", provider, got)
 		}
 	}
-	if got := Index("postgresql", "items", cols, false); got != "idx_items_owner_id_book_id" {
+	if got := Index("postgresql", "items", cols, false); got != "idx_items_owner_id_item_id" {
 		t.Fatal(got)
 	}
 }

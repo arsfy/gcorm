@@ -6,12 +6,12 @@ import (
 
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
-	"github.com/arsfy/gcorm/testdata/inbox"
+	"github.com/arsfy/gcorm/testdata/multischema"
 )
 
 // Measure the compiler and planner separately from database round trips.
-func BenchmarkInbox(b *testing.B) {
-	files := inbox.Project(b, "bench")
+func BenchmarkMultiSchema(b *testing.B) {
+	files := multischema.Project(b, "bench")
 	compile := func() *schemautil.LoadedSchema {
 		result, err := schemautil.LoadFS(files, "")
 		if err != nil {
@@ -47,18 +47,22 @@ func BenchmarkInbox(b *testing.B) {
 	})
 }
 
-// BenchmarkPostgresInboxPush uses one warm connection pool and isolated,
+// BenchmarkPostgresMultiSchemaPush uses one warm connection pool and isolated,
 // already provisioned schemas per run. All cases include source compilation.
-func BenchmarkPostgresInboxPush(b *testing.B) {
+func BenchmarkPostgresMultiSchemaPush(b *testing.B) {
 	p := openPostgresPushDB(b)
-	opts := Options{SchemaFS: inbox.Project(b, p.base), DatabaseURL: p.dsn}
+	opts := Options{SchemaFS: multischema.Project(b, p.base), DatabaseURL: p.dsn}
 	if _, err := Push(b.Context(), p.db, opts); err != nil {
 		b.Fatal(err)
 	}
-	p.exec("CREATE INDEX by_total ON " + p.base + "_inbox.notification(total)")
-	noSeed := inbox.Project(b, p.base)
+	p.exec("CREATE INDEX by_total ON " + p.base + "_aux.sample(total)")
+	noSeed := multischema.Project(b, p.base)
 	sql := noSeed["sql.gcorm"]
-	sql.Data, _, _ = bytes.Cut(sql.Data, []byte("seed InboxClock"))
+	withoutSeed, _, found := bytes.Cut(sql.Data, []byte("seed InitRevision"))
+	if !found {
+		b.Fatal("missing InitRevision seed in multi-schema fixture")
+	}
+	sql.Data = withoutSeed
 	for _, tc := range []struct {
 		name      string
 		dry, seed bool

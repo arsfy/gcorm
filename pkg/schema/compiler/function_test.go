@@ -11,7 +11,7 @@ import (
 
 func TestCompileFunctions(t *testing.T) {
 	const body = `function First {
- schema="inbox"
+ schema="aux"
  name="f"
  parameters=[param("id","int8")]
  returns="int8"
@@ -34,7 +34,7 @@ func TestCompileFunctions(t *testing.T) {
 	}
 	change := func(old, new string) string { return strings.ReplaceAll(body, old, new) }
 	twoNodeCycle := `function Alpha {
- schema="inbox"
+ schema="aux"
  name="alpha"
  parameters=[]
  returns="void"
@@ -43,7 +43,7 @@ func TestCompileFunctions(t *testing.T) {
  dependsOn=[Beta]
 }
 function Beta {
- schema="inbox"
+ schema="aux"
  name="beta"
  parameters=[]
  returns="void"

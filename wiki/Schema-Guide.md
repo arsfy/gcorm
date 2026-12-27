@@ -36,7 +36,7 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
   schema   = "public"           // optional PostgreSQL default schema
-  schemas  = ["public", "inbox"] // optional PostgreSQL multi-schema allowlist
+  schemas  = ["public", "aux"] // optional PostgreSQL multi-schema allowlist
 }
 
 generator client {
@@ -115,12 +115,12 @@ model Post {
 ### PostgreSQL Identity Columns
 
 ```gcorm
-model Outbox {
+model ImportRow {
   id        BigInt @id @identity(Always)
-  chapterId BigInt @unique @map("chapter_id")
+  sourceKey BigInt @unique @map("source_key")
 
-  @@map("outbox")
-  @@schema("inbox")
+  @@map("import_row")
+  @@schema("aux")
 }
 ```
 
@@ -185,14 +185,14 @@ options. `@@unique` supports `where` (PostgreSQL, SQLite) and `expression` /
 `expressions` (PostgreSQL).
 
 ```gcorm
-model Announcement {
+model Dataset {
   id          Int
   status      Int
   publishedAt DateTime? @map("published_at")
 
   @@index(
     [status, publishedAt],
-    name: "idx_announcements_active",
+    name: "idx_datasets_active",
     where: "status = 1 AND published_at IS NOT NULL",
     sort: [Desc, Asc],
     nulls: [Last, Last],
@@ -229,16 +229,16 @@ Composite expression example (`tenant_id, lower(email)`):
 ### Conditional uniqueness
 
 ```gcorm
-model Notification {
-  id     BigInt    @id @default(autoincrement())
-  uid    BigInt
-  bid    BigInt?
-  kind   String
-  readAt DateTime? @map("read_at")
-  total  Int       @default(1)
+model Sample {
+  id        BigInt    @id @default(autoincrement())
+  datasetId BigInt    @map("dataset_id")
+  slot      BigInt?
+  kind      String
+  retiredAt DateTime? @map("retired_at")
+  total     Int       @default(1)
 
-  @@unique([uid, bid], name: "one_open_book", where: "kind = 'comic_update' AND read_at IS NULL")
-  @@map("notification")
+  @@unique([datasetId, slot], name: "one_active_sample", where: "kind = 'primary' AND retired_at IS NULL")
+  @@map("sample")
 }
 ```
 
@@ -253,9 +253,9 @@ model Notification {
   SQL with the matching `WHERE` clause when upserting against a partial index:
 
 ```sql
-INSERT INTO notification AS n (uid, bid, kind)
-VALUES (7, 42, 'comic_update')
-ON CONFLICT (uid, bid) WHERE kind = 'comic_update' AND read_at IS NULL
+INSERT INTO sample AS n (dataset_id, slot, kind)
+VALUES (7, 42, 'primary')
+ON CONFLICT (dataset_id, slot) WHERE kind = 'primary' AND retired_at IS NULL
 DO UPDATE SET total = n.total + 1
 RETURNING total;
 ```
@@ -274,14 +274,14 @@ keys or unique constraints. See [External index ownership](DB-Push.md#external-i
 ## PostgreSQL Checks
 
 ```gcorm
-model Broadcast {
-  id     BigInt  @id @identity(ByDefault)
-  kind   String
-  postId BigInt? @map("post_id")
+model TreeNode {
+  id       BigInt  @id @identity(ByDefault)
+  kind     String
+  parentId BigInt? @map("parent_id")
 
-  @@check(name: "allowed_kind", expression: "kind IN ('announcement', 'post_announcement')")
-  @@check(name: "post_required", expression: "(kind = 'post_announcement') = (post_id IS NOT NULL)")
-  @@map("broadcast")
+  @@check(name: "allowed_kind", expression: "kind IN ('root', 'child')")
+  @@check(name: "parent_required", expression: "(kind = 'child') = (parent_id IS NOT NULL)")
+  @@map("tree_node")
 }
 ```
 
@@ -297,30 +297,30 @@ model Broadcast {
 ## PostgreSQL Functions & `sqlFile()`
 
 ```gcorm
-function InboxChapter {
-  schema     = "inbox"
-  name       = "chapter"
-  parameters = [param("p_chapter", "int8")]
+function PutRow {
+  schema     = "aux"
+  name       = "put_row"
+  parameters = [param("p_key", "int8")]
   returns    = "void"
   language   = "plpgsql"
-  body       = sqlFile("functions/chapter.sql")
-  dependsOn  = [Outbox]
+  body       = sqlFile("functions/put_row.sql")
+  dependsOn  = [ImportRow]
 }
 ```
 
-`functions/chapter.sql` stores only the function body (GCORM emits
+`functions/put_row.sql` stores only the function body (GCORM emits
 `CREATE [OR REPLACE] FUNCTION` and selects a safe dollar-quote delimiter):
 
 ```sql
 BEGIN
-  INSERT INTO inbox.outbox(chapter_id) VALUES (p_chapter)
-  ON CONFLICT (chapter_id) DO NOTHING;
+  INSERT INTO aux.import_row(source_key) VALUES (p_key)
+  ON CONFLICT (source_key) DO NOTHING;
 END;
 ```
 
 **Function rules:**
 
-- **Identity:** logical name (`InboxChapter`) is used in `.gcorm` references;
+- **Identity:** logical name (`PutRow`) is used in `.gcorm` references;
   PostgreSQL identity is `(schema, name, normalized_input_types)` (e.g., `int8`
   and `bigint` are identical). Overloads need distinct logical names.
 - **Supported signature:** `language` must be `sql` or `plpgsql`. Named
@@ -347,25 +347,25 @@ END;
 ## PostgreSQL Seeds
 
 ```gcorm
-model Clock {
+model RunState {
   singleton Boolean @id @default(true)
   revision  BigInt  @default(0)
 
-  @@check(name: "clock_true", expression: "singleton")
-  @@map("clock")
-  @@schema("inbox")
+  @@check(name: "singleton_only", expression: "singleton")
+  @@map("run_state")
+  @@schema("aux")
 }
 
-seed InboxClock {
+seed InitRevision {
   mode      = Idempotent
-  source    = sqlFile("seeds/clock.sql")
-  dependsOn = [Clock]
+  source    = sqlFile("seeds/init_revision.sql")
+  dependsOn = [RunState]
 }
 ```
 
 ```sql
--- seeds/clock.sql
-INSERT INTO inbox.clock(singleton, revision)
+-- seeds/init_revision.sql
+INSERT INTO aux.run_state(singleton, revision)
 VALUES (true, 0) ON CONFLICT (singleton) DO NOTHING;
 ```
 

@@ -304,12 +304,12 @@ func TestParseModelLevelAttributes(t *testing.T) {
 }
 
 func TestParseIndexWithPredicateAndColumnOptions(t *testing.T) {
-	src := `model Announcement {
+	src := `model Dataset {
   id          Int
   status      Int
   publishedAt DateTime?
 
-  @@index([status, publishedAt], name: "IDX_ANNOUNCEMENTS_USER", where: "status = 1 AND published_at IS NOT NULL", sort: [Desc, Asc], nulls: [Last, Last], opclass: ["int8_ops", "timestamptz_ops"], collate: ["pg_catalog.default", "pg_catalog.default"])
+  @@index([status, publishedAt], name: "IDX_DATASETS_ACTIVE", where: "status = 1 AND published_at IS NOT NULL", sort: [Desc, Asc], nulls: [Last, Last], opclass: ["int8_ops", "timestamptz_ops"], collate: ["pg_catalog.default", "pg_catalog.default"])
 }`
 	doc, err := Parse("test.gcorm", []byte(src))
 	if err != nil {

@@ -1,0 +1,35 @@
+function PutRow {
+  schema     = "{{b}}_aux"
+  name       = "put_row"
+  parameters = [param("p_slot", "bigint"), param("p_key", "bigint")]
+  returns    = "void"
+  language   = "plpgsql"
+  body       = sqlFile("functions/put_row.sql")
+  dependsOn  = [ImportRow]
+}
+
+function LogScan {
+  schema     = "{{b}}_aux"
+  name       = "log_scan"
+  parameters = [param("p_dataset", "bigint")]
+  returns    = "void"
+  language   = "sql"
+  body       = sqlFile("functions/log_scan.sql")
+  dependsOn  = [ScanLog]
+}
+
+function AuditChange {
+  schema     = "{{b}}_aux"
+  name       = "audit_change"
+  parameters = []
+  returns    = "trigger"
+  language   = "plpgsql"
+  body       = sqlFile("functions/audit_change.sql")
+  dependsOn  = [Audit]
+}
+
+seed InitRevision {
+  mode      = Idempotent
+  source    = sqlFile("seeds/init_revision.sql")
+  dependsOn = [RunState]
+}

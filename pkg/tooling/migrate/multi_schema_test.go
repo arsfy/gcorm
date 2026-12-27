@@ -11,25 +11,37 @@ import (
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
-	"github.com/arsfy/gcorm/testdata/inbox"
+	"github.com/arsfy/gcorm/testdata/multischema"
 )
 
-func TestInboxSnapshotSources(t *testing.T) {
-	files := inbox.Project(t, "{{b}}")
+func TestMultiSchemaSnapshotSources(t *testing.T) {
+	files := multischema.Project(t, "{{b}}")
 	mem, err := schemautil.LoadFS(files, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	embedded, err := schemautil.LoadFS(inbox.Files, "schema")
+	embedded, err := schemautil.LoadFS(multischema.Files, "schema")
 	if err != nil {
 		t.Fatal(err)
 	}
-	disk, err := schemautil.LoadFromConfig(inbox.Write(t, files), "")
+	disk, err := schemautil.LoadFromConfig(multischema.Write(t, files), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(mem, disk) || !reflect.DeepEqual(embedded, mem) {
-		t.Fatal("inconsistent inbox hash, sources or IR")
+		t.Fatal("inconsistent project hash, sources or IR")
+	}
+	// Keep the benchmark workload stable when editing the shared fixture.
+	s := mem.Schema
+	namespaces := make(map[string]bool)
+	triggers := 0
+	for _, model := range s.Models {
+		namespaces[model.Schema] = true
+		triggers += len(model.Triggers)
+	}
+	if len(s.Models) != 10 || len(namespaces) != 2 || len(s.Functions) != 3 || triggers != 3 || len(s.Seeds) != 1 {
+		t.Fatalf("multi-schema fixture changed: %d models, %d schemas, %d functions, %d triggers, %d seeds",
+			len(s.Models), len(namespaces), len(s.Functions), triggers, len(s.Seeds))
 	}
 	gen := DDLGenerator{Dialect: "postgresql", Schema: mem.Schema}
 	changes := Diff(nil, mem.Schema)
@@ -40,11 +52,11 @@ func TestInboxSnapshotSources(t *testing.T) {
 			t.Fatal("different DDL for the same input")
 		}
 	}
-	requireOrder(t, script, "CREATE SCHEMA", "CREATE TABLE", "CREATE UNIQUE INDEX", "FOREIGN KEY", "CREATE FUNCTION", "CREATE TRIGGER", "INSERT INTO {{b}}_inbox.clock")
-	if strings.Contains(script, "CREATE INDEX \"by_total\" ON \"{{b}}_inbox\"") || strings.Contains(script, SeedTable) {
+	requireOrder(t, script, "CREATE SCHEMA", "CREATE TABLE", "CREATE UNIQUE INDEX", "FOREIGN KEY", "CREATE FUNCTION", "CREATE TRIGGER", "INSERT INTO {{b}}_aux.run_state")
+	if strings.Contains(script, "CREATE INDEX \"by_total\" ON \"{{b}}_aux\"") || strings.Contains(script, SeedTable) {
 		t.Fatal("unexpected external index or Once ledger")
 	}
-	if down := gen.GenerateDown(changes); !strings.Contains(down, "cannot be automatically reversed") || strings.Contains(down, "DELETE FROM {{b}}_inbox.clock") {
+	if down := gen.GenerateDown(changes); !strings.Contains(down, "cannot be automatically reversed") || strings.Contains(down, "DELETE FROM {{b}}_aux.run_state") {
 		t.Fatal(down)
 	}
 	snapshot, err := credentialFreeSchemaSnapshot(mem.Schema)
@@ -56,11 +68,11 @@ func TestInboxSnapshotSources(t *testing.T) {
 	}
 }
 
-func TestPostgresMigrationInboxLifecycle(t *testing.T) {
+func TestPostgresMigrationMultiSchemaLifecycle(t *testing.T) {
 	p := openPostgresMigrationDB(t)
-	ns := p.base + "_inbox"
+	ns := p.base + "_aux"
 	dir := t.TempDir()
-	files := inbox.Project(t, p.base)
+	files := multischema.Project(t, p.base)
 	read := func(name, file string) string {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join(dir, name, file))
@@ -71,7 +83,7 @@ func TestPostgresMigrationInboxLifecycle(t *testing.T) {
 	}
 	diff := func(label string, expected int) string {
 		t.Helper()
-		path := inbox.Write(t, files)
+		path := multischema.Write(t, files)
 		args := []string{"diff", "--name", label, "--dir", dir, "--schema", path}
 		if err := Run(args); err != nil {
 			t.Fatal(err)
@@ -86,7 +98,7 @@ func TestPostgresMigrationInboxLifecycle(t *testing.T) {
 		id := migrations[len(migrations)-1].ID
 		if expected == 1 {
 			m := migrations[0].Manifest
-			if !m.ReviewRequired || len(m.IndexOwnership) != 1 || m.IndexOwnership[0].String() != "protect "+ns+".notification.by_total" {
+			if !m.ReviewRequired || len(m.IndexOwnership) != 1 || m.IndexOwnership[0].String() != "protect "+ns+".sample.by_total" {
 				t.Fatal(m.IndexOwnership)
 			}
 		}
@@ -113,42 +125,42 @@ func TestPostgresMigrationInboxLifecycle(t *testing.T) {
 		t.Fatal("SQL body missing")
 	}
 	deploy()
-	p.check(ns, "SELECT ns FROM __gco_unmanaged_indexes WHERE tbl='notification' AND idx='by_total'")
-	p.exec("CREATE INDEX by_total ON " + ns + ".notification(total)")
-	p.check("0", "SELECT revision FROM "+ns+".clock")
-	p.exec("INSERT INTO app_user VALUES(9)")
-	p.exec("SELECT " + ns + ".chapter(7,42)")
-	p.check("7", "SELECT bid FROM "+ns+".outbox")
-	p.expectError("428C9", "INSERT INTO "+ns+".outbox(id,bid,chapter_id) VALUES (71,1,71)")
-	p.expectError("23514", "INSERT INTO "+ns+".broadcast(kind,audience) VALUES ('announcement','members')")
+	p.check(ns, "SELECT ns FROM __gco_unmanaged_indexes WHERE tbl='sample' AND idx='by_total'")
+	p.exec("CREATE INDEX by_total ON " + ns + ".sample(total)")
+	p.check("0", "SELECT revision FROM "+ns+".run_state")
+	p.exec("INSERT INTO dataset VALUES(9)")
+	p.exec("SELECT " + ns + ".put_row(7,42)")
+	p.check("7", "SELECT slot FROM "+ns+".import_row")
+	p.expectError("428C9", "INSERT INTO "+ns+".import_row(id,slot,source_key) VALUES (71,1,71)")
+	p.expectError("23514", "INSERT INTO "+ns+".tree_node(kind,encoding) VALUES ('root','json')")
 	// Compare canonical catalog definitions, excluding object OIDs that
 	// legitimately change on a drop/create of the predicate, CHECK or trigger.
 	definition := func() string {
 		return p.query(`SELECT concat_ws('|',
-    pg_get_indexdef(($1||'.one_open_book')::regclass),
+    pg_get_indexdef(($1||'.one_active_sample')::regclass),
     pg_get_indexdef(($1||'.by_total')::regclass),
-    (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=($1||'.broadcast')::regclass AND conname='broadcast_audience'),
-    (SELECT attidentity FROM pg_attribute WHERE attrelid=($1||'.outbox')::regclass AND attname='id'),
-    pg_get_functiondef(($1||'.chapter(bigint,bigint)')::regprocedure),
-    (SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='comment'::regclass AND tgname='inbox_comment'))`, ns)
+    (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=($1||'.tree_node')::regclass AND conname='node_encoding'),
+    (SELECT attidentity FROM pg_attribute WHERE attrelid=($1||'.import_row')::regclass AND attname='id'),
+    pg_get_functiondef(($1||'.put_row(bigint,bigint)')::regprocedure),
+    (SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='source_a'::regclass AND tgname='audit_a'))`, ns)
 	}
 	before := definition()
-	changeInbox(files)
+	changeMultiSchema(t, files)
 	second := diff("b_edit", 2)
 	deploy()
 	if definition() == before {
 		t.Fatal("no schema changes")
 	}
-	p.check("17", "SELECT revision FROM "+ns+".clock")
-	p.exec("UPDATE " + ns + ".clock SET revision=31")
+	p.check("17", "SELECT revision FROM "+ns+".run_state")
+	p.exec("UPDATE " + ns + ".run_state SET revision=31")
 	deploy()
-	p.check("31", "SELECT revision FROM "+ns+".clock")
-	p.exec("SELECT " + ns + ".chapter(7,43)")
-	p.check("8", "SELECT bid FROM "+ns+".outbox WHERE chapter_id=43")
-	p.exec("INSERT INTO " + ns + ".outbox(id,bid,chapter_id) VALUES (71,1,71)")
-	p.exec("INSERT INTO " + ns + ".broadcast(kind,audience) VALUES ('announcement','members')")
-	p.exec("DELETE FROM " + ns + ".broadcast")
-	p.exec("INSERT INTO comment(cid,content) VALUES(10,'new')")
+	p.check("31", "SELECT revision FROM "+ns+".run_state")
+	p.exec("SELECT " + ns + ".put_row(7,43)")
+	p.check("8", "SELECT slot FROM "+ns+".import_row WHERE source_key=43")
+	p.exec("INSERT INTO " + ns + ".import_row(id,slot,source_key) VALUES (71,1,71)")
+	p.exec("INSERT INTO " + ns + ".tree_node(kind,encoding) VALUES ('root','json')")
+	p.exec("DELETE FROM " + ns + ".tree_node")
+	p.exec("INSERT INTO source_a(a_key,payload) VALUES(10,'new')")
 	p.check("10", "SELECT source_id FROM "+ns+".audit")
 	down := read(second, "down.sql")
 	if !strings.Contains(down, "cannot be automatically reversed") {
@@ -160,42 +172,46 @@ func TestPostgresMigrationInboxLifecycle(t *testing.T) {
 	if after := definition(); after != before {
 		t.Fatalf("definition mismatch\nA: %s\nrestored: %s", before, after)
 	}
-	p.check("31", "SELECT revision FROM "+ns+".clock")
-	p.exec("SELECT " + ns + ".chapter(7,44)")
-	p.check("7", "SELECT bid FROM "+ns+".outbox WHERE chapter_id=44")
-	p.expectError("428C9", "INSERT INTO "+ns+".outbox(id,bid,chapter_id) VALUES(72,1,72)")
-	p.expectError("23514", "INSERT INTO "+ns+".broadcast(kind,audience) VALUES ('announcement','members')")
-	p.exec("INSERT INTO " + ns + ".notification(uid,bid,kind) VALUES(9,7,'comic_update')")
-	p.expectError("23505", "INSERT INTO "+ns+".notification(uid,bid,kind) VALUES(9,7,'comic_update')")
-	p.exec("UPDATE comment SET content='restored' WHERE cid=10")
+	p.check("31", "SELECT revision FROM "+ns+".run_state")
+	p.exec("SELECT " + ns + ".put_row(7,44)")
+	p.check("7", "SELECT slot FROM "+ns+".import_row WHERE source_key=44")
+	p.expectError("428C9", "INSERT INTO "+ns+".import_row(id,slot,source_key) VALUES(72,1,72)")
+	p.expectError("23514", "INSERT INTO "+ns+".tree_node(kind,encoding) VALUES ('root','json')")
+	p.exec("INSERT INTO " + ns + ".sample(dataset_id,slot,kind) VALUES(9,7,'primary')")
+	p.expectError("23505", "INSERT INTO "+ns+".sample(dataset_id,slot,kind) VALUES(9,7,'primary')")
+	p.exec("UPDATE source_a SET payload='restored' WHERE a_key=10")
 	p.check("2", "SELECT count(*) FROM "+ns+".audit")
 }
 
-func changeInbox(files fstest.MapFS) {
+func changeMultiSchema(t *testing.T, files fstest.MapFS) {
+	t.Helper()
 	for _, e := range []struct{ file, old, new string }{
-		{"main.gcorm", "kind = 'comic_update'", "kind = 'post_reply'"},
+		{"main.gcorm", "kind = 'primary'", "kind = 'secondary'"},
 		{"main.gcorm", "@identity(Always)", "@identity(ByDefault)"},
-		{"main.gcorm", `args: ["cid"]`, `args: ["cid","x'y",""]`},
-		{"main.gcorm", "'all', 'uids'", "'all', 'uids', 'members'"},
-		{"functions/chapter.sql", "p_bid, p_chapter", "p_bid+1, p_chapter"},
-		{"seeds/inbox_clock.sql", "DO NOTHING", "DO UPDATE SET revision=17"},
+		{"main.gcorm", `args: ["a_key"]`, `args: ["a_key","x'y",""]`},
+		{"main.gcorm", "'plain', 'binary'", "'plain', 'binary', 'json'"},
+		{"functions/put_row.sql", "p_slot, p_key", "p_slot+1, p_key"},
+		{"seeds/init_revision.sql", "DO NOTHING", "DO UPDATE SET revision=17"},
 	} {
 		file := files[e.file]
+		if file == nil || !bytes.Contains(file.Data, []byte(e.old)) {
+			t.Fatalf("%s missing migration input %q", e.file, e.old)
+		}
 		file.Data = bytes.Replace(file.Data, []byte(e.old), []byte(e.new), 1)
 	}
 }
 
 // The deploy URL can omit the namespace even when the data source names one.
 // The history and all unqualified objects must stay in the declared schema.
-func TestPostgresMigrationInboxNamespace(t *testing.T) {
+func TestPostgresMigrationMultiSchemaNamespace(t *testing.T) {
 	p := openPostgresMigrationDB(t)
 	p.db.SetMaxOpenConns(1)
 	target := p.base + "_project"
-	files := inbox.Project(t, target)
+	files := multischema.Project(t, target)
 	files["sql.gcorm"].Data = bytes.Replace(files["sql.gcorm"].Data, []byte("Idempotent"), []byte("Once"), 1)
-	files["seeds/inbox_clock.sql"].Data = append(files["seeds/inbox_clock.sql"].Data, []byte("INSERT INTO app_user VALUES(73);\n")...)
+	files["seeds/init_revision.sql"].Data = append(files["seeds/init_revision.sql"].Data, []byte("INSERT INTO dataset VALUES(73);\n")...)
 	dir := t.TempDir()
-	if err := Run([]string{"diff", "--dir", dir, "--schema", inbox.Write(t, files)}); err != nil {
+	if err := Run([]string{"diff", "--dir", dir, "--schema", multischema.Write(t, files)}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := Deploy(t.Context(), p.db, "postgresql", dir)
@@ -203,10 +219,10 @@ func TestPostgresMigrationInboxNamespace(t *testing.T) {
 		t.Fatal(result, err)
 	}
 	p.check(p.base, "SELECT current_schema()")
-	for _, table := range []string{"app_user", "__gco_migrations", "__gco_objects", "__gco_seeds"} {
+	for _, table := range []string{"dataset", "__gco_migrations", "__gco_objects", "__gco_seeds"} {
 		p.check("true", "SELECT to_regclass($1) IS NULL AND to_regclass($2) IS NOT NULL", p.base+"."+table, target+"."+table)
 	}
-	p.check("73", "SELECT uid FROM "+target+".app_user")
+	p.check("73", "SELECT dataset_id FROM "+target+".dataset")
 	if err := Resolve(t.Context(), p.db, "postgresql", dir, result.Applied[0], "applied"); err != nil {
 		t.Fatal(err)
 	}
@@ -252,18 +268,18 @@ func TestPostgresMigrationNamespaceRestore(t *testing.T) {
 	}
 }
 
-func TestInboxSnapshotSeedLifecycle(t *testing.T) {
+func TestMultiSchemaSnapshotSeedLifecycle(t *testing.T) {
 	compile := func(mode, file, statement string) *ir.Schema {
 		t.Helper()
 		source := `datasource db { provider="postgresql" url="unused" }
-model Clock {
+model RunState {
  id Int @id
- @@map("clock")
+ @@map("run_state")
 }
 seed Fill {
  mode=` + mode + `
  source=sqlFile("` + file + `")
- dependsOn=[Clock]
+ dependsOn=[RunState]
 }`
 		project, err := schemautil.LoadFS(fstest.MapFS{"schema.gcorm": {Data: []byte(source)}, file: {Data: []byte(statement)}}, "")
 		if err != nil {
@@ -271,8 +287,8 @@ seed Fill {
 		}
 		return project.Schema
 	}
-	const initial = "INSERT INTO clock VALUES (1) ON CONFLICT DO NOTHING;"
-	const edited = "INSERT INTO clock VALUES (2) ON CONFLICT DO NOTHING;"
+	const initial = "INSERT INTO run_state VALUES (1) ON CONFLICT DO NOTHING;"
+	const edited = "INSERT INTO run_state VALUES (2) ON CONFLICT DO NOTHING;"
 	old := compile("Idempotent", "one.sql", initial)
 	snapshot, err := credentialFreeSchemaSnapshot(old)
 	if err != nil || len(snapshot.Seeds[0].Statements) != 0 {
