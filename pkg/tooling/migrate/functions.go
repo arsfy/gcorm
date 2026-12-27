@@ -12,7 +12,8 @@ import (
 // SameFunctionDefinition compares executable definitions, ignoring only
 // leading/trailing whitespace. Whitespace inside SQL strings is significant.
 func SameFunctionDefinition(a, b *ir.Function) bool {
-	return a.Key() == b.Key() && a.Returns == b.Returns && a.Language == b.Language && slices.Equal(a.Parameters, b.Parameters) && strings.TrimSpace(a.Body) == strings.TrimSpace(b.Body)
+	return a.Key() == b.Key() && a.Returns == b.Returns && a.Language == b.Language && a.EffectiveVolatility() == b.EffectiveVolatility() &&
+		slices.Equal(a.Parameters, b.Parameters) && strings.TrimSpace(a.Body) == strings.TrimSpace(b.Body)
 }
 
 func functionOrder(list []*ir.Function) []*ir.Function {
@@ -66,6 +67,10 @@ func compareFunctions(cs *Changeset, before, after *ir.Schema) {
 		cs.add(Change{Type: DropFunction, Schema: f.Schema, Model: f.DBName + "(" + f.InputTypes() + ")", OldFunction: f, Rollback: DestructiveRollback})
 	}
 	for _, f := range functionOrder(after.Functions) {
+		if _, ok := functionVolatilities[f.EffectiveVolatility()]; !ok {
+			cs.Err = fmt.Errorf("unsupported volatility %q for function %s", f.Volatility, f.Name)
+			return
+		}
 		prev := old[f.Key()]
 		c := Change{Schema: f.Schema, Model: f.DBName + "(" + f.InputTypes() + ")", OldFunction: prev, NewFunction: f, Rollback: SafeRollback}
 		switch {
@@ -95,22 +100,36 @@ func compareFunctions(cs *Changeset, before, after *ir.Schema) {
 	checkFunctionOrder(cs, after)
 }
 
-// Table expressions are installed before new functions. Refuse ambiguous ordering
-// instead of letting a same-named function in search_path satisfy the rule.
+// Table defaults and checks precede new functions. Index expressions and
+// predicates can instead be installed separately after immutable functions.
 func checkFunctionOrder(cs *Changeset, after *ir.Schema) {
 	if cs.Err != nil {
 		return
 	}
 	newNames := map[string]bool{}
+	affected := map[string]bool{}
 	for _, c := range cs.Changes {
 		if c.Type == CreateFunction {
 			newNames[c.NewFunction.DBName] = true
 		}
+		if c.Type == CreateFunction || c.Type == ReplaceFunction {
+			affected[c.NewFunction.Name] = true
+		}
 	}
-	if len(newNames) == 0 {
+	if len(affected) == 0 {
 		return
 	}
-	check := func(kind, table, name, expr string) {
+	// A changed helper can alter the result of an unchanged indexed caller.
+	immutable := map[string]bool{}
+	for _, f := range functionOrder(after.Functions) {
+		if affected[f.Name] || slices.ContainsFunc(f.DependsOn, func(dep string) bool { return affected[dep] }) {
+			affected[f.Name] = true
+			if f.EffectiveVolatility() == "Immutable" {
+				immutable[f.DBName] = true
+			}
+		}
+	}
+	check := func(c Change, kind, name, expr string) {
 		if expr == "" || cs.Err != nil {
 			return
 		}
@@ -119,8 +138,13 @@ func checkFunctionOrder(cs *Changeset, after *ir.Schema) {
 			if t.Comment {
 				return nil
 			}
-			if t.Text == "(" && newNames[prev] {
-				cs.Err = fmt.Errorf("%s %s.%s may call new function %s before creation; migrate the function first", kind, table, name, prev)
+			if t.Text == "(" && kind == "INDEX" && immutable[prev] {
+				if cs.functionIndexes == nil {
+					cs.functionIndexes = make(map[[2]string]bool)
+				}
+				cs.functionIndexes[[2]string{c.Schema, name}] = true
+			} else if t.Text == "(" && newNames[prev] {
+				cs.Err = fmt.Errorf("%s %s.%s may call new function %s before creation; migrate the function first", kind, c.Model, name, prev)
 				return cs.Err
 			}
 			prev = strings.ToLower(t.Text)
@@ -130,9 +154,9 @@ func checkFunctionOrder(cs *Changeset, after *ir.Schema) {
 			return nil
 		})
 	}
-	checkDefault := func(table string, f *ir.Field) {
+	checkDefault := func(c Change, f *ir.Field) {
 		if f != nil && f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "dbgenerated" && len(f.Default.FuncArgs) > 0 {
-			check("DEFAULT", table, columnName(f), dbGeneratedExpr(f.Default.FuncArgs[0]))
+			check(c, "DEFAULT", columnName(f), dbGeneratedExpr(f.Default.FuncArgs[0]))
 		}
 	}
 	for _, c := range cs.Changes {
@@ -140,28 +164,28 @@ func checkFunctionOrder(cs *Changeset, after *ir.Schema) {
 		case CreateTable:
 			if m := findTableModel(after, c.Schema, c.Model); m != nil {
 				for _, rule := range m.Checks {
-					check("CHECK", c.Model, rule.Name, rule.Expression)
+					check(c, "CHECK", rule.Name, rule.Expression)
 				}
 				for _, idx := range m.Indexes {
 					name := effectiveIndexName("postgresql", m, idx)
-					check("INDEX", c.Model, name, idx.Where)
+					check(c, "INDEX", name, idx.Where)
 					for _, col := range idx.Columns {
-						check("INDEX", c.Model, name, col.Expression)
+						check(c, "INDEX", name, col.Expression)
 					}
 				}
 				for _, f := range m.ScalarFields() {
-					checkDefault(c.Model, f)
+					checkDefault(c, f)
 				}
 			}
 		case AddCheck:
-			check("CHECK", c.Model, c.Field, c.NewValue)
+			check(c, "CHECK", c.Field, c.NewValue)
 		case AddIndex:
-			check("INDEX", c.Model, c.NewValue, c.Details["where"])
+			check(c, "INDEX", c.NewValue, c.Details["where"])
 			for _, expr := range splitIndexExpressions(c.Details["expressions"]) {
-				check("INDEX", c.Model, c.NewValue, expr)
+				check(c, "INDEX", c.NewValue, expr)
 			}
 		case AddColumn, AlterDefault, AlterType:
-			checkDefault(c.Model, c.NewField)
+			checkDefault(c, c.NewField)
 		}
 	}
 }

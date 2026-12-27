@@ -127,6 +127,13 @@ func TestPostgresPushFunctionAdoption(t *testing.T) {
 	}
 	refuse("explicit adoption")
 	opts.AdoptFunctions = []string{"AddOne"}
+	p.exec("ALTER FUNCTION inc(int) IMMUTABLE")
+	refuse("definitions must match")
+	p.exec("ALTER FUNCTION inc(int) STRICT")
+	refuse("unsupported execution attributes")
+	p.exec("ALTER FUNCTION inc(int) CALLED ON NULL INPUT PARALLEL SAFE")
+	refuse("unsupported execution attributes")
+	p.exec("ALTER FUNCTION inc(int) PARALLEL UNSAFE VOLATILE")
 	opts.DryRun = true
 	result, err := Push(t.Context(), p.db, opts)
 	if err != nil || !result.Noop || len(result.PlannedAdoptions) != 1 || len(result.AppliedAdoptions) != 0 {
@@ -197,4 +204,54 @@ func TestPostgresFunctionPreservesUnsupportedReason(t *testing.T) {
 	if len(live.Functions) != 1 || live.Functions[0].Unsupported != "SECURITY DEFINER" {
 		t.Fatal(live.Functions)
 	}
+}
+
+func TestPostgresPushFunctionVolatility(t *testing.T) {
+	p := openPostgresPushDB(t)
+	const fn = `function Normalize {
+ schema="{{b}}"
+ name="normalize_key"
+ parameters=[param("n","integer")]
+ returns="integer"
+ language="sql"
+ volatility=Immutable
+ body="SELECT n + 1"
+ }`
+	const table = `model Item {
+ id Int @id
+ @@index([id],name:"by_norm",expression:"{{b}}.normalize_key(id)")
+ @@index([id],name:"by_pred",where:"{{b}}.normalize_key(id) > 10")
+ }
+ `
+	p.exec("CREATE FUNCTION normalize_key(n integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT n + 1'")
+	opts := Options{DatabaseURL: p.dsn, SchemaFS: triggerFS(p.content(fn)), AdoptFunctions: []string{"Normalize"}}
+	if r, err := Push(t.Context(), p.db, opts); err != nil || len(r.AppliedAdoptions) != 1 {
+		t.Fatal(r, err)
+	}
+	const query = "SELECT provolatile::text FROM pg_proc WHERE oid='normalize_key(integer)'::regprocedure"
+	for _, tc := range []struct{ mode, code string }{{"Stable", "s"}, {"Volatile", "v"}, {"Immutable", "i"}} {
+		src := strings.Replace(fn, "Immutable", tc.mode, 1)
+		if r := p.push(src, false); r.ChangeCount != 1 {
+			t.Fatal(r)
+		}
+		p.check(tc.code, query)
+		p.requireNoop(src)
+		if live := p.introspect(src); len(live.Functions) != 1 || live.Functions[0].EffectiveVolatility() != tc.mode {
+			t.Fatal(live.Functions)
+		}
+	}
+	p.exec("ALTER FUNCTION normalize_key(integer) STABLE")
+	p.push(table+fn, false)
+	p.check("i", query)
+	p.requireNoop(table + fn)
+	p.exec(`INSERT INTO "Item" VALUES (10), (11)`)
+	for _, changed := range []string{strings.Replace(fn, "+ 1", "+ 2", 1), strings.Replace(fn, "Immutable", "Stable", 1)} {
+		opts = Options{DatabaseURL: p.dsn, SchemaFS: triggerFS(p.content(table + changed)), AllowDestructive: true}
+		if _, err := Push(t.Context(), p.db, opts); err == nil || !strings.Contains(err.Error(), "dependent index") {
+			t.Fatalf("expected index dependency error, got %v", err)
+		}
+		p.check("i", query)
+		p.check("11", "SELECT normalize_key(10)")
+	}
+	p.requireNoop(table + fn)
 }

@@ -334,7 +334,48 @@ END;
 - **Trigger functions:** use `parameters = []`, `returns = "trigger"`,
   `language = "plpgsql"` (see [Shared PostgreSQL functions](Triggers.md#shared-postgresql-functions)).
 
-**`sqlFile("relative/path.sql")` rules:**
+### Function volatility
+
+Use the unquoted `volatility` option to declare how PostgreSQL may cache or
+reuse a function's result. Omitting `volatility` defaults to `Volatile`
+(including in older snapshots).
+
+| Value | Contract |
+| --- | --- |
+| `Volatile` | May write data or return different results within one statement. |
+| `Stable` | Read-only; returns the same result for the same arguments within one statement. |
+| `Immutable` | Read-only; result depends solely on its arguments. |
+
+```gcorm
+function OffsetValue {
+  schema     = "public"
+  name       = "offset_value"
+  parameters = [param("n", "integer")]
+  returns    = "integer"
+  language   = "sql"
+  volatility = Immutable
+  body       = "SELECT n + 1"
+}
+
+model Sample {
+  id    Int @id
+  value Int
+  @@index([value], name: "by_offset", expression: "public.offset_value(value)")
+}
+```
+
+- Functions called in index expressions or partial index predicates must
+  declare `volatility = Immutable`.
+- GCORM validates the declared volatility but cannot prove a SQL body honors
+  it—never mark functions that read tables, the clock, or session settings as
+  `Immutable`.
+- List indirect helper calls in `dependsOn` so
+  [migration guards](Migrations.md#postgresql-objects-and-ordering) detect
+  indexes affected by helper changes.
+
+### SQL files
+
+`sqlFile("relative/path.sql")` embeds external SQL with the following rules:
 
 - Literal relative path from the declaring `.gcorm` file using `/` separators.
 - Rejects absolute paths, URLs, backslashes, `.` / `..`, symlinks, empty files,

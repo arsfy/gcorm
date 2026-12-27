@@ -33,6 +33,21 @@ func TestCompileFunctions(t *testing.T) {
 		t.Fatal(rendered, err)
 	}
 	change := func(old, new string) string { return strings.ReplaceAll(body, old, new) }
+	if r.Schema.Functions[0].EffectiveVolatility() != "Volatile" {
+		t.Fatal("omitted volatility must default to Volatile")
+	}
+	for _, v := range []string{"Volatile", "Stable", "Immutable"} {
+		src := change("dependsOn", "volatility="+v+"\n dependsOn")
+		doc, err := parser.Parse("test.gcorm", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		formatted := formatter.Format(doc)
+		got := CompileFile("test.gcorm", []byte(formatted))
+		if got.HasErrors() || got.Schema.Functions[0].Volatility != v {
+			t.Fatalf("%s: %v", formatted, got.Errors)
+		}
+	}
 	twoNodeCycle := `function Alpha {
  schema="aux"
  name="alpha"
@@ -64,6 +79,10 @@ function Beta {
 		{change("[]", "[First]"), "cyclic function dependency: First -> First"},
 		{twoNodeCycle, "Alpha -> Beta -> Alpha"},
 		{change("sql", "python"), "language"},
+		{change("dependsOn=[]", "volatility=Unstable"), "function volatility"},
+		{change("dependsOn=[]", `volatility="Immutable"`), "function volatility"},
+		{change("dependsOn=[]", "volatility=Immutable\n volatility=Stable"), "duplicate function option volatility"},
+		{`datasource db { provider="sqlite" url="unused" }` + "\n" + change("dependsOn=[]", "volatility=Immutable"), "only supported by postgresql"},
 		{change(`returns="int8"`, `returns="trigger"`), "trigger"},
 		{`datasource db { provider="mysql" url="unused" }` + "\n" + body, "only supported by postgresql"},
 	} {

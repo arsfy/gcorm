@@ -992,3 +992,23 @@ func TestGoExportsRefuseLossyKeyDefinitions(t *testing.T) {
 		}
 	}
 }
+
+func TestFunctionVolatilityExport(t *testing.T) {
+	f := &ir.Function{Name: "Score", Schema: "public", DBName: "score", Language: "sql", Body: "SELECT 1", Returns: "integer"}
+	live := &ir.Schema{Live: true, Functions: []*ir.Function{f}}
+	for _, v := range []string{"Immutable", "Stable", "Volatile"} {
+		f.Volatility = v
+		src := GenerateProject("postgresql", "public", live, nil)
+		r := compiler.CompileFile("new.gcorm", []byte(src))
+		if r.HasErrors() || len(r.Schema.Functions) != 1 || r.Schema.Functions[0].EffectiveVolatility() != v {
+			t.Fatalf("%s\n%v", src, r.Errors)
+		}
+	}
+	prev := *f
+	prev.Source = "score.sql"
+	f.Volatility = "Immutable"
+	src := GenerateProject("postgresql", "public", live, &ir.Schema{Functions: []*ir.Function{&prev}})
+	if !strings.Contains(src, `sqlFile("score.sql")`) || !strings.Contains(src, "volatility = Immutable") {
+		t.Fatal(src)
+	}
+}

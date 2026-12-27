@@ -1,3 +1,12 @@
+## Unreleased
+
+### Added
+
+- Managed PostgreSQL functions support `volatility = Immutable`, `Stable`
+  and `Volatile` (default) across migrations, DB Push, adoption and introspection.
+  Expression and partial indexes can use a new immutable function in the same
+  migration. Deployment blocks changes that would leave dependent indexes stale.
+
 ## v0.3.0
 
 ### Added

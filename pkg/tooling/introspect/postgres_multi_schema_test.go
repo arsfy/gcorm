@@ -50,6 +50,26 @@ func TestIntrospectPostgresMultiSchemaRoundTrip(t *testing.T) {
 				}
 			}()
 			files := multischema.Project(t, base)
+			files["sql.gcorm"].Data = append(files["sql.gcorm"].Data, fmt.Sprintf(`
+function OffsetValue {
+  schema = "%[1]s_aux"
+  name = "offset_value"
+  parameters = [param("n", "integer")]
+  returns = "integer"
+  language = "sql"
+  volatility = Immutable
+  body = "SELECT n + 1"
+}
+function SnapshotTime {
+  schema = "%[1]s"
+  name = "snapshot_time"
+  parameters = []
+  returns = "timestamptz"
+  language = "sql"
+  volatility = Stable
+  body = "SELECT current_timestamp"
+}
+`, base)...)
 			pushOpts := dbpush.Options{SchemaFS: files, DatabaseURL: dsn}
 			if existing {
 				if _, err := db.Exec("CREATE SCHEMA " + base); err != nil {
@@ -88,7 +108,7 @@ CREATE TRIGGER native_watch BEFORE UPDATE OF version ON source_a FOR EACH ROW EX
 				t.Fatal(err)
 			}
 			src := string(data)
-			for _, want := range []string{`WARNING: index "by_version" cannot be represented`, `@@unmanagedIndex("by_version")`, `WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_active_sample"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function PutRow", "sqlFile(\"functions/put_row.sql\")", "function: AuditChange", `args: ["b_key"]`, "seed InitRevision", `sqlFile("seeds/init_revision.sql")`} {
+			for _, want := range []string{"volatility = Immutable", "volatility = Stable", `WARNING: index "by_version" cannot be represented`, `@@unmanagedIndex("by_version")`, `WARNING: external trigger "native_watch" not exported`, `@@unmanagedIndex("by_total")`, "@@unique(", "where: ", `name: "one_active_sample"`, "@@check(", "@identity(Always)", "@identity(ByDefault)", "function PutRow", "sqlFile(\"functions/put_row.sql\")", "function: AuditChange", `args: ["b_key"]`, "seed InitRevision", `sqlFile("seeds/init_revision.sql")`} {
 				if !strings.Contains(src, want) {
 					t.Errorf("missing %s in export\n%s", want, src)
 				}

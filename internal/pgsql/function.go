@@ -7,7 +7,7 @@ const FunctionIssue = `CASE WHEN EXISTS(SELECT 1 FROM pg_catalog.pg_depend d WHE
       WHEN p.prosecdef THEN 'SECURITY DEFINER'
       WHEN p.proconfig IS NOT NULL THEN 'custom SET configuration'
       WHEN p.prokind<>'f' OR p.proretset OR p.proargmodes IS NOT NULL OR p.pronargdefaults<>0 OR p.provariadic<>0 THEN 'unsupported function signature'
-      WHEN p.provolatile<>'v' OR p.proparallel<>'u' OR p.proisstrict OR p.proleakproof OR p.procost<>100 OR p.prosupport<>0 THEN 'unsupported execution attributes'
+      WHEN p.provolatile NOT IN ('v','s','i') OR p.proparallel<>'u' OR p.proisstrict OR p.proleakproof OR p.procost<>100 OR p.prosupport<>0 THEN 'unsupported execution attributes'
       WHEN l.lanname NOT IN ('sql','plpgsql') OR p.prosrc='' THEN 'unsupported language'
       ELSE '' END`
 

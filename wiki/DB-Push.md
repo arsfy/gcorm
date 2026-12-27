@@ -108,9 +108,10 @@ Declare `@@unmanagedIndex("by_total")` on the model to delegate ownership:
    structural changes.
 5. **Retire legacy DDL scripts** only after cutover is verified.
 
-Unsupported objects (e.g., `SECURITY DEFINER`, extension members, mismatched
-bodies) cannot be adopted and stay external. Overloaded functions with
-different input types are distinct objects.
+Unsupported objects (e.g., `SECURITY DEFINER`, `STRICT`, `PARALLEL SAFE`,
+non-default `COST`, custom `SET`, extension members, or mismatched
+bodies/volatility) cannot be adopted and stay external. Overloaded functions
+with different input types are distinct objects.
 
 ### Reverse export
 
@@ -129,6 +130,8 @@ gco db push --schema review --dry-run
 - PostgreSQL indexes with unrepresentable options (e.g., `INCLUDE`, or unique
   indexes with custom sort/collation/opclass) export with a warning and
   `@@unmanagedIndex` so Push leaves them untouched.
+- Functions emit `volatility = Immutable` or `volatility = Stable` and omit
+  the default `Volatile`.
 
 ## Provider Notes
 

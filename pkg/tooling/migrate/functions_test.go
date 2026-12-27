@@ -200,3 +200,128 @@ func TestFunctionOrderForIndexesAndDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestFunctionVolatilityDiff(t *testing.T) {
+	f := &ir.Function{Schema: "aux", Name: "Score", DBName: "score", Language: "sql", Body: "SELECT 1", Returns: "integer"}
+	before := &ir.Schema{Functions: []*ir.Function{f}}
+	edit := *f
+	after := &ir.Schema{Functions: []*ir.Function{&edit}}
+	gen := DDLGenerator{Dialect: "postgresql", Schema: after}
+	edit.Volatility = "Volatile"
+	if cs := Diff(before, after); cs.Err != nil || len(cs.Changes) != 0 || gen.functionObject(f).digest != gen.functionObject(&edit).digest {
+		t.Fatal("default changed", cs)
+	}
+	for _, v := range []string{"Stable", "Immutable"} {
+		edit.Volatility = v
+		cs := Diff(before, after)
+		if cs.Err != nil || len(cs.Changes) != 1 || cs.Changes[0].Type != ReplaceFunction ||
+			!strings.Contains(gen.GenerateUp(cs), "LANGUAGE sql "+strings.ToUpper(v)) || gen.functionObject(f).digest == gen.functionObject(&edit).digest {
+			t.Fatal(cs)
+		}
+	}
+	edit.Volatility = "invalid"
+	if cs := Diff(before, after); cs.Err == nil || gen.GenerateUp(cs) != "" {
+		t.Fatal(cs)
+	}
+}
+
+func TestPostgresMigrationFunctionVolatility(t *testing.T) {
+	const fn = `function Score {
+ schema="{{b}}"
+ name="score"
+ parameters=[param("n","integer")]
+ returns="integer"
+ language="plpgsql"
+ volatility=Immutable
+ body="BEGIN RETURN n + 1; END;"
+ }
+ `
+	const base = `model Item {
+ id Int @id
+ rank Int @map("rank_num")
+ }`
+	const indexed = `model Item {
+ id Int @id
+ rank Int @map("rank_num")
+ @@index([rank],name:"by_score",expression:"{{b}}.score(rank_num)")
+ @@index([rank],name:"high_scores",where:"{{b}}.score(rank_num) > 1")
+ }`
+	for _, existing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "new", true: "existing"}[existing], func(t *testing.T) {
+			p := openPostgresMigrationDB(t)
+			var old *ir.Schema
+			if existing {
+				old = p.schema(base)
+				p.migrate(nil, old)
+				p.exec(`INSERT INTO "Item" VALUES (1, 4)`)
+			}
+			next := p.schema(fn + indexed)
+			cs := p.migrate(old, next)
+			if cs.Err != nil {
+				t.Fatal(cs.Err)
+			}
+			p.check("i", "SELECT provolatile FROM pg_proc WHERE oid='score(integer)'::regprocedure")
+			p.check("2", "SELECT count(*) FROM pg_index WHERE indexrelid IN ('by_score'::regclass,'high_scores'::regclass)")
+			// The replacement and both index rebuilds must also work in reverse.
+			changed := p.schema(strings.NewReplacer("n + 1", "n + 2", "by_score", "by_score2", "high_scores", "high_scores2").Replace(fn + indexed))
+			p.migrate(next, changed)
+			p.check("6", "SELECT score(4)")
+			p.down(next, changed)
+			p.check("5", "SELECT score(4)")
+			stable := p.schema(strings.Replace(fn, "Immutable", "Stable", 1) + base)
+			p.migrate(next, stable)
+			p.check("s", "SELECT provolatile FROM pg_proc WHERE oid='score(integer)'::regprocedure")
+			p.down(next, stable)
+			p.check("i", "SELECT provolatile FROM pg_proc WHERE oid='score(integer)'::regprocedure")
+			p.down(old, next)
+			p.check("true", "SELECT to_regprocedure('score(integer)') IS NULL")
+			if existing {
+				p.check("4", `SELECT rank_num FROM "Item"`)
+			}
+		})
+	}
+}
+
+func TestPostgresMigrationIndexedFunctionDependency(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	const defs = `
+function Adjust {
+ schema="{{b}}"
+ name="adjust"
+ parameters=[param("n","integer")]
+ returns="integer"
+ language="sql"
+ volatility=Immutable
+ body="SELECT n + 1"
+}
+function Measure {
+ schema="{{b}}"
+ name="measure"
+ parameters=[param("n","integer")]
+ returns="integer"
+ language="plpgsql"
+ volatility=Immutable
+ dependsOn=[Adjust]
+ body="BEGIN RETURN {{b}}.adjust(n); END;"
+}
+`
+	const table = `model Item {
+ id Int @id
+ @@index([id],name:"by_measure",expression:"{{b}}.measure(id)")
+ }`
+	before := p.schema(defs + table)
+	p.migrate(nil, before)
+	p.exec(`INSERT INTO "Item" VALUES (1)`)
+	after := p.schema(strings.Replace(defs+table, "n + 1", "n + 2", 1))
+	g := DDLGenerator{Dialect: "postgresql", Schema: after}
+	err := applyMigrationSQL(t.Context(), p.db, "postgresql", g.GenerateUp(Diff(before, after)))
+	if err == nil || !strings.Contains(err.Error(), "by_measure") {
+		t.Fatalf("indexed caller did not block replacement: %v", err)
+	}
+	p.check("2", "SELECT measure(1)")
+	rebuilt := p.schema(strings.NewReplacer("n + 1", "n + 2", "by_measure", "by_measure2").Replace(defs + table))
+	p.migrate(before, rebuilt)
+	p.check("3", "SELECT measure(1)")
+	p.down(before, rebuilt)
+	p.check("2", "SELECT measure(1)")
+}

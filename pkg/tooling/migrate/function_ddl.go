@@ -85,10 +85,21 @@ func (g DDLGenerator) forgetObject(o registeredObject) DDLStep {
 	return DDLStep{SQL: "DELETE FROM " + g.registryName() + " WHERE " + o.filter() + ";", SingleStatement: true}
 }
 
+var functionVolatilities = map[string]struct{ code, clause string }{
+	"Volatile":  {"v", " VOLATILE"},
+	"Stable":    {"s", " STABLE"},
+	"Immutable": {"i", " IMMUTABLE"},
+}
+
 func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 	reg := g.qualifiedName(f.Schema, f.DBName) + "(" + f.InputTypes() + ")"
 	oid := "pg_catalog.to_regprocedure(" + quotePostgresString(reg) + ")::oid"
-	data, _ := json.Marshal([]any{f.Parameters, f.Returns, f.Language, strings.TrimSpace(f.Body)})
+	// Keep the original digest for the PostgreSQL default.
+	definition := []any{f.Parameters, f.Returns, f.Language, strings.TrimSpace(f.Body)}
+	if v := f.EffectiveVolatility(); v != "Volatile" {
+		definition = append(definition, v)
+	}
+	data, _ := json.Marshal(definition)
 	return registeredObject{kind: "function", ns: f.Schema, name: f.DBName, signature: f.InputTypes(), oid: oid, logicalName: f.Name, deps: f.DependsOn, digest: fmt.Sprintf("%x", sha256.Sum256(data))}
 }
 
@@ -97,8 +108,34 @@ func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 func (g DDLGenerator) AdoptionSteps(f *ir.Function, oid int64) []DDLStep {
 	obj := g.functionObject(f)
 	obj.oid = fmt.Sprintf(`(SELECT p.oid FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid=p.prolang
-        WHERE p.oid=%d AND p.oid=%s AND (%s)='')`, oid, obj.oid, pgsql.FunctionIssue)
+        WHERE p.oid=%d AND p.oid=%s AND p.provolatile='%s' AND (%s)='')`, oid, obj.oid, functionVolatilities[f.EffectiveVolatility()].code, pgsql.FunctionIssue)
 	return []DDLStep{g.registryDDL(), g.recordObject(obj)}
+}
+
+// PostgreSQL keeps stored index keys and predicate membership on replacement.
+// Follow registered dependsOn edges through SQL bodies, then check pg_depend
+// for actual index references after any planned index drops.
+func (g DDLGenerator) guardFunctionIndexes(o registeredObject) DDLStep {
+	body := `DECLARE idx regclass;
+BEGIN
+  WITH RECURSIVE affected(object_oid, logical_name) AS (
+    SELECT object_oid, logical_name FROM ` + g.registryName() + `
+    WHERE kind='function' AND object_oid=` + o.oid + `
+    UNION
+    SELECT r.object_oid, r.logical_name FROM ` + g.registryName() + ` r
+    JOIN affected a ON pg_catalog.jsonb_exists(r.dependencies::jsonb, a.logical_name)
+    WHERE r.kind='function'
+  )
+  SELECT i.indexrelid INTO idx FROM affected a
+    JOIN pg_catalog.pg_depend d ON d.refobjid=a.object_oid
+    JOIN pg_catalog.pg_index i ON i.indexrelid=d.objid
+    WHERE d.classid='pg_catalog.pg_class'::regclass AND d.refclassid='pg_catalog.pg_proc'::regclass
+    LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'drop dependent index % before changing function %', idx, ` + o.oid + `::regprocedure;
+  END IF;
+END;`
+	return DDLStep{SQL: "DO " + dollarQuoted(body) + ";", SingleStatement: true}
 }
 
 func (g DDLGenerator) functionSteps(c Change, reverse bool) []DDLStep {
@@ -112,8 +149,11 @@ func (g DDLGenerator) functionSteps(c Change, reverse bool) []DDLStep {
 		// Recheck ownership at deploy time as well as during db push planning.
 		guard := ` AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
         JOIN pg_catalog.pg_language l ON l.oid=p.prolang
-        WHERE p.oid=object_oid AND (` + pgsql.FunctionIssue + `)='')`
+        WHERE p.oid=object_oid AND p.provolatile='` + functionVolatilities[old.EffectiveVolatility()].code + `' AND (` + pgsql.FunctionIssue + `)='')`
 		steps = append(steps, g.guardObject(o, guard))
+		if c.Type != RecordFunction {
+			steps = append(steps, g.guardFunctionIndexes(o))
+		}
 		if f == nil {
 			drop := "DROP FUNCTION " + g.qualifiedName(old.Schema, old.DBName) + "(" + old.InputTypes() + ");"
 			return append(steps, DDLStep{SQL: drop, SingleStatement: true}, g.forgetObject(o))
@@ -128,7 +168,7 @@ func (g DDLGenerator) functionSteps(c Change, reverse bool) []DDLStep {
 		for _, p := range f.Parameters {
 			params = append(params, g.quoteID(p.Name)+" "+p.Type)
 		}
-		sql := verb + g.qualifiedName(f.Schema, f.DBName) + "(" + strings.Join(params, ", ") + ") RETURNS " + f.Returns + " LANGUAGE " + f.Language + " SECURITY INVOKER AS " + dollarQuoted(f.Body) + ";"
+		sql := verb + g.qualifiedName(f.Schema, f.DBName) + "(" + strings.Join(params, ", ") + ") RETURNS " + f.Returns + " LANGUAGE " + f.Language + functionVolatilities[f.Volatility].clause + " SECURITY INVOKER AS " + dollarQuoted(f.Body) + ";"
 		steps = append(steps, DDLStep{SQL: sql, SingleStatement: true})
 	}
 	return append(steps, g.recordObject(g.functionObject(f)))

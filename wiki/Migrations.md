@@ -106,19 +106,28 @@ then mark `--applied` (if complete) or `--rolled-back` (once safe to retry).
   and dropped tables -> dropped functions -> dropped enums.
 - **Rollback order:** recreates dropped functions, column types, and table
   schemas before reinstalling replaced function bodies.
-- **Cross-dependencies:** if a `CHECK`, index expression/predicate, or
-  `dbgenerated` default calls a new function, create the function in an earlier
-  migration (the planner rejects ambiguous same-migration calls).
+- **Cross-dependencies:** index expressions and partial index predicates can
+  call a new `volatility = Immutable` function in the same migration (GCORM
+  builds those indexes after the function and drops them first on rollback).
+  For `CHECK` constraints or `dbgenerated` defaults, create the function in an
+  earlier migration.
+- **Changing indexed functions:** explicitly drop and recreate affected indexes
+  before altering a function they call (e.g., rename the indexes in the same
+  migration to schedule a rebuild, or remove and recreate them across separate
+  migrations). Deployment guards check live index dependencies and registered
+  `dependsOn` chains—undeclared SQL body calls require manual review, and dry
+  runs only print the guard.
 - **Checks & ownership:** modifying a `@@check` drops and recreates only that
   constraint. Adding checks or unique indexes to populated tables may fail on
   violating rows and lock writes. Generated migrations sync external index
   handoffs to `__gco_unmanaged_indexes` (same registry as
   [DB Push](DB-Push.md#external-index-ownership)); rollbacks reverse the handoff
   and keep protection on new tables left for review.
-- **Functions:** body-only updates emit `CREATE OR REPLACE FUNCTION`. Return
-  type or parameter-name changes require an explicit migration; input type
-  changes emit drop + create. Deployment guards verify registration, OID, and
-  supported attributes before replacing or dropping, and never add `CASCADE`.
+- **Functions:** body or volatility changes emit `CREATE OR REPLACE FUNCTION`.
+  Return type or parameter-name changes require an explicit migration; input
+  type changes emit drop + create. Deployment guards verify registration, OID,
+  expected volatility, and supported attributes before replacing or dropping,
+  and never add `CASCADE`.
 - **Existing databases:** follow
   [Adopting an existing PostgreSQL project](DB-Push.md#adopting-an-existing-postgresql-project)
   rather than deploying an empty-database baseline over live tables.

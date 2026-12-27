@@ -80,7 +80,7 @@ func loadPostgresFunctions(ctx context.Context, db sqlRunner, c *postgresCatalog
 		return nil
 	}
 	rows, err := db.QueryContext(ctx, `
-SELECT n.nspname,p.proname,p.oid::bigint,l.lanname,pg_catalog.format_type(p.prorettype,NULL),p.prosrc,
+SELECT n.nspname,p.proname,p.oid::bigint,l.lanname,pg_catalog.format_type(p.prorettype,NULL),p.prosrc,p.provolatile::text,
  COALESCE((SELECT json_agg(json_build_object('Name',coalesce(p.proargnames[a.i],''),'Type',pg_catalog.format_type(a.t,NULL)) ORDER BY a.i)
            FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY a(t,i)), '[]')::text,
  `+pgsql.FunctionIssue+`,
@@ -104,9 +104,19 @@ ORDER BY n.nspname,p.proname,p.oid`, postgresTextArray(schemas), postgresTextArr
 	for rows.Next() {
 		f := new(ir.Function)
 		var params []byte
-		var triggers string
-		if err := rows.Scan(&f.Schema, &f.DBName, &f.OID, &f.Language, &f.Returns, &f.Body, &params, &f.Unsupported, &f.ExternalDependents, &triggers); err != nil {
+		var triggers, volatility string
+		if err := rows.Scan(&f.Schema, &f.DBName, &f.OID, &f.Language, &f.Returns, &f.Body, &volatility, &params, &f.Unsupported, &f.ExternalDependents, &triggers); err != nil {
 			return err
+		}
+		switch volatility {
+		case "i":
+			f.Volatility = "Immutable"
+		case "s":
+			f.Volatility = "Stable"
+		case "v":
+			f.Volatility = "Volatile"
+		default:
+			return fmt.Errorf("unknown PostgreSQL function volatility %q", volatility)
 		}
 		if err := json.Unmarshal(params, &f.Parameters); err != nil {
 			return err

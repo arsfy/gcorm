@@ -91,8 +91,9 @@ type Changeset struct {
 	OwnershipChanged bool
 	IndexOwnership   []IndexOwnershipChange
 	Changes          []Change
-	Old              *ir.Schema // Source schema (may be nil for initial migration).
-	New              *ir.Schema // Target schema (may be nil for teardown).
+	functionIndexes  map[[2]string]bool // PostgreSQL (schema, index) pairs installed after functions.
+	Old              *ir.Schema         // Source schema (may be nil for initial migration).
+	New              *ir.Schema         // Target schema (may be nil for teardown).
 }
 
 // classifyRollback returns the safety classification for a change type.

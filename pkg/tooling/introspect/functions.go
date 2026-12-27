@@ -7,7 +7,6 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 	"github.com/arsfy/gcorm/pkg/schema/formatter"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
-	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
 
 // GenerateProject renders live managed objects. A prior declaration supplies
@@ -79,11 +78,15 @@ func GenerateProject(provider, dbSchema string, schema, prior *ir.Schema) string
 			params = append(params, "param("+quote(p.Name)+", "+quote(p.Type)+")")
 		}
 		body := quote(strings.TrimSpace(f.Body))
-		if prev := original[f.Key()]; prev != nil && prev.Source != "" && migrate.SameFunctionDefinition(prev, f) {
+		if prev := original[f.Key()]; prev != nil && prev.Source != "" && strings.TrimSpace(prev.Body) == strings.TrimSpace(f.Body) {
 			body = "sqlFile(" + quote(prev.Source) + ")"
 		}
-		fmt.Fprintf(&b, "\nfunction %s {\n  schema = %s\n  name = %s\n  parameters = [%s]\n  returns = %s\n  language = %s\n  body = %s\n  dependsOn = [%s]\n}\n",
-			f.Name, quote(f.Schema), quote(f.DBName), strings.Join(params, ", "), quote(f.Returns), quote(f.Language), body, dependencies(f.Name, f.DependsOn))
+		var volatility string
+		if v := f.EffectiveVolatility(); v != "Volatile" {
+			volatility = "  volatility = " + v + "\n"
+		}
+		fmt.Fprintf(&b, "\nfunction %s {\n  schema = %s\n  name = %s\n  parameters = [%s]\n  returns = %s\n  language = %s\n%s  body = %s\n  dependsOn = [%s]\n}\n",
+			f.Name, quote(f.Schema), quote(f.DBName), strings.Join(params, ", "), quote(f.Returns), quote(f.Language), volatility, body, dependencies(f.Name, f.DependsOn))
 	}
 	if prior != nil {
 		for _, seed := range prior.Seeds {

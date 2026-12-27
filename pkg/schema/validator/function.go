@@ -112,6 +112,11 @@ func (v *validator) validateFunction(d ast.SQLDecl) string {
 			if !ok || language != "sql" && language != "plpgsql" {
 				v.addError(pos, "function language must be sql or plpgsql")
 			}
+		case "volatility":
+			id, ok := e.Value.(ast.Identifier)
+			if !ok || id.Name != "Immutable" && id.Name != "Stable" && id.Name != "Volatile" {
+				v.addError(pos, "function volatility must be Immutable, Stable or Volatile")
+			}
 		case "parameters":
 			params, ok := e.Value.(ast.ArrayLiteral)
 			if !ok || len(params.Elements) > 100 {

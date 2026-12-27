@@ -15,6 +15,7 @@ type Function struct {
 	Parameters         []Parameter
 	Returns            string
 	Language           string
+	Volatility         string `json:",omitempty"`
 	Body               string
 	Source             string   `json:",omitempty"`
 	DependsOn          []string `json:",omitempty"`
@@ -23,6 +24,14 @@ type Function struct {
 	External           bool   `json:"-"`
 	Unsupported        string `json:"-"`
 	OID                int64  `json:"-"`
+}
+
+// EffectiveVolatility also covers snapshots from before volatility was configurable.
+func (f *Function) EffectiveVolatility() string {
+	if f.Volatility == "" {
+		return "Volatile"
+	}
+	return f.Volatility
 }
 
 type Parameter struct {

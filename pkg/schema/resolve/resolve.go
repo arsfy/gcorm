@@ -145,6 +145,8 @@ func resolveFunction(d ast.SQLDecl) *ir.Function {
 			f.DBName = exprToString(e.Value)
 		case "language":
 			f.Language = exprToString(e.Value)
+		case "volatility":
+			f.Volatility = exprToString(e.Value)
 		case "returns":
 			f.Returns = pgsql.ReturnType(exprToString(e.Value))
 		case "dependsOn":
