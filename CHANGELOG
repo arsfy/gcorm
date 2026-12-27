@@ -1,15 +1,30 @@
-## Unreleased
+## v0.3.1
 
 ### Added
 
-- Managed PostgreSQL functions support `volatility = Immutable`, `Stable`
-  and `Volatile` (default) across migrations, DB Push, adoption and introspection.
-  Set `strict = true` to skip calls on NULL inputs and choose `parallel = Safe`,
-  `Restricted` or `Unsafe` (default).
-- PostgreSQL checks and `dbgenerated()` defaults can reference new functions
-  in the same migration, including defaults for new columns on populated tables.
-  Expression and partial indexes can use a new immutable function in the same
-  migration. Deployment blocks changes that would leave dependent indexes stale.
+- **PostgreSQL function attributes:** Managed functions now support
+  `volatility = Immutable`, `Stable`, and `Volatile` (default), `strict = true`
+  (`STRICT` / `RETURNS NULL ON NULL INPUT`), and `parallel = Safe`,
+  `Restricted`, or `Unsafe` (default) across migrations, `db push`, adoption,
+  and introspection. Parallel-safety-only updates use
+  `ALTER FUNCTION ... PARALLEL` without invalidating indexes.
+- **Same-migration function references:** PostgreSQL `@@check` constraints,
+  `dbgenerated()` defaults (including new columns on populated tables), and
+  expression/partial indexes (requiring `volatility = Immutable`) can now call
+  a new managed function created in the same migration, with deployment guards
+  blocking changes that would leave dependent indexes stale.
+
+### Fixed
+
+- **PostgreSQL function drift & check revalidation:** `db push` now requires
+  review before overwriting drifted function strictness or parallel safety, and
+  function body, volatility, or strictness changes revalidate affected managed
+  `@@check` constraints (including declared `dependsOn` chains).
+- **Migration ordering & default probing:** PostgreSQL migrations now order
+  new columns between their default functions and dependent reader functions.
+  `db push` compares visible schema-qualified `dbgenerated()` defaults without
+  DDL and batches remaining default probes per table under rolled-back
+  savepoints.
 
 ## v0.3.0
 

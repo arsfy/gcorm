@@ -113,6 +113,12 @@ parallel safety. Overloads with different input types are distinct objects;
 extension members and functions with `SECURITY DEFINER`, non-default `COST`,
 or custom `SET` remain external.
 
+If a registered function has drifted from its recorded definition and Push
+would alter its strictness or parallel safety, Push requires review—inspect
+`--dry-run --force` and reconcile manual edits before applying. Changing a
+function's body, volatility, or strictness may also scan existing rows to
+[revalidate affected managed checks](Migrations.md#postgresql-objects-and-ordering).
+
 ### Reverse export
 
 ```sh
@@ -153,10 +159,14 @@ gco db push --schema review --dry-run
   unique indexes match `@@unique`/`@unique`; explicit index names must fit
   within 63 bytes (legacy truncated generated names are still matched).
 - **Expression probes:** when either side of a `dbgenerated()` default calls
-  a managed function, Push compares the actual expression and can update an
-  existing default. Comparing defaults, checks, and partial/expression indexes
-  may use temporary tables inside rolled-back savepoints; permission/read-only
-  errors fail the push instead of planning false rebuilds.
+  a managed function, Push compares the expression and can update an existing
+  default—skipping DDL when the only difference is a schema prefix on an
+  unambiguously visible function, and otherwise batching default probes per
+  target table in a temporary table inside a rolled-back savepoint (splitting
+  failed batches to isolate new functions). On read-only connections, uncertain
+  default differences remain in the plan for rechecking on a writable
+  connection, while check and partial/expression index probes still require
+  temporary tables and fail on read-only or insufficient-privilege connections.
 
 ### MySQL
 - Include `parseTime=true` in DSNs when using `DateTime` fields.

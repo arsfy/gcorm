@@ -22,6 +22,7 @@ type Function struct {
 	Source             string   `json:",omitempty"`
 	DependsOn          []string `json:",omitempty"`
 	Span               ast.Span
+	RegisteredDigest   string `json:"-"`
 	ExternalDependents bool   `json:"-"`
 	External           bool   `json:"-"`
 	Unsupported        string `json:"-"`

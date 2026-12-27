@@ -114,6 +114,10 @@ func functionGuard(f *ir.Function) string {
 func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 	reg := g.qualifiedName(f.Schema, f.DBName) + "(" + f.InputTypes() + ")"
 	oid := "pg_catalog.to_regprocedure(" + quotePostgresString(reg) + ")::oid"
+	return registeredObject{kind: "function", ns: f.Schema, name: f.DBName, signature: f.InputTypes(), oid: oid, logicalName: f.Name, deps: f.DependsOn, digest: functionDigest(f)}
+}
+
+func functionDigest(f *ir.Function) string {
 	// Keep the original digest for the PostgreSQL default.
 	definition := []any{f.Parameters, f.Returns, f.Language, strings.TrimSpace(f.Body)}
 	if v := f.EffectiveVolatility(); v != "Volatile" {
@@ -123,7 +127,7 @@ func (g DDLGenerator) functionObject(f *ir.Function) registeredObject {
 		definition = append(definition, f.Strict, f.EffectiveParallel())
 	}
 	data, _ := json.Marshal(definition)
-	return registeredObject{kind: "function", ns: f.Schema, name: f.DBName, signature: f.InputTypes(), oid: oid, logicalName: f.Name, deps: f.DependsOn, digest: fmt.Sprintf("%x", sha256.Sum256(data))}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 // AdoptionSteps records a live, equivalent function after explicit approval.
@@ -174,15 +178,10 @@ func (g DDLGenerator) functionSteps(c Change, reverse bool) []DDLStep {
         JOIN pg_catalog.pg_language l ON l.oid=p.prolang
         WHERE p.oid=object_oid AND ` + functionGuard(old) + `)`
 		steps = append(steps, g.guardObject(o, guard))
-		if c.Type == ReplaceFunction && old.EffectiveParallel() != f.EffectiveParallel() {
-			// A parallel-only change cannot invalidate stored index values.
-			// ALTER also avoids reinstalling the function body.
-			sameMode := *old
-			sameMode.Parallel = f.Parallel
-			if SameFunctionDefinition(&sameMode, f) {
-				sql := "ALTER FUNCTION " + g.qualifiedName(f.Schema, f.DBName) + "(" + f.InputTypes() + ")" + functionParallelModes[f.EffectiveParallel()].clause + ";"
-				return append(steps, DDLStep{SQL: sql, SingleStatement: true}, g.recordObject(g.functionObject(f)))
-			}
+		if c.Type == ReplaceFunction && parallelOnly(old, f) {
+			// ALTER avoids reinstalling the body or invalidating indexes.
+			sql := "ALTER FUNCTION " + g.qualifiedName(f.Schema, f.DBName) + "(" + f.InputTypes() + ")" + functionParallelModes[f.EffectiveParallel()].clause + ";"
+			return append(steps, DDLStep{SQL: sql, SingleStatement: true}, g.recordObject(g.functionObject(f)))
 		}
 		if c.Type != RecordFunction {
 			steps = append(steps, g.guardFunctionIndexes(o))

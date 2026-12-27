@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
@@ -64,4 +65,33 @@ func (g DDLGenerator) checkSQL(c Change, add bool, expression string) string {
 		return fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s);", table, g.quoteID(c.Field), expression)
 	}
 	return fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s;", table, g.quoteID(c.Field))
+}
+
+// PostgreSQL does not recheck existing rows on CREATE OR REPLACE FUNCTION.
+// Reinstall unchanged managed checks in the same transaction. The ordinary
+// drop/add ordering also restores the old function before the check on down.
+func (cs *Changeset) revalidateFunctionChecks(after *ir.Schema, names map[string]bool) {
+	created := map[string]bool{}
+	added := map[[2]string]bool{}
+	for _, c := range cs.Changes {
+		switch c.Type {
+		case CreateTable:
+			created[tableKey(c.Schema, c.Model)] = true
+		case AddCheck:
+			added[[2]string{tableKey(c.Schema, c.Model), c.Field}] = true
+		}
+	}
+	for _, m := range after.Models {
+		key := modelKey(m)
+		if created[key] {
+			continue
+		}
+		for _, rule := range m.Checks {
+			if added[[2]string{key, rule.Name}] || pgsql.CalledName(rule.Expression, names) == "" {
+				continue
+			}
+			cs.add(Change{Type: DropCheck, Schema: m.Schema, Model: m.TableName(), Field: rule.Name, OldValue: rule.Expression, Rollback: ReviewRequired})
+			cs.add(Change{Type: AddCheck, Schema: m.Schema, Model: m.TableName(), Field: rule.Name, NewValue: rule.Expression, Rollback: ReviewRequired})
+		}
+	}
 }

@@ -453,3 +453,81 @@ function Initial {
 		})
 	}
 }
+
+func TestPostgresFunctionColumnOrdering(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	const base = `model Sample {
+ id Int @id
+ @@map("samples")
+ }`
+	const fn = `function ReadScore {
+ schema="{{b}}"
+ name="read_score"
+ parameters=[]
+ returns="integer"
+ language="sql"
+ dependsOn=[Sample]
+ body="SELECT max(score + extra) FROM {{b}}.samples"
+ }
+ function StartScore {
+ schema="{{b}}"
+ name="start_score"
+ parameters=[]
+ returns="integer"
+ language="sql"
+ dependsOn=[Sample]
+ body="SELECT max(id)+2 FROM {{b}}.samples"
+ }
+ `
+	const columns = `score Int @default(dbgenerated("{{b}}.start_score()"))
+ extra Int @default(dbgenerated("{{b}}.start_score()"))
+ @@index([score],name:"by_score")
+ @@check(name:"positive",expression:"score > 0")
+ `
+	a := p.schema(base)
+	b := p.schema(fn + strings.Replace(base, "@@map", columns+"@@map", 1))
+	p.migrate(nil, a)
+	p.exec("INSERT INTO samples VALUES(7)")
+	requireOrder(t, postgresUp(a, b), `."start_score"() RETURNS`, `ADD COLUMN "score"`, `."read_score"() RETURNS`)
+	requireOrder(t, postgresDown(a, b), `."read_score"();`, `DROP COLUMN "score"`, `."start_score"();`)
+	p.migrate(a, b)
+	p.check("18", "SELECT read_score()")
+	p.down(a, b)
+	p.check("7", "SELECT id FROM samples")
+	p.check("true", "SELECT to_regprocedure('read_score()') IS NULL AND to_regprocedure('start_score()') IS NULL")
+}
+
+func TestPostgresFunctionCheckRevalidation(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	const src = `function Valid {
+ schema="{{b}}"
+ name="valid"
+ parameters=[param("n","integer")]
+ returns="boolean"
+ language="sql"
+ body="SELECT n > 5"
+ }
+ model Sample {
+ id Int @id
+ @@map("samples")
+ @@check(name:"acceptable",expression:"{{b}}.valid(id)")
+ @@check(name:"unrelated",expression:"id < 100")
+ }`
+	a := p.schema(src)
+	b := p.schema(strings.Replace(src, "n > 5", "n > 10", 1))
+	p.migrate(nil, a)
+	p.exec("INSERT INTO samples VALUES(9)")
+	up := postgresUp(a, b)
+	requireOrder(t, up, "DROP CONSTRAINT", "CREATE OR REPLACE FUNCTION", "ADD CONSTRAINT")
+	requireOrder(t, postgresDown(a, b), "DROP CONSTRAINT", "CREATE OR REPLACE FUNCTION", "ADD CONSTRAINT")
+	if strings.Contains(up, "unrelated") {
+		t.Fatal(up)
+	}
+	p.expectError("23514", up)
+	p.check("true", "SELECT valid(9)")
+	p.exec("UPDATE samples SET id=11")
+	p.migrate(a, b)
+	p.expectError("23514", "INSERT INTO samples VALUES(9)")
+	p.down(a, b)
+	p.exec("INSERT INTO samples VALUES(9)")
+}

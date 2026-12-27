@@ -163,6 +163,8 @@ func postgresTextArray(values []string) string {
 // physical schema and table name, together with the target model each one
 // corresponds to.
 type postgresCatalog struct {
+	readOnly          bool
+	visibleFunctions  map[string]string
 	defaultSchema     string
 	hasIndexRegistry  bool
 	hasObjectRegistry bool
@@ -453,8 +455,13 @@ ORDER BY n.nspname, c.relname, a.attnum`, postgresTextArray(schemas))
 		case pgsql.CalledName(actual, functions) != "":
 			field.Default = &ir.DefaultValue{IsFunction: true, FuncName: "dbgenerated", FuncArgs: []string{actual}}
 			if desired != "" && desired != actual {
-				table := quotePostgresIdent(schemaName) + "." + quotePostgresIdent(tableName)
-				probes = append(probes, defaultProbe{table, field, targetField, actual, desired})
+				if catalog.sameFunctionDefault(actual, desired) {
+					adoptDbGeneratedDefault(field, targetField)
+				} else if !catalog.readOnly {
+					table := quotePostgresIdent(schemaName) + "." + quotePostgresIdent(tableName)
+					probes = append(probes, defaultProbe{table, field, targetField, actual, desired})
+				}
+				// Without a writable probe, keep uncertain differences in the plan.
 			}
 		case pgsql.CalledName(desired, functions) == "":
 			adoptDbGeneratedDefault(field, targetField)
@@ -472,10 +479,16 @@ ORDER BY n.nspname, c.relname, a.attnum`, postgresTextArray(schemas))
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, p := range probes {
-		if err := p.compare(ctx, db); err != nil {
+	// Catalog rows are ordered by table and column.
+	for len(probes) > 0 {
+		n := 1
+		for n < len(probes) && probes[n].table == probes[0].table {
+			n++
+		}
+		if err := compareDefaultProbes(ctx, db, probes[:n]); err != nil {
 			return err
 		}
+		probes = probes[n:]
 	}
 	return nil
 }
@@ -1120,56 +1133,4 @@ func adoptDbGeneratedDefault(field, target *ir.Field) {
 	clone := *target.Default
 	clone.FuncArgs = append([]string(nil), target.Default.FuncArgs...)
 	field.Default = &clone
-}
-
-// defaultProbe compares defaults using PostgreSQL's deparser so casts and
-// schema qualification do not cause repeated ALTER DEFAULT statements.
-type defaultProbe struct {
-	table           string
-	field, target   *ir.Field
-	actual, desired string
-}
-
-func (p defaultProbe) compare(ctx context.Context, db sqlRunner) (err error) {
-	tx, ok := db.(*sql.Tx)
-	if !ok {
-		return fmt.Errorf("function default comparison requires a transaction")
-	}
-	if _, err = tx.ExecContext(ctx, "SAVEPOINT gco_default_probe"); err != nil {
-		return err
-	}
-	defer func() {
-		if _, e := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_default_probe"); e != nil && err == nil {
-			err = e
-		}
-		if _, e := tx.ExecContext(ctx, "RELEASE SAVEPOINT gco_default_probe"); e != nil && err == nil {
-			err = e
-		}
-	}()
-	name, err := createProbeTable(ctx, tx, p.table)
-	if err != nil {
-		return err
-	}
-	ref := "pg_temp." + quotePostgresIdent(name)
-	// Prepare exactly one statement. A missing function or changed column
-	// type leaves the real ALTER DEFAULT in the plan.
-	stmt, err := tx.PrepareContext(ctx, "ALTER TABLE "+ref+" ALTER COLUMN "+quotePostgresIdent(p.field.DBName)+" SET DEFAULT "+p.desired)
-	if err == nil {
-		defer stmt.Close()
-		_, err = stmt.ExecContext(ctx)
-	}
-	if err != nil {
-		if probeAccessError(err) {
-			return fmt.Errorf("probe default on %s.%s: %w", p.table, p.field.DBName, err)
-		}
-		return nil
-	}
-	var expr string
-	if err := tx.QueryRowContext(ctx, "SELECT pg_catalog.pg_get_expr(adbin,adrelid) FROM pg_catalog.pg_attrdef WHERE adrelid=pg_catalog.to_regclass($1)", ref).Scan(&expr); err != nil {
-		return err
-	}
-	if expr == p.actual {
-		adoptDbGeneratedDefault(p.field, p.target)
-	}
-	return nil
 }

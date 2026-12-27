@@ -100,9 +100,9 @@ then mark `--applied` (if complete) or `--rolled-back` (once safe to retry).
 
 ### PostgreSQL objects and ordering
 
-- **Creation order:** schemas -> tables -> functions (topological `dependsOn`
-  order) -> expressions calling those functions (defaults, checks, indexes) ->
-  triggers -> seeds.
+- **Creation order:** schemas -> tables -> functions and dependent columns in
+  dependency order -> remaining defaults, checks, and indexes -> triggers ->
+  seeds.
 - **Drop order:** trigger bindings -> dependent constraints, indexes, defaults,
   and dropped tables -> dropped functions -> dropped enums.
 - **Rollback order:** recreates dropped functions, column types, and table
@@ -114,7 +114,8 @@ then mark `--applied` (if complete) or `--rolled-back` (once safe to retry).
   function and drops those indexes first on rollback). On existing tables,
   `ADD COLUMN ... DEFAULT` stays combined so PostgreSQL backfills existing
   rows—any function used in that backfill must work before the new column
-  exists.
+  exists. List the model in a reader function's `dependsOn` so the column is
+  added before the reader is installed.
 - **Changing indexed functions:** explicitly drop and recreate affected indexes
   before changing the body, volatility, or strictness of a function they call
   (e.g., rename the indexes in the same migration to schedule a rebuild, or
@@ -122,11 +123,14 @@ then mark `--applied` (if complete) or `--rolled-back` (once safe to retry).
   live index dependencies and registered `dependsOn` chains—undeclared SQL body
   calls require manual review, and dry runs only print the guard.
 - **Checks & ownership:** modifying a `@@check` drops and recreates only that
-  constraint (a function change alone does not revalidate an unchanged `CHECK`
-  against existing rows—recreate the check if results may change). Adding
-  checks or unique indexes to populated tables may fail on violating rows and
-  lock writes. Generated migrations sync external index handoffs to
-  `__gco_unmanaged_indexes` (same registry as
+  constraint; changing a function's body, volatility, or strictness also
+  reinstalls managed checks referencing it directly or via `dependsOn`
+  (parallel-safety-only changes leave checks intact; SQL-name matching may
+  include overloads, and undeclared calls require manual review). Adding or
+  revalidating checks and unique indexes on populated tables can scan rows,
+  lock writes, and roll back the transaction on violating data—review the plan
+  and fix offending rows or definitions before retrying. Generated migrations
+  sync external index handoffs to `__gco_unmanaged_indexes` (same registry as
   [DB Push](DB-Push.md#external-index-ownership)); rollbacks reverse the handoff
   and keep protection on new tables left for review.
 - **Functions:** body, volatility, or strictness changes emit

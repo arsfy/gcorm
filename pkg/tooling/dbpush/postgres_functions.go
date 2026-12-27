@@ -16,6 +16,7 @@ import (
 type objectKey struct{ kind, ns, name, signature string }
 type objectRecord struct {
 	oid          int64
+	digest       string
 	logical      string
 	dependencies []string
 }
@@ -24,7 +25,7 @@ func (c *postgresCatalog) loadObjects(ctx context.Context, db sqlRunner) error {
 	if !c.hasObjectRegistry {
 		return nil
 	}
-	rows, err := db.QueryContext(ctx, "SELECT kind,ns,name,signature,object_oid::bigint,logical_name,dependencies FROM "+quotePostgresIdent(c.defaultSchema)+"."+migrate.ObjectRegistry+" ORDER BY kind,ns,name,signature")
+	rows, err := db.QueryContext(ctx, "SELECT kind,ns,name,signature,object_oid::bigint,logical_name,dependencies,digest FROM "+quotePostgresIdent(c.defaultSchema)+"."+migrate.ObjectRegistry+" ORDER BY kind,ns,name,signature")
 	if err != nil {
 		return fmt.Errorf("read object registry: %w", err)
 	}
@@ -34,7 +35,7 @@ func (c *postgresCatalog) loadObjects(ctx context.Context, db sqlRunner) error {
 		var k objectKey
 		var rec objectRecord
 		var deps []byte
-		if err := rows.Scan(&k.kind, &k.ns, &k.name, &k.signature, &rec.oid, &rec.logical, &deps); err != nil {
+		if err := rows.Scan(&k.kind, &k.ns, &k.name, &k.signature, &rec.oid, &rec.logical, &deps, &rec.digest); err != nil {
 			return err
 		}
 		if err := json.Unmarshal(deps, &rec.dependencies); err != nil {
@@ -81,6 +82,11 @@ func loadPostgresFunctions(ctx context.Context, db sqlRunner, c *postgresCatalog
 	}
 	rows, err := db.QueryContext(ctx, `
 SELECT n.nspname,p.proname,p.oid::bigint,l.lanname,pg_catalog.format_type(p.prorettype,NULL),p.prosrc,p.provolatile::text,p.proisstrict,p.proparallel::text,
+ pg_catalog.current_setting('transaction_read_only')::boolean,
+ pg_catalog.pg_function_is_visible(p.oid) AND NOT EXISTS (
+   SELECT 1 FROM pg_catalog.pg_proc other WHERE other.proname=p.proname
+   AND other.pronamespace<>p.pronamespace AND pg_catalog.pg_function_is_visible(other.oid)
+ ), pg_catalog.quote_ident(n.nspname),pg_catalog.quote_ident(p.proname),
  COALESCE((SELECT json_agg(json_build_object('Name',coalesce(p.proargnames[a.i],''),'Type',pg_catalog.format_type(a.t,NULL)) ORDER BY a.i)
            FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY a(t,i)), '[]')::text,
  `+pgsql.FunctionIssue+`,
@@ -104,8 +110,9 @@ ORDER BY n.nspname,p.proname,p.oid`, postgresTextArray(schemas), postgresTextArr
 	for rows.Next() {
 		f := new(ir.Function)
 		var params []byte
-		var triggers, volatility, parallel string
-		if err := rows.Scan(&f.Schema, &f.DBName, &f.OID, &f.Language, &f.Returns, &f.Body, &volatility, &f.Strict, &parallel, &params, &f.Unsupported, &f.ExternalDependents, &triggers); err != nil {
+		var triggers, volatility, parallel, namespace, name string
+		var unambiguous bool
+		if err := rows.Scan(&f.Schema, &f.DBName, &f.OID, &f.Language, &f.Returns, &f.Body, &volatility, &f.Strict, &parallel, &c.readOnly, &unambiguous, &namespace, &name, &params, &f.Unsupported, &f.ExternalDependents, &triggers); err != nil {
 			return err
 		}
 		switch parallel {
@@ -154,6 +161,7 @@ ORDER BY n.nspname,p.proname,p.oid`, postgresTextArray(schemas), postgresTextArr
 		key := objectKey{"function", f.Schema, f.DBName, f.InputTypes()}
 		rec, registered := c.objects[key]
 		if registered && rec.oid == f.OID {
+			f.RegisteredDigest = rec.digest
 			f.Name = rec.logical
 			f.DependsOn = rec.dependencies
 		} else {
@@ -163,6 +171,12 @@ ORDER BY n.nspname,p.proname,p.oid`, postgresTextArray(schemas), postgresTextArr
 			}
 			f.Name = decl.Name
 			f.External = true
+		}
+		if unambiguous && !f.External && f.Unsupported == "" {
+			if c.visibleFunctions == nil {
+				c.visibleFunctions = map[string]string{}
+			}
+			c.visibleFunctions[name] = namespace
 		}
 		live.Functions = append(live.Functions, f)
 	}

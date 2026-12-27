@@ -1102,13 +1102,16 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	createTables := make([]Change, 0)
 	addFKs := make([]Change, 0)
 	dropTables := make([]Change, 0)
-	var dropTriggers, addTriggers, schemaMoves, dropFunctions, functions, late, lateFKs []Change
+	var dropTriggers, addTriggers, schemaMoves, dropFunctions, functions, columns, late, lateFKs []Change
 
 	for _, c := range cs.Changes {
 		if c.afterFunctions {
-			if c.Type == AddFK {
+			switch c.Type {
+			case AddFK:
 				lateFKs = append(lateFKs, c)
-			} else {
+			case AddColumn:
+				columns = append(columns, c)
+			default:
 				late = append(late, c)
 			}
 			continue
@@ -1170,7 +1173,7 @@ func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
 	// Remove constraints, defaults, indexes and tables before their functions.
 	ordered = append(ordered, dropFunctions...)
 	ordered = append(ordered, dropEnums...)
-	ordered = append(ordered, functions...)
+	ordered = append(ordered, orderFunctionColumns(cs.New, functions, columns)...)
 	ordered = append(ordered, orderOtherChanges(append(late, cs.functionExtras...))...)
 	ordered = append(ordered, lateFKs...)
 	ordered = append(ordered, addTriggers...)
