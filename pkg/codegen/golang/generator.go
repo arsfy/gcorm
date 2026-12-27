@@ -323,6 +323,16 @@ type includeSpec struct {
 	RemoteGoField  string
 	RemoteOptional bool
 	IsList         bool
+	KeyGoType      string
+}
+
+func includeKeyGoType(localF, remoteF *ir.Field) string {
+	lt := queryGoTypeForField(localF)
+	rt := queryGoTypeForField(remoteF)
+	if lt != "" && lt == rt {
+		return lt
+	}
+	return "any"
 }
 
 func isComparableKeyField(f *ir.Field) bool {
@@ -387,6 +397,7 @@ func buildModelIncludes(schema *ir.Schema) map[string][]includeSpec {
 						RemoteGoField:  toUpperFirst(remoteF.Name),
 						RemoteOptional: remoteF.IsOptional,
 						IsList:         f.IsList,
+						KeyGoType:      includeKeyGoType(localF, remoteF),
 					})
 				}
 				continue
@@ -414,6 +425,7 @@ func buildModelIncludes(schema *ir.Schema) map[string][]includeSpec {
 						RemoteGoField:  toUpperFirst(remoteF.Name),
 						RemoteOptional: remoteF.IsOptional,
 						IsList:         f.IsList,
+						KeyGoType:      includeKeyGoType(localF, remoteF),
 					})
 				}
 			}

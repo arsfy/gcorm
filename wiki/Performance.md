@@ -4,11 +4,38 @@ Generated CRUD paths build SQL strings, append parameter slices, and scan rows
 directly into structs with **no reflection**, staying close to handwritten
 `database/sql`.
 
+## Generated Client Fast Paths
+
+- **Pre-computed SQL literals:** table names (including PostgreSQL `@@schema`),
+  `SELECT ... FROM` headers, and PostgreSQL/MySQL `INSERT INTO ... VALUES `
+  prefixes are pre-computed at codegen time.
+- **Direct unique-key mutations:** `UpdateOne` and `DeleteOne` emit direct
+  `WHERE col = $n` when filtering by a single-column global unique key (`@id`,
+  `@unique`, or non-partial/non-expression single-column `@@unique`). Non-unique
+  and partial-unique filters keep single-row limiting (`LIMIT 1` / `FOR UPDATE`).
+- **Streaming `BulkCreate`:** rows stream directly from `CreateInput` structs
+  into a reused `strings.Builder` and argument slice with no intermediate
+  `[][]any` buffers. SQLite groups consecutive rows by a stack `uint64`
+  provided-column bitmask (for models with `<= 64` writable columns), and
+  `@updatedAt` timestamps are initialized once per bulk call.
+- **Low-allocation scanning:** `FindMany` and `BulkCreate.DoReturning` hoist
+  scan destinations outside `rows.Next()` and grow result slices lazily on
+  multi-row reads (avoiding wasted allocations on 0/1-row `.Take(N)` queries).
+  `FindFirst` without `Include` scans directly via `QueryRowContext`.
+- **Zero-reflection codecs & typed includes:** `DateTime` columns scan through
+  single-pointer direct-interface wrappers (0 wrapper heap allocations); common
+  scalar lists (`[]string`, `[]int*`, `[]float64`, `[]bool`) encode and decode
+  without reflection or per-element closures; `Include` grouping uses
+  strongly-typed key maps instead of `map[any]`.
+
 ## Runtime Guidance
 
 - **Generated CRUD vs Raw SQL:** use generated builders on hot paths; reserve
   `client.Raw[T]` (which uses reflection for custom projection structs) for
   complex reporting SQL.
+- **Unique lookups & mutations:** prefer `@id` or `@unique` equality predicates
+  for `UpdateOne` / `DeleteOne` so the database executes a direct index lookup
+  instead of a single-row subquery.
 - **Bulk inserts:** use `BulkCreate` with `BatchSize(500)`–`BatchSize(1000)`
   as a starting point. Batches are automatically clamped to each dialect's
   bind-parameter limit (65,535 on PostgreSQL/MySQL; 32,766 on SQLite).
@@ -32,9 +59,9 @@ directly into structs with **no reflection**, staying close to handwritten
 # Runtime SQL builder
 go test -run '^$' -bench=. -benchmem ./pkg/runtime/sqlbuilder
 
-# Generated client (bulk create & raw scanning)
+# Generated client CRUD throughput (mock driver + real in-memory SQLite)
 GCO_RUN_GENERATED_BENCH=1 go test -v -count=1 ./pkg/codegen/golang \
-  -run '^TestGeneratedClientBulkCreateAndRawRuntime$'
+  -run '^(TestGeneratedClientThroughputBenchmarks|TestGeneratedClientBulkCreateAndRawRuntime)$'
 
 # Compiler & Go codegen (4-model fixture + 100-column indexed model)
 go test -run '^$' -bench '^Benchmark(Compile|Codegen)' -benchmem \
@@ -48,12 +75,38 @@ go test -run '^$' -bench '^(BenchmarkMultiSchema|BenchmarkPostgresMultiSchemaPus
 
 ## Reference Measurements
 
-Sample medians on Apple M1 Pro (`darwin/arm64`, Go 1.27):
+Sample results on Apple M1 Pro (`darwin/arm64`, Go 1.27.5).
+
+### Generated client CRUD throughput
+
+Mock driver rows measure pure generated-client + `database/sql` overhead
+(schema-qualified `Account` with `cuid()`, `@unique`, nullable `String`,
+`String[]`, `DateTime`, `@updatedAt`, and `Item` for bulk inserts); real SQLite
+rows run end-to-end against in-memory `modernc.org/sqlite`:
+
+| Operation | Time/op | Bytes/op | Allocs/op |
+| --- | ---: | ---: | ---: |
+| `FindUnique` (by PK) | 706 ns | 856 B | 14 |
+| `FindFirst` (by unique email) | 758 ns | 888 B | 15 |
+| `FindMany` (100 rows, `[]string` + `DateTime`) | 23.4 µs | 19.9 KB | 216 |
+| `CreateOne` (with `cuid()`, `[]string`, `@updatedAt`) | 1.41 µs | 1,912 B | 26 |
+| `UpdateOne` (direct unique PK fast path) | 939 ns | 1,200 B | 19 |
+| `UpdateOne` (non-unique subquery path) | 1.10 µs | 1,544 B | 22 |
+| `UpdateMany` | 467 ns | 536 B | 9 |
+| `DeleteOne` (direct unique PK fast path) | 760 ns | 904 B | 15 |
+| `UpsertOne` (PostgreSQL `ON CONFLICT DO UPDATE`) | 1.37 µs | 2,296 B | 27 |
+| `BulkCreate` (1,000 rows, PostgreSQL, batch 500) | 156.5 µs | 347 KB | 3,503 |
+| `BulkCreate` (1,000 rows, SQLite, `[]string` + `@updatedAt`) | 225.3 µs | 538 KB | 6,016 |
+| Real SQLite: `UpdateOne` by PK | 8.84 µs | 1,087 B | 27 |
+| Real SQLite: `FindMany` (100 rows) | 33.8 µs | 7.6 KB | 226 |
+| Real SQLite: `BulkCreate` (500 rows) | 553 µs | 218 KB | 1,516 |
+
+### Compiler & codegen
 
 | Workload | Time/op | Bytes/op | Allocs/op |
 | --- | ---: | ---: | ---: |
 | Compile 4-model schema (`testdata/full_schema.gcorm`) | ~40 µs | ~42 KB | ~240 |
-| Generate Go client (4-model schema) | ~151 µs | ~315 KB | ~610 |
+| Generate Go client (4-model schema) | ~135 µs | ~322 KB | ~768 |
 | Compile wide indexed model (100 cols, 40 unique indexes) | ~148 µs | ~237 KB | ~1,035 |
 | Previous 10-model baseline, compile `MapFS` | ~107 µs | ~134 KB | ~847 |
 | Previous 10-model baseline, diff unchanged schemas | ~34 µs | ~26 KB | ~489 |

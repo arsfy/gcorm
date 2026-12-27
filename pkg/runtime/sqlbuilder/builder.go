@@ -1,6 +1,7 @@
 package sqlbuilder
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -93,6 +94,19 @@ func (b *Builder) writeString(s string) {
 	b.heapBuf = append(b.heapBuf, s...)
 }
 
+func (b *Builder) writeBytes(p []byte) {
+	if b.heapBuf != nil {
+		b.heapBuf = append(b.heapBuf, p...)
+		return
+	}
+	if b.inlineLen+len(p) <= len(b.inlineBuf) {
+		b.inlineLen += copy(b.inlineBuf[b.inlineLen:], p)
+		return
+	}
+	b.spillBuf(len(p))
+	b.heapBuf = append(b.heapBuf, p...)
+}
+
 func (b *Builder) writeByte(c byte) {
 	if b.heapBuf != nil {
 		b.heapBuf = append(b.heapBuf, c)
@@ -129,7 +143,7 @@ func (b *Builder) writePlaceholder(n int) {
 		var tmp [24]byte
 		tmp[0] = '$'
 		num := strconv.AppendInt(tmp[:1], int64(n), 10)
-		b.writeString(string(num))
+		b.writeBytes(num)
 		return
 	}
 	b.writeByte('?')
@@ -257,26 +271,27 @@ func (b *Builder) OrGroup(fn func(*Builder)) *Builder {
 	return b.appendGroup("OR ", fn)
 }
 
+var wherePrefixBytes = []byte("WHERE ")
+
 func (b *Builder) appendGroup(prefix string, fn func(*Builder)) *Builder {
 	b.inSet = false
-	sub := &Builder{
-		dialect:    b.dialect,
-		paramCount: b.paramCount,
-	}
-	fn(sub)
+	var sub Builder
+	sub.dialect = b.dialect
+	sub.paramCount = b.paramCount
+	fn(&sub)
 	if sub.err != nil && b.err == nil {
 		b.err = sub.err
 	}
 	b.paramCount = sub.paramCount
 	b.appendArgs(sub.argsSlice())
-	inner := strings.TrimPrefix(string(sub.bufBytes()), "WHERE ")
-	if inner == "" {
+	inner := bytes.TrimPrefix(sub.bufBytes(), wherePrefixBytes)
+	if len(inner) == 0 {
 		return b
 	}
 	b.writeSep()
 	b.writeString(prefix)
 	b.writeByte('(')
-	b.writeString(inner)
+	b.writeBytes(inner)
 	b.writeByte(')')
 	if prefix == "WHERE " {
 		b.hasWhere = true

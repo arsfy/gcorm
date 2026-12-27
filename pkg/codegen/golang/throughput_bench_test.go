@@ -1,0 +1,429 @@
+package golang
+
+import (
+	"os"
+	"testing"
+
+	"github.com/arsfy/gcorm/pkg/schema/ir"
+)
+
+func throughputBenchSchema() *ir.Schema {
+	return &ir.Schema{
+		Datasource: &ir.Datasource{Provider: "postgresql"},
+		Generators: []*ir.Generator{{Name: "client", Provider: "gco-go", Output: "./gen", Package: "db"}},
+		Models: []*ir.Model{
+			{
+				Name:   "Account",
+				DBName: "accounts",
+				Schema: "app",
+				Fields: []*ir.Field{
+					{Name: "id", Type: ir.FieldKindScalar, ScalarType: "String", IsID: true, Default: &ir.DefaultValue{IsFunction: true, FuncName: "cuid"}},
+					{Name: "email", Type: ir.FieldKindScalar, ScalarType: "String", IsUnique: true},
+					{Name: "name", Type: ir.FieldKindScalar, ScalarType: "String", IsOptional: true},
+					{Name: "score", Type: ir.FieldKindScalar, ScalarType: "Int", Default: &ir.DefaultValue{Value: "0"}},
+					{Name: "tags", Type: ir.FieldKindScalar, ScalarType: "String", IsList: true},
+					{Name: "createdAt", Type: ir.FieldKindScalar, ScalarType: "DateTime", Default: &ir.DefaultValue{IsFunction: true, FuncName: "now"}},
+					{Name: "updatedAt", Type: ir.FieldKindScalar, ScalarType: "DateTime", IsUpdatedAt: true},
+				},
+				PrimaryKey: &ir.PrimaryKey{Fields: []string{"id"}},
+			},
+			{
+				Name:   "Item",
+				DBName: "items",
+				Fields: []*ir.Field{
+					{Name: "id", Type: ir.FieldKindScalar, ScalarType: "Int", IsID: true},
+					{Name: "ownerId", Type: ir.FieldKindScalar, ScalarType: "String"},
+					{Name: "title", Type: ir.FieldKindScalar, ScalarType: "String"},
+					{Name: "published", Type: ir.FieldKindScalar, ScalarType: "Boolean"},
+				},
+				PrimaryKey: &ir.PrimaryKey{Fields: []string{"id"}},
+			},
+		},
+	}
+}
+
+func TestGeneratedClientThroughputBenchmarks(t *testing.T) {
+	if os.Getenv("GCO_RUN_GENERATED_BENCH") != "1" {
+		t.Skip("set GCO_RUN_GENERATED_BENCH=1 to run generated client throughput benchmarks")
+	}
+	testGeneratedClientFiles(t, throughputBenchSchema(), map[string]string{
+		"throughput_bench_test.go": throughputBenchSource,
+	})
+}
+
+const throughputBenchSource = `package client_test
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"example.com/gentest/gen/client"
+	"example.com/gentest/gen/query"
+)
+
+var (
+	benchTime      = time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	accountCols    = []string{"id", "email", "name", "score", "tags", "created_at", "updated_at"}
+	accountRow1    = [][]driver.Value{{"c0001", "ada@example.com", "Ada", int64(42), "{\"go\",\"orm\",\"pg\"}", benchTime, benchTime}}
+	accountRows100 = makeAccountRows(100)
+)
+
+func makeAccountRows(n int) [][]driver.Value {
+	rows := make([][]driver.Value, n)
+	for i := range rows {
+		rows[i] = []driver.Value{
+			fmt.Sprintf("c%04d", i),
+			fmt.Sprintf("user%d@example.com", i),
+			"Ada",
+			int64(i),
+			"{\"go\",\"orm\",\"pg\"}",
+			benchTime,
+			benchTime,
+		}
+	}
+	return rows
+}
+
+type benchDriver struct{}
+
+func (benchDriver) Open(name string) (driver.Conn, error) { return benchConn{mode: name}, nil }
+
+type benchConn struct{ mode string }
+
+func (benchConn) Prepare(string) (driver.Stmt, error) { return nil, nil }
+func (benchConn) Close() error                        { return nil }
+func (benchConn) Begin() (driver.Tx, error)           { return nil, nil }
+
+func (c benchConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	if c.mode == "100" {
+		return &benchRows{cols: accountCols, rows: accountRows100}, nil
+	}
+	return &benchRows{cols: accountCols, rows: accountRow1}, nil
+}
+
+func (benchConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	return benchResult(1), nil
+}
+
+type benchRows struct {
+	cols []string
+	rows [][]driver.Value
+	pos  int
+}
+
+func (r *benchRows) Columns() []string { return r.cols }
+func (r *benchRows) Close() error      { return nil }
+func (r *benchRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.pos])
+	r.pos++
+	return nil
+}
+
+type benchResult int64
+
+func (r benchResult) LastInsertId() (int64, error) { return int64(r), nil }
+func (r benchResult) RowsAffected() (int64, error) { return int64(r), nil }
+
+func init() {
+	sql.Register("gco_bench", benchDriver{})
+}
+
+func openBenchClient(b *testing.B, mode, dialect string) *client.Client {
+	b.Helper()
+	db, err := sql.Open("gco_bench", mode)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+	return client.New(db, client.WithDialect(dialect))
+}
+
+func BenchmarkGeneratedFindMany100Rows(b *testing.B) {
+	c := openBenchClient(b, "100", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rows, err := c.Account.Query().
+			Where(query.Account.Score.Gte(10)).
+			OrderBy(query.Account.CreatedAt.Desc()).
+			Take(100).
+			Do(ctx)
+		if err != nil || len(rows) != 100 {
+			b.Fatalf("len=%d err=%v", len(rows), err)
+		}
+	}
+}
+
+func BenchmarkGeneratedFindFirst(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.Query().
+			Where(query.Account.Email.Equals("ada@example.com")).
+			First(ctx)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedFindUnique(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.FindUnique(ctx, query.Account.Id.Equals("c0001"))
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedCreateOne(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	tags := []string{"go", "orm", "pg"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.Create().
+			Set(
+				query.Account.Email.Set("ada@example.com"),
+				query.Account.Name.Set("Ada"),
+				query.Account.Tags.Set(tags),
+			).
+			Do(ctx)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedBulkCreate1000Postgres(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	inputs := make([]query.ItemCreateInput, 1000)
+	for i := range inputs {
+		inputs[i] = query.ItemCreateInput{Id: i + 1, OwnerId: "u1", Title: "hello", Published: true}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.Item.BulkCreate(inputs).BatchSize(500).Do(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGeneratedBulkCreate1000SQLite(b *testing.B) {
+	c := openBenchClient(b, "1", "sqlite")
+	ctx := context.Background()
+	inputs := make([]query.AccountCreateInput, 1000)
+	score := 5
+	for i := range inputs {
+		inputs[i] = query.AccountCreateInput{
+			Id:    fmt.Sprintf("id_%d", i),
+			Email: fmt.Sprintf("u%d@example.com", i),
+			Score: &score,
+			Tags:  []string{"a", "b"},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.Account.BulkCreate(inputs).BatchSize(500).Do(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGeneratedUpdateOneUnique(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.Update().
+			Where(query.Account.Id.Equals("c0001")).
+			Set(query.Account.Name.Set("Ada Lovelace")).
+			Do(ctx)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedUpdateOneNonUnique(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.Update().
+			Where(query.Account.Score.Equals(42)).
+			Set(query.Account.Name.Set("Ada Lovelace")).
+			Do(ctx)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedUpdateMany(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.Account.Update().
+			Where(query.Account.Score.Gte(10)).
+			Set(query.Account.Name.Set("Member")).
+			DoMany(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGeneratedDeleteOneUnique(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.Delete().
+			Where(query.Account.Id.Equals("c0001")).
+			Do(ctx)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func BenchmarkGeneratedUpsertOne(b *testing.B) {
+	c := openBenchClient(b, "1", "postgresql")
+	ctx := context.Background()
+	tags := []string{"go", "orm"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		row, err := c.Account.UpsertOne(ctx,
+			query.Account.Email.Equals("ada@example.com"),
+			[]query.AccountSetClause{
+				query.Account.Id.Set("c0001"),
+				query.Account.Email.Set("ada@example.com"),
+				query.Account.Name.Set("Ada"),
+				query.Account.Tags.Set(tags),
+			},
+			[]query.AccountSetClause{
+				query.Account.Name.Set("Ada Lovelace"),
+			},
+		)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+	}
+}
+
+func openRealSQLiteClient(b *testing.B) *client.Client {
+	b.Helper()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		b.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	b.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec("CREATE TABLE items (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL, published INTEGER NOT NULL)")
+	if err != nil {
+		b.Fatal(err)
+	}
+	return client.New(db, client.WithDialect("sqlite"))
+}
+
+func BenchmarkGeneratedSQLiteRealBulkCreate500(b *testing.B) {
+	c := openRealSQLiteClient(b)
+	ctx := context.Background()
+	inputs := make([]query.ItemCreateInput, 500)
+	for i := range inputs {
+		inputs[i] = query.ItemCreateInput{Id: i + 1, OwnerId: "u1", Title: "hello", Published: true}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		b.StopTimer()
+		if _, err := c.RawExec(ctx, "DELETE FROM items"); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		if _, err := c.Item.BulkCreate(inputs).BatchSize(500).Do(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGeneratedSQLiteRealUpdateOneByPK(b *testing.B) {
+	c := openRealSQLiteClient(b)
+	ctx := context.Background()
+	inputs := make([]query.ItemCreateInput, 500)
+	for i := range inputs {
+		inputs[i] = query.ItemCreateInput{Id: i + 1, OwnerId: "u1", Title: "hello", Published: true}
+	}
+	if _, err := c.Item.BulkCreate(inputs).BatchSize(500).Do(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 1
+	for b.Loop() {
+		row, err := c.Item.Update().
+			Where(query.Item.Id.Equals(i)).
+			Set(query.Item.Title.Set("updated")).
+			Do(ctx)
+		if err != nil || row == nil {
+			b.Fatalf("row=%v err=%v", row, err)
+		}
+		i++
+		if i > 500 {
+			i = 1
+		}
+	}
+}
+
+func BenchmarkGeneratedSQLiteRealFindMany100(b *testing.B) {
+	c := openRealSQLiteClient(b)
+	ctx := context.Background()
+	inputs := make([]query.ItemCreateInput, 200)
+	for i := range inputs {
+		inputs[i] = query.ItemCreateInput{Id: i + 1, OwnerId: "u1", Title: strings.Repeat("x", 16), Published: true}
+	}
+	if _, err := c.Item.BulkCreate(inputs).BatchSize(200).Do(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rows, err := c.Item.Query().
+			Where(query.Item.OwnerId.Equals("u1")).
+			OrderBy(query.Item.Id.Asc()).
+			Take(100).
+			Do(ctx)
+		if err != nil || len(rows) != 100 {
+			b.Fatalf("len=%d err=%v", len(rows), err)
+		}
+	}
+}
+`

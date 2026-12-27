@@ -379,6 +379,25 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 			_, err := c.Event.DeleteOne(ctx, query.Event.Name.Equals("dup"))
 			return err
 		}, "DELETE FROM \"events\" WHERE rowid IN (SELECT rowid FROM \"events\" WHERE \"name\" = ? LIMIT 1) RETURNING \"name\", \"n\""},
+		// Single-column global unique keys skip the redundant subquery and write WHERE directly.
+		{"postgresql", func(c *client.Client) error {
+			_, err := c.Account.UpdateOne(ctx, query.Account.Id.Equals(7), query.Account.Note.Set("n"))
+			return err
+		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE \"id\" = $2 RETURNING \"id\","},
+		{"postgresql", func(c *client.Client) error {
+			_, err := c.Account.DeleteOne(ctx, query.Account.Code.Equals("c1"))
+			return err
+		}, "DELETE FROM \"audit\".\"accounts\" WHERE \"code\" = $1 RETURNING \"id\","},
+		{"sqlite", func(c *client.Client) error {
+			_, err := c.Account.UpdateOne(ctx, query.Account.Id.Equals(7), query.Account.Note.Set("n"))
+			return err
+		}, "UPDATE \"accounts\" SET \"note\" = ? WHERE \"id\" = ? RETURNING \"id\","},
+		// Partial unique indexes (nickname) must NOT take the direct-WHERE fast path.
+		{"postgresql", func(c *client.Client) error {
+			nick := "a"
+			_, err := c.Account.UpdateOne(ctx, query.Account.Nickname.Equals(&nick), query.Account.Note.Set("n"))
+			return err
+		}, "UPDATE \"audit\".\"accounts\" SET \"note\" = $1 WHERE \"id\" IN (SELECT \"id\" FROM \"audit\".\"accounts\" WHERE \"nickname\" = $2 LIMIT 1 FOR UPDATE) RETURNING \"id\","},
 	}
 	for _, tt := range tests {
 		c := openFeatureClient(t, tt.dialect)
@@ -721,8 +740,20 @@ func roundTripList[T any](t *testing.T, dialect string, in []T) []T {
 func TestListCodecRoundTrips(t *testing.T) {
 	ts := time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC)
 	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
-		if got := roundTripList(t, dialect, []string{"a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h "}); !reflect.DeepEqual(got, []string{"a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h "}) {
+		if got := roundTripList(t, dialect, []string{"plain", "tags", "go-orm"}); !reflect.DeepEqual(got, []string{"plain", "tags", "go-orm"}) {
+			t.Errorf("%s plain strings = %#v", dialect, got)
+		}
+		if got := roundTripList(t, dialect, []string{"a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ", "a<b&c>d"}); !reflect.DeepEqual(got, []string{"a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ", "a<b&c>d"}) {
 			t.Errorf("%s strings = %#v", dialect, got)
+		}
+		if got := roundTripList(t, dialect, []int{0, -1, 42}); !reflect.DeepEqual(got, []int{0, -1, 42}) {
+			t.Errorf("%s int = %#v", dialect, got)
+		}
+		if got := roundTripList(t, dialect, []int32{-7, 7}); !reflect.DeepEqual(got, []int32{-7, 7}) {
+			t.Errorf("%s int32 = %#v", dialect, got)
+		}
+		if got := roundTripList(t, dialect, []int16{-3, 3}); !reflect.DeepEqual(got, []int16{-3, 3}) {
+			t.Errorf("%s int16 = %#v", dialect, got)
 		}
 		if got := roundTripList(t, dialect, []int64{1, -2, 1 << 40}); !reflect.DeepEqual(got, []int64{1, -2, 1 << 40}) {
 			t.Errorf("%s ints = %#v", dialect, got)
@@ -1154,6 +1185,64 @@ func TestSQLiteErrorHandlerAndGeneratedColumn(t *testing.T) {
 	}
 	if _, err := c.Account.UpdateMany(ctx, nil, query.AccountSetClause{Field: "slug", Value: "x"}); err == nil {
 		t.Fatal("writing a generated column must fail")
+	}
+}
+
+func TestSQLiteFastPathsNoAliasingOrRegressions(t *testing.T) {
+	ctx := context.Background()
+	c := openSQLite(t)
+
+	note0, note2 := "first-note", "third-note"
+	inserted, err := c.Account.BulkCreate([]query.AccountCreateInput{
+		{Tenant: "t", Email: "0@x", Note: &note0, Roles: []model.Role{model.RoleADMIN}, Tags: []string{"a"}, Scores: []int{1}},
+		{Tenant: "t", Email: "1@x", Note: nil, Roles: []model.Role{model.RoleUSER}, Tags: []string{"b", "c"}, Scores: []int{2, 3}},
+		{Tenant: "t", Email: "2@x", Note: &note2, Roles: []model.Role{model.RoleADMIN}, Tags: []string{}, Scores: []int{}},
+		{Tenant: "t", Email: "3@x", Note: nil, Roles: []model.Role{model.RoleUSER}, Tags: []string{"d"}, Scores: []int{4}},
+	}).DoReturning(ctx)
+	if err != nil || len(inserted) != 4 {
+		t.Fatalf("BulkCreate.DoReturning = %d, %v", len(inserted), err)
+	}
+
+	// Verify hoisted scan loop + lazy slice pre-sizing never alias pointers/slices across rows.
+	rows, err := c.Account.Query().OrderBy(query.Account.Email.Asc()).Take(10).Do(ctx)
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("FindMany = %d, %v", len(rows), err)
+	}
+	if rows[0].Note == nil || *rows[0].Note != "first-note" || rows[1].Note != nil || rows[2].Note == nil || *rows[2].Note != "third-note" || rows[3].Note != nil {
+		t.Fatalf("nullable Note aliasing/leak: %#v %#v %#v %#v", rows[0].Note, rows[1].Note, rows[2].Note, rows[3].Note)
+	}
+	if rows[0].Note == rows[2].Note {
+		t.Fatal("rows[0].Note and rows[2].Note must not alias the same pointer")
+	}
+	if !reflect.DeepEqual(rows[0].Tags, []string{"a"}) || !reflect.DeepEqual(rows[1].Tags, []string{"b", "c"}) || len(rows[2].Tags) != 0 || !reflect.DeepEqual(rows[3].Tags, []string{"d"}) {
+		t.Fatalf("Tags mismatch across rows: %#v", [][]string{rows[0].Tags, rows[1].Tags, rows[2].Tags, rows[3].Tags})
+	}
+
+	// FindFirst fast-path (no includes): hit and ErrNoRows miss.
+	first, err := c.Account.Query().Where(query.Account.Email.Equals("1@x")).First(ctx)
+	if err != nil || first == nil || first.Email != "1@x" || first.Note != nil {
+		t.Fatalf("FindFirst hit = %#v, %v", first, err)
+	}
+	if _, err := c.Account.Query().Where(query.Account.Email.Equals("missing@x")).First(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("FindFirst miss error = %v, want sql.ErrNoRows", err)
+	}
+
+	// UpdateOne & DeleteOne unique-key direct-WHERE fast path: hit and (nil, nil) miss.
+	upd, err := c.Account.UpdateOne(ctx, query.Account.Id.Equals(rows[0].Id), query.Account.Note.Set("updated-by-pk"))
+	if err != nil || upd == nil || upd.Note == nil || *upd.Note != "updated-by-pk" {
+		t.Fatalf("UpdateOne by PK = %#v, %v", upd, err)
+	}
+	missUpd, err := c.Account.UpdateOne(ctx, query.Account.Id.Equals(999999), query.Account.Note.Set("nope"))
+	if err != nil || missUpd != nil {
+		t.Fatalf("UpdateOne miss by PK = %#v, %v, want (nil, nil)", missUpd, err)
+	}
+	del, err := c.Account.DeleteOne(ctx, query.Account.Code.Equals(rows[3].Code))
+	if err != nil || del == nil || del.Id != rows[3].Id {
+		t.Fatalf("DeleteOne by unique code = %#v, %v", del, err)
+	}
+	missDel, err := c.Account.DeleteOne(ctx, query.Account.Code.Equals("nonexistent-code"))
+	if err != nil || missDel != nil {
+		t.Fatalf("DeleteOne miss by unique code = %#v, %v, want (nil, nil)", missDel, err)
 	}
 }
 `

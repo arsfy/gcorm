@@ -74,7 +74,7 @@ func TestGeneratedColumnHasNoSetters(t *testing.T) {
 	if !strings.Contains(c, `return "", fmt.Errorf("Account field %q is a generated column and cannot be written", field)`) {
 		t.Error("client should reject writes to generated columns")
 	}
-	createRow := c[strings.Index(c, "func accountCreateInputRow("):]
+	createRow := c[strings.Index(c, "func (b AccountCreateManyBuilder) eachBatch("):]
 	createRow = createRow[:strings.Index(createRow, "\n}\n")]
 	if strings.Contains(createRow, "Slug") {
 		t.Errorf("bulk create must not write generated columns:\n%s", createRow)
@@ -83,13 +83,14 @@ func TestGeneratedColumnHasNoSetters(t *testing.T) {
 
 func TestClientTableReferenceHonoursSchemaOnPostgres(t *testing.T) {
 	c := fileContent(t, generateFeatureFiles(t, "postgresql"), "client/client.go")
-	want := "\tif c.dialect == \"postgresql\" {\n\t\treturn c.quoteIdentifier(\"audit\") + \".\" + c.quoteIdentifier(\"accounts\")\n\t}"
-	if !strings.Contains(c, want) {
-		t.Errorf("quotedAccountTable should schema-qualify on postgresql")
+	acct := c[strings.Index(c, "func quotedAccountTable("):]
+	acct = acct[:strings.Index(acct, "\n}\n")]
+	if !strings.Contains(acct, `"\"audit\".\"accounts\""`) {
+		t.Errorf("quotedAccountTable should schema-qualify on postgresql:\n%s", acct)
 	}
 	event := c[strings.Index(c, "func quotedEventTable("):]
 	event = event[:strings.Index(event, "\n}\n")]
-	if strings.Contains(event, "postgresql") {
+	if strings.Contains(event, "pickDialect") || strings.Contains(event, "audit") {
 		t.Errorf("models without @@schema should use the bare table name:\n%s", event)
 	}
 }
@@ -221,9 +222,9 @@ func TestClientExposesNewAPIs(t *testing.T) {
 		`"SAVEPOINT "+name`,
 		`"ROLLBACK TO SAVEPOINT "+name`,
 		`"RELEASE SAVEPOINT "+name`,
-		"func buildAccountWhere(c *Client, wheres []query.AccountWhereClause, argIdx *int) (string, []any, error)",
-		"a.client.singleRowWhere(table, []string{\"id\"}, whereSQL)",
-		"a.client.singleRowWhere(table, nil, whereSQL)",
+		"func appendAccountWhere(b *strings.Builder, c *Client, prefix string, wheres []query.AccountWhereClause, argIdx *int, args *[]any) error",
+		`c.appendSingleRowWhere(qb, table, "\"id\"", "\"id\"", false, false, whereBuf.String())`,
+		`c.appendSingleRowWhere(qb, table, "tableoid, ctid", "rowid", true, false, whereBuf.String())`,
 	} {
 		if !strings.Contains(c, want) {
 			t.Errorf("client.go missing %q", want)

@@ -2,6 +2,7 @@ package sqlbuilder
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -672,5 +673,22 @@ func TestEmptyBuilder(t *testing.T) {
 	}
 	if args != nil {
 		t.Errorf("empty Build() args = %v, want nil", args)
+	}
+}
+
+func TestPostgresLargePlaceholderIndices(t *testing.T) {
+	b := New("postgresql").Select("id").From("items").Where("c = ?", 1)
+	for i := 2; i <= 70; i++ {
+		b.And("c = ?", i)
+	}
+	q, args := b.Build()
+	if len(args) != 70 {
+		t.Fatalf("len(args) = %d, want 70", len(args))
+	}
+	if want := "c = $65 AND c = $66"; !strings.Contains(q, want) {
+		t.Fatalf("query missing %q: %s", want, q)
+	}
+	if want := "c = $70"; !strings.HasSuffix(q, want) {
+		t.Fatalf("query missing suffix %q: %s", want, q)
 	}
 }
