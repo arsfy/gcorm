@@ -71,6 +71,9 @@ jobs:
             fi
           done
 
+      - name: SQLite relations and live workload
+        run: bash .github/scripts/test-live.sh sqlite
+
       - name: Generated client runtime benchmark smoke check
         env:
           GCO_RUN_GENERATED_BENCH: "1"
@@ -138,6 +141,9 @@ jobs:
             fi
           done
 
+      - name: PostgreSQL relations and live workload
+        run: bash .github/scripts/test-live.sh postgresql
+
   integration-mysql:
     name: integration (mysql 8.4)
     runs-on: ubuntu-latest
@@ -181,6 +187,9 @@ jobs:
             echo "Unexpected skipped MySQL integration test!"
             exit 1
           fi
+
+      - name: MySQL relations and live workload
+        run: bash .github/scripts/test-live.sh mysql
 
   tidy:
     name: go mod tidy
