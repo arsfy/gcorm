@@ -1,22 +1,56 @@
-## Unreleased
+## v0.4.0
 
 ### Added
 
-- Generated queries support `ForUpdate()`, `ForUpdate(query.NoWait)` and
-  `ForUpdate(query.SkipLocked)` inside PostgreSQL and MySQL transactions.
-- `UpsertOneIf` applies a predicate to an existing row on PostgreSQL, SQLite
-  and MySQL. PostgreSQL and SQLite also support `SetExcluded`, `LtExcluded`
-  and `GtExcluded` in conditional upserts.
-- `Client.RawScan` exposes direct row scanning on the current transaction
-  or connection pool and closes the result when the callback returns.
+- **Batched eager relation loading (`relations`):** `With<Relation>` adds
+  per-parent filtering, ordering, `Skip`/`Take` (via `ROW_NUMBER()`), optional
+  column projection, and nested eager loading. `Count<Relation>` returns grouped
+  counts aligned to the input slice. Added `client.WithSQLObserver` for
+  synchronous SQL observation without bound arguments.
+- **Locking reads, conditional upserts & `RawScan`:** `ForUpdate()`,
+  `ForUpdate(query.NoWait)`, and `ForUpdate(query.SkipLocked)` inside
+  PostgreSQL and MySQL transactions; `UpsertOneIf` across PostgreSQL, SQLite,
+  and MySQL (plus `SetExcluded`, `LtExcluded`, and `GtExcluded` on PostgreSQL
+  and SQLite); and `Client.RawScan` for direct row scanning.
+- **Codegen profiles & split output:** `generator` blocks now accept
+  `features` (`crud`, `bulk`, `relations`, `upsert`, `locking`, `raw`,
+  `aggregate`, `groupBy`) to omit unused APIs, and `splitClient = true` to emit
+  per-model `client/<model>_actions.go` files while cleaning up stale generated
+  files.
+- **Version file & tailored `GUIDE.md`:** `gco generate` now writes a `version`
+  file recording the GCORM version and emits a concise `GUIDE.md` matched to the
+  schema's provider, models, and enabled features.
+- **Benchmarks, docs & CI:** Added `wiki/ORM-Benchmarks.md` with raw CSV data,
+  reorganized `wiki/Performance.md`, and added live `-race` workload tests for
+  PostgreSQL, MySQL, and SQLite in CI.
 
-### Compatibility
+### Changed
 
-- Regenerate the client and query packages together. The new generated
-  identifiers reserve `LockPolicy`, `NoWait`, `SkipLocked`, `ExcludedColumn`
-  and `RawScan` as model names. MySQL upserts now reject changes to the
-  conflict key before issuing SQL. Existing `UpsertOne` calls may still
-  assign the identical key value.
+- **Generated client & batching performance:** Reused fixed-width SQL statements
+  and argument buffers in `BulkCreate`. Relation loaders use `IN` for single
+  integer keys, `json_each` on SQLite for text keys and large integer batches
+  (with parameter fallback), `unnest ... WITH ORDINALITY` (plus indexed
+  `= ANY(...)` when the child column is indexed) on PostgreSQL, and
+  parameterized `VALUES` batches for composite keys. Optimized generated client
+  hot paths and MySQL upserts.
+- **Relation validation & dependencies:** Tightened validator checks for
+  relation loading, and moved `golang.org/x/text` from direct to indirect in
+  `go.mod`.
+
+### Fixed
+
+- Hardened generated scanners and optional-key comparisons in upserts, and
+  ensured MySQL `UpsertOne` takes `FOR UPDATE` on no-op updates and inside
+  caller-supplied transactions to avoid stale reads.
+
+### Upgrade
+
+Regenerate `client`, `query`, and `model` together. New generated identifiers
+reserve `LockPolicy`, `NoWait`, `SkipLocked`, `ExcludedColumn`, and `RawScan`
+as model names. MySQL upserts reject changes to the conflict key before sending
+SQL (assigning the identical value remains allowed). Check `VALUES ROW` support
+on older MySQL versions for composite-key relation batching, and window-function
+support (`ROW_NUMBER()`) for per-parent `Skip`/`Take`.
 
 ## v0.3.1
 

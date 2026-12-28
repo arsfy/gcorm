@@ -1,5 +1,7 @@
 # GCORM
 
+[![CI](https://img.shields.io/github/actions/workflow/status/arsfy/gcorm/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/arsfy/gcorm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/arsfy/gcorm?style=flat-square&label=Release)](https://github.com/arsfy/gcorm/releases/latest)
 ![Golang](https://img.shields.io/badge/-Golang%201.26-00acd7?style=flat-square&logo=go&logoColor=white)
 
 GCORM is a schema-first ORM toolkit for Go. It provides a Prisma-like schema
@@ -9,6 +11,12 @@ database tooling for PostgreSQL, MySQL, and SQLite.
 The project is designed around generated Go code: define your data model in
 `.gcorm` files, run the CLI, and use the generated `client`, `query`, and
 `model` packages in your application.
+
+It trades larger generated output (~110× schema lines on the 4-model fixture)
+for compile-time safety and low-overhead runtime performance: normal CRUD paths
+avoid reflection (reserved for `Raw[T]` and fallback paths). See
+[Performance](wiki/Performance.md) for numbers, and use `features` /
+`splitClient` to trim output.
 
 ## Features
 
