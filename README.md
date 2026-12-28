@@ -4,19 +4,35 @@
 [![Release](https://img.shields.io/github/v/release/arsfy/gcorm?style=flat-square&label=Release)](https://github.com/arsfy/gcorm/releases/latest)
 ![Golang](https://img.shields.io/badge/-Golang%201.26-00acd7?style=flat-square&logo=go&logoColor=white)
 
-GCORM is a schema-first ORM toolkit for Go. It provides a Prisma-like schema
-language, a Go code generator, type-safe query builders, migration planning, and
-database tooling for PostgreSQL, MySQL, and SQLite.
+**A high-performance, schema-first ORM for Go with near-handwritten SQL performance.**
 
-The project is designed around generated Go code: define your data model in
-`.gcorm` files, run the CLI, and use the generated `client`, `query`, and
-`model` packages in your application.
+GCORM combines a Prisma-like schema language with generated, type-safe
+Go clients, efficient query builders, and integrated database tooling
+for PostgreSQL, MySQL, and SQLite.
 
-It trades larger generated output (~110× schema lines on the 4-model fixture)
-for compile-time safety and low-overhead runtime performance: normal CRUD paths
-avoid reflection (reserved for `Raw[T]` and fallback paths). See
-[Performance](wiki/Performance.md) for numbers, and use `features` /
-`splitClient` to trim output.
+- **High performance** — Generated queries with low allocation overhead
+  and performance close to handwritten SQL.
+- **Compile-time safety** — Type-safe queries, mutations, relationships,
+  and aggregations.
+- **Reflection-free CRUD** — Dedicated generated code for query
+  construction and row scanning.
+- **Efficient relationships** — Batched eager loading, per-parent limits,
+  and grouped counts to avoid N+1 queries.
+- **Integrated tooling** — Schema validation, migrations, introspection,
+  and database synchronization.
+
+| Benchmark | **GCORM** | GORM | Bun | sqlx | Raw SQL | vs. GORM |
+|---|---:|---:|---:|---:|---:|---:|
+| Read 100 rows ↓ | **228 µs** | 307 µs | 592 µs | 283 µs | 271 µs | 🟢 −25.7% |
+| Read 1,000 rows ↓ | **620 µs** | 990 µs | 945 µs | 767 µs | 669 µs | 🟢 −37.4% |
+| Eager load 100 × 10 ↓ | **1.18 ms** | 1.64 ms | 1.27 ms | 1.13 ms | 1.01 ms | 🟢 −28.4% |
+| Bulk insert 1,000 rows ↓ | **15.49 ms** | 16.06 ms | 14.96 ms | 15.98 ms | 15.59 ms | 🟢 −3.5% |
+| Mixed throughput ↑ | **13,215** | 12,110 | 7,510 | 12,773 | 12,364 | 🟢 +9.1% |
+| P99 latency ↓ | **2.40 ms** | 2.58 ms | 3.16 ms | 2.72 ms | 2.80 ms | 🟢 −7.0% |
+
+↑ Higher is better · ↓ Lower is better
+
+Mixed workload: 8 concurrent workers, 80% reads and 20% upserts. Throughput measured in ops/s. All implementations use the same pgx driver. ([PG Benchmark 29/12/2026](./BENCHMARK.md))
 
 ## Features
 
