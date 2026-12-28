@@ -11,9 +11,9 @@ import (
 // stored on the generated client or checked during a database operation.
 type generationPlan struct {
 	ir.GeneratorFeatures
-	targets                                 map[string]bool
-	split, configured                       bool
-	cuid, lists, wide, keyTime, updatedTime bool
+	targets                                    map[string]bool
+	split, configured, fixedBulk, variableBulk bool
+	cuid, lists, wide, keyTime, updatedTime    bool
 }
 
 func planGeneration(s *ir.Schema, metas []*modelMeta) generationPlan {
@@ -32,7 +32,12 @@ func planGeneration(s *ir.Schema, metas []*modelMeta) generationPlan {
 		p.cuid = p.cuid || len(m.cuidFields) > 0
 		p.lists = p.lists || len(m.listFields) > 0
 		if p.Bulk {
-			p.wide = p.wide || len(m.writableFields) > 64
+			if m.fixedBulk() {
+				p.fixedBulk = true
+			} else if len(m.writableFields) > 0 {
+				p.variableBulk = true
+				p.wide = p.wide || len(m.writableFields) > 64
+			}
 			for _, f := range m.updatedAtFields {
 				if f.keyTimestamp {
 					p.keyTime = true
@@ -61,7 +66,14 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 	}
 	w.str(orderingHelpers)
 	if p.Bulk {
+		if p.fixedBulk {
+			w.str(fixedBulkHelper)
+		}
 		w.str(bulkHelpers)
+		if p.variableBulk {
+			w.str(variableBulkBatches)
+		}
+		w.str(bulkExecHelpers)
 		w.str(bulkValues)
 		if p.updatedTime {
 			w.str(bulkUpdatedTime)
@@ -106,6 +118,9 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 		w.str(rawScanMethod)
 	}
 	w.str(likeHelper)
+	if p.lists || p.targets != nil {
+		w.str(arrayFormatHelpers)
+	}
 	if p.lists {
 		w.str(clientListEncodeHelpers)
 	}

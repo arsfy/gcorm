@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"example.com/gentest/gen/query"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
@@ -107,5 +109,71 @@ func TestSQLiteKeyPacking(t *testing.T) {
 		if sqliteKeys(keys) != nil {
 			t.Fatal("lossy JSON conversion")
 		}
+	}
+}
+
+func TestPostgresTextArray(t *testing.T) {
+	dsn := os.Getenv("GCO_TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("no test database configured")
+	}
+	for _, typ := range []string{"VARCHAR(64)", "UUID", "CHAR(36)"} {
+		t.Run(typ, func(t *testing.T) {
+			db, err := sql.Open("pgx", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			for _, s := range []string{
+				"CREATE TEMPORARY TABLE owners(id INT PRIMARY KEY, code " + typ + " UNIQUE)",
+				"CREATE TEMPORARY TABLE children(id INT PRIMARY KEY, code " + typ + ")",
+			} {
+				if _, err := db.Exec(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := t.Context()
+			keys := []string{"", "NULL", "a,b", "a\"\\{b}", "雪\n ", "key') --", " leading", "end\\"}
+			if typ == "UUID" {
+				keys = []string{"b794f9bc-14e2-463b-83fc-1c8441797a6e"}
+			}
+			for i, key := range keys {
+				if _, err := db.Exec("INSERT INTO owners VALUES ($1,$2)", i, key); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec("INSERT INTO children VALUES ($1,$2),($3,$2)", i, key, i+100); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls []string
+			c := New(db, WithDialect("postgresql"), WithSQLObserver(func(_ context.Context, s string) { calls = append(calls, s) }))
+			child := c.Child.Query().Where(query.Child.Id.Gt(-1)).OrderBy(query.Child.Id.Desc()).Take(1)
+			owners, err := c.Owner.Query().WithChildren(child, query.ChildIdColumn).Do(ctx)
+			if err != nil || len(owners) != len(keys) || len(calls) != 2 || !strings.Contains(calls[1], "WITH ORDINALITY") || !strings.Contains(calls[1], "ANY($2)") || !strings.Contains(calls[1], "$2") || strings.Contains(calls[1], "key')") {
+				t.Fatal(err, len(owners), calls)
+			}
+			for i, owner := range owners {
+				if len(owner.Children) != 1 || owner.Children[0].Id != 100+owner.Id {
+					t.Fatal(owner)
+				}
+				// The database treats the altered key as equivalent.
+				switch typ {
+				case "UUID":
+					owners[i].Code = strings.ToUpper(owner.Code)
+				case "CHAR(36)":
+					owners[i].Code = strings.TrimRight(owner.Code, " ")
+				}
+			}
+			counts, err := c.Owner.CountChildren(ctx, owners, query.Child.Id.Gt(-1))
+			if err != nil || len(counts) != len(keys) || len(calls) != 3 {
+				t.Fatal(err, counts, calls)
+			}
+			for _, n := range counts {
+				if n != 2 {
+					t.Fatal(counts)
+				}
+			}
+		})
 	}
 }

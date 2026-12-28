@@ -786,3 +786,25 @@ func TestGenerateRequiresModulePath(t *testing.T) {
 		}
 	})
 }
+
+func TestRelationLeadingIndex(t *testing.T) {
+	f := &ir.Field{Name: "code"}
+	for _, test := range []struct {
+		name  string
+		index ir.Index
+		want  bool
+	}{
+		{"leading", ir.Index{Fields: []string{"code", "id"}}, true},
+		{"trailing", ir.Index{Fields: []string{"id", "code"}}, false},
+		{"partial", ir.Index{Fields: []string{"code"}, Where: "active"}, false},
+		{"expression", ir.Index{Fields: []string{"code"}, Columns: []ir.IndexColumn{{Expression: "lower(code)"}}}, false},
+		{"collation", ir.Index{Fields: []string{"code"}, Columns: []ir.IndexColumn{{Collation: "C"}}}, false},
+		{"operator class", ir.Index{Fields: []string{"code"}, Columns: []ir.IndexColumn{{OpClass: "text_pattern_ops"}}}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := indexedRelationField(&ir.Model{Indexes: []*ir.Index{&test.index}}, f); got != test.want {
+				t.Fatalf("indexed=%t, want %t", got, test.want)
+			}
+		})
+	}
+}

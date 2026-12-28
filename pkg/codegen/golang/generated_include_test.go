@@ -79,6 +79,7 @@ model Child {
  id Int @id
  code String?
  owner Owner? @relation(fields:[code],references:[code])
+ @@index([code])
  @@map("children")
 }
 `))

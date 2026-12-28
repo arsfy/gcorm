@@ -176,10 +176,13 @@ counts, err := c.User.CountPosts(ctx, users, query.Post.Published.Equals(true))
   composite keys with any `NULL` component do not match. Name both sides with
   `@relation("<name>")` when two models have multiple relations, and use
   explicit join models for many-to-many.
-- **Batching & dialects:** single integer keys use `IN`; text and composite
-  keys use parameterized key tables (`VALUES` / `json_each` on SQLite), split
-  automatically across batches as needed. Tested on PostgreSQL 17, MySQL 8.4,
-  and SQLite 3.54—check `VALUES ROW` support on older MySQL versions.
+- **Batching & dialects:** single integer keys use `IN`, composite keys use
+  parameterized `VALUES` batches, and SQLite unpacks text keys and large
+  integer batches with `json_each` (falling back to standard parameters if
+  unavailable). PostgreSQL joins text keys via `unnest ... WITH ORDINALITY`;
+  declare and apply a child index (for example `@@index([authorCode])`) to
+  enable indexed `= ANY(...)` filtering. Check `VALUES ROW` support on older
+  MySQL versions.
 
 ### Observe statement counts
 

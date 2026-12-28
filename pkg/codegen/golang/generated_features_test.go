@@ -314,6 +314,51 @@ func TestBulkCreateUsesDefaultForOmittedFields(t *testing.T) {
 	})
 }
 
+func TestFixedBulkTailAndConflict(t *testing.T) {
+	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
+		t.Run(dialect, func(t *testing.T) {
+			c := openFeatureClient(t, dialect)
+			events := make([]query.EventCreateInput, 5)
+			for i := range events {
+				events[i] = query.EventCreateInput{Name: fmt.Sprintf("event-%d", i), N: i}
+			}
+			original := c.Event.BulkCreate(events)
+			batch := original.BatchSize(2).OnConflictDoNothing()
+			events[0].Name = "changed"
+			if _, err := batch.Do(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			stmts := captured()
+			if len(stmts) != 3 || stmts[0].query != stmts[1].query {
+				t.Fatal(stmts)
+			}
+			full, tail := "(?, ?), (?, ?)", "(?, ?)"
+			suffix := " ON CONFLICT DO NOTHING"
+			if dialect == "postgresql" {
+				full, tail = "($1, $2), ($3, $4)", "($1, $2)"
+			} else if dialect == "mysql" {
+				suffix = " ON DUPLICATE KEY UPDATE \x60name\x60 = \x60name\x60"
+			}
+			if !strings.HasSuffix(stmts[0].query, full+suffix) || !strings.HasSuffix(stmts[2].query, " VALUES "+tail+suffix) {
+				t.Fatal(stmts)
+			}
+			for i := 0; i < 5; i++ {
+				args := stmts[i/2].args
+				if args[2*(i%2)] != fmt.Sprintf("event-%d", i) || args[2*(i%2)+1] != int64(i) {
+					t.Fatal(stmts)
+				}
+			}
+			resetCapture()
+			if _, err := original.Do(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := captured(); len(got) != 1 || len(got[0].args) != 10 || strings.Contains(got[0].query, suffix) {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
 func TestBulkCreateBatchesRespectBindParameterLimit(t *testing.T) {
 	events := make([]query.EventCreateInput, 40000)
 	for i := range events {

@@ -143,6 +143,7 @@ type modelMeta struct {
 	myPKWhereQuoted        string // Go string literal for " WHERE `pk` = ? LIMIT 1"
 	pgSelectLen            int
 	pgInsertPrefixQuoted   string // Go string literal of `INSERT INTO "t" ("w1", ...) VALUES `
+	sqliteInsertQuoted     string
 	myInsertPrefixQuoted   string // Go string literal of "INSERT INTO `t` (`w1`, ...) VALUES "
 	firstMyWritableQuoted  string // Go string literal of first writable MySQL quoted column
 	scalarColNamesCSV      string
@@ -367,6 +368,9 @@ func buildModelMeta(m *ir.Model) *modelMeta {
 	mm.writableColNamesCSV = writableQuoted.String()
 	if len(mm.writableFields) > 0 {
 		mm.pgInsertPrefixQuoted = strconv.Quote("INSERT INTO " + pgTable + " (" + pgWritableCols.String() + ") VALUES ")
+		if m.Schema != "" {
+			mm.sqliteInsertQuoted = strconv.Quote("INSERT INTO " + barePGTable + " (" + pgWritableCols.String() + ") VALUES ")
+		}
 		mm.myInsertPrefixQuoted = strconv.Quote("INSERT INTO " + myTable + " (" + myWritableCols.String() + ") VALUES ")
 		mm.firstMyWritableQuoted = mm.writableFields[0].myColQuoted
 	} else {
@@ -1382,8 +1386,7 @@ func resolveOptCUID(p *string) string {
 }
 `
 
-// clientListEncodeHelpers is emitted only when at least one model has a list field.
-const clientListEncodeHelpers = `
+const arrayFormatHelpers = `
 func writePGQuotedString(b *strings.Builder, s string) {
 	b.WriteByte('"')
 	start := 0
@@ -1422,7 +1425,9 @@ func formatDelimArray[T any](xs []T, open, close byte, grow int, write func(*str
 	b.WriteByte(close)
 	return b.String()
 }
+`
 
+const clientListEncodeHelpers = `
 func formatIntArray[T ~int | ~int16 | ~int32 | ~int64](xs []T, open, close byte) string {
 	var num [24]byte
 	return formatDelimArray(xs, open, close, 6, func(b *strings.Builder, n T) {
@@ -1798,6 +1803,63 @@ func (c *Client) appendValuesPlaceholders(b *strings.Builder, n int) {
 }
 `
 
+// A fixed column set lets all batches reuse one statement and argument buffer.
+// Keep the bind budget and execution boundaries identical to the dynamic path.
+const fixedBulkHelper = `
+func (c *Client) fixedBulk(n, width, requested int, prefix, row, suffix string, values func([]any, int) []any, fn func(string, []any) error) error {
+	if n == 0 {
+		return nil
+	}
+	size := min(n, c.bulkRowsPerStatement(requested, width))
+	var b strings.Builder
+	rowBytes := len(row) + 2
+	if c.dialect == "postgresql" {
+		rowBytes = width*8 + 2
+	}
+	b.Grow(len(prefix) + size*rowBytes + len(suffix))
+	b.WriteString(prefix)
+	tail, remainder := 0, n%size
+	for i := range size {
+		if i == remainder {
+			tail = b.Len()
+		}
+		if i != 0 {
+			b.WriteString(", ")
+		}
+		if c.dialect != "postgresql" {
+			b.WriteString(row)
+			continue
+		}
+		b.WriteByte('(')
+		for j := range width {
+			if j != 0 {
+				b.WriteString(", ")
+			}
+			c.appendPlaceholder(&b, i*width+j+1)
+		}
+		b.WriteByte(')')
+	}
+	b.WriteString(suffix)
+	stmt := b.String()
+	args := make([]any, 0, size*width)
+	for start := 0; start < n; start += size {
+		end := min(n, start+size)
+		args = args[:0]
+		for i := start; i < end; i++ {
+			args = values(args, i)
+		}
+		if end-start != size {
+			// Keep numbered placeholders in the final PostgreSQL batch.
+			stmt = stmt[:tail] + suffix
+		}
+		if err := fn(stmt, args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+`
+
 const bulkHelpers = `
 func (c *Client) bulkRowsPerStatement(requested, width int) int {
 	limit := c.maxBindParams()
@@ -1812,7 +1874,9 @@ func (c *Client) bulkRowsPerStatement(requested, width int) int {
 	}
 	return requested
 }
+`
 
+const variableBulkBatches = `
 func (c *Client) sqliteBulkBatches(n int, table string, cols []string, batchSize int, conflictDoNothing bool, conflictCols, returningCols []string, maskAt func(int) uint64, writeRow func(*strings.Builder, []any, int, uint64) []any, fn func(string, []any) error) error {
 	suffix := c.bulkInsertSuffix("", conflictDoNothing, conflictCols, returningCols)
 	var qb strings.Builder
@@ -1894,7 +1958,9 @@ func (c *Client) standardBulkBatches(n, wCount int, prefix, suffix string, batch
 	}
 	return nil
 }
+`
 
+const bulkExecHelpers = `
 func (c *Client) execBulk(ctx context.Context, op string, n int, each func(context.Context, []string, func(string, []any) error) error) (int64, error) {
 	if n == 0 {
 		return 0, nil
@@ -3908,9 +3974,7 @@ func emitCreateBuilder(w *codeWriter, mm *modelMeta) {
 	w.line("")
 	w.str("type ")
 	w.str(name)
-	w.line("Actions struct {")
-	w.line("\tclient *Client")
-	w.line("}")
+	w.line("Actions struct{ client *Client }")
 
 	// CreateBuilder
 	w.line("")
@@ -3930,11 +3994,8 @@ func emitCreateBuilder(w *codeWriter, mm *modelMeta) {
 	w.str(name)
 	w.str("Actions) Create() ")
 	w.str(name)
-	w.line("CreateBuilder {")
-	w.str("\treturn ")
-	w.str(name)
-	w.line("CreateBuilder{action: a}")
-	w.line("}")
+	w.str("CreateBuilder")
+	w.shortBody("return " + name + "CreateBuilder{action: a}")
 
 	w.line("")
 	w.str("func (b ")
@@ -3998,10 +4059,9 @@ func emitBulkBuilder(w *codeWriter, mm *modelMeta) {
 	w.str("CreateManyBuilder) OnConflictDoNothing(columns ...string) ")
 	w.str(name)
 	w.line("CreateManyBuilder {")
-	w.line("\tnext := b")
-	w.line("\tnext.conflictDoNothing = true")
-	w.line("\tnext.conflictColumns = append([]string(nil), columns...)")
-	w.line("\treturn next")
+	w.line("\tb.conflictDoNothing = true")
+	w.line("\tb.conflictColumns = slices.Clone(columns)")
+	w.line("\treturn b")
 	w.line("}")
 
 	w.line("\n// Returning sets the columns returned by DoReturningValues.")
@@ -4010,22 +4070,18 @@ func emitBulkBuilder(w *codeWriter, mm *modelMeta) {
 	w.str("CreateManyBuilder) Returning(columns ...string) ")
 	w.str(name)
 	w.line("CreateManyBuilder {")
-	w.line("\tnext := b")
-	w.line("\tnext.returningColumns = append([]string(nil), columns...)")
-	w.line("\treturn next")
+	w.line("\tb.returningColumns = slices.Clone(columns)")
+	w.line("\treturn b")
 	w.line("}")
 
-	w.line("\n// BatchSize limits how many rows are inserted per statement. The effective")
-	w.line("// size never exceeds the dialect's bind-parameter limit (65535 on")
-	w.line("// postgresql/mysql, 32766 on sqlite); n <= 0 uses the largest size allowed.")
+	w.line("\n// BatchSize caps rows per statement. Nonpositive values use the dialect limit.")
 	w.str("func (b ")
 	w.str(name)
 	w.str("CreateManyBuilder) BatchSize(n int) ")
 	w.str(name)
 	w.line("CreateManyBuilder {")
-	w.line("\tnext := b")
-	w.line("\tnext.batchSize = n")
-	w.line("\treturn next")
+	w.line("\tb.batchSize = n")
+	w.line("\treturn b")
 	w.line("}")
 
 	// Streaming batch generator for BulkCreate (zero per-row slice allocations).
@@ -4113,11 +4169,8 @@ func emitQueryBuilder(w *codeWriter, mm *modelMeta, p generationPlan, hasInclude
 	w.str(name)
 	w.str("Actions) Query() ")
 	w.str(name)
-	w.line("QueryBuilder {")
-	w.str("\treturn ")
-	w.str(name)
-	w.line("QueryBuilder{action: a}")
-	w.line("}")
+	w.str("QueryBuilder")
+	w.shortBody("return " + name + "QueryBuilder{action: a}")
 
 	w.line("")
 	w.str("func (b ")
@@ -4243,11 +4296,8 @@ func emitMutationBuilders(w *codeWriter, mm *modelMeta) {
 	w.str(name)
 	w.str("Actions) Update() ")
 	w.str(name)
-	w.line("UpdateBuilder {")
-	w.str("\treturn ")
-	w.str(name)
-	w.line("UpdateBuilder{action: a}")
-	w.line("}")
+	w.str("UpdateBuilder")
+	w.shortBody("return " + name + "UpdateBuilder{action: a}")
 
 	w.line("")
 	w.str("func (b ")
@@ -4318,11 +4368,8 @@ func emitMutationBuilders(w *codeWriter, mm *modelMeta) {
 	w.str(name)
 	w.str("Actions) Delete() ")
 	w.str(name)
-	w.line("DeleteBuilder {")
-	w.str("\treturn ")
-	w.str(name)
-	w.line("DeleteBuilder{action: a}")
-	w.line("}")
+	w.str("DeleteBuilder")
+	w.shortBody("return " + name + "DeleteBuilder{action: a}")
 
 	w.line("")
 	w.str("func (b ")
@@ -5254,6 +5301,36 @@ func emitBulkKeyTime(w *codeWriter, fm *fieldMeta) {
 	w.line("\ttime" + fm.goName + " := bulkKeyTime(ctx, " + step + ")")
 }
 
+// Only server defaults can change a row's INSERT column or placeholder list.
+func (m *modelMeta) fixedBulk() bool {
+	for _, f := range m.writableFields {
+		if f.hasDBDefault && !f.isCUID && !f.isUpdatedAt {
+			return false
+		}
+	}
+	return len(m.writableFields) != 0
+}
+
+func emitFixedBulk(w *codeWriter, m *modelMeta) {
+	width := len(m.writableFields)
+	row := "(" + strings.Repeat("?, ", width-1) + "?)"
+	if m.model.Schema == "" {
+		w.line("\tprefix := c.pickQuote(" + m.pgInsertPrefixQuoted + ", " + m.myInsertPrefixQuoted + ")")
+	} else {
+		w.line("\tprefix := c.pickDialect(" + m.pgInsertPrefixQuoted + ", " + m.myInsertPrefixQuoted + ", " + m.sqliteInsertQuoted + ")")
+	}
+	w.line("\tsuffix := c.bulkInsertSuffix(" + m.firstMyWritableQuoted + ", b.conflictDoNothing, b.conflictColumns, returningColumns)")
+	w.line("\treturn c.fixedBulk(len(b.data), " + strconv.Itoa(width) + ", b.batchSize, prefix, " + strconv.Quote(row) + ", suffix, func(args []any, i int) []any {")
+	w.line("\t\td := &b.data[i]")
+	w.str("\t\treturn append(args")
+	for _, f := range m.writableFields {
+		w.str(", " + bulkRequiredArgExpr(f, "c.dialect"))
+	}
+	w.line(")")
+	w.line("\t}, fn)")
+	w.line("}")
+}
+
 // emitBulkCreateEachBatch emits a streaming batch generator for BulkCreate
 // that writes directly from CreateInput structs into a reused SQL builder and
 // argument slice, avoiding intermediate [][]any / [][]bool per-row allocations.
@@ -5296,6 +5373,11 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 		w.line("\t}")
 		w.line("\treturn nil")
 		w.line("}")
+		return
+	}
+
+	if mm.fixedBulk() {
+		emitFixedBulk(w, mm)
 		return
 	}
 

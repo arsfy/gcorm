@@ -328,6 +328,21 @@ func BenchmarkGeneratedBulkCreate1000Postgres(b *testing.B) {
 	}
 }
 
+func BenchmarkGeneratedMySQLFixedBulk20000(b *testing.B) {
+	c := openBenchClient(b, "mysql_1", "mysql")
+	inputs := make([]query.ItemCreateInput, 20000)
+	for i := range inputs {
+		inputs[i] = query.ItemCreateInput{Id: i + 1, OwnerId: "u1", Title: "hello", Published: true}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := c.Item.BulkCreate(inputs).BatchSize(20000).Do(b.Context()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkGeneratedBulkCreate1000SQLite(b *testing.B) {
 	c := openBenchClient(b, "1", "sqlite")
 	ctx := context.Background()

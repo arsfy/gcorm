@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -191,5 +192,83 @@ func checkComposite(t *testing.T, db *sql.DB, c *Client, dialect string) {
 	rows, err := b.WithEntries(c.Entry.Query().Where(query.Entry.Id.Gt(1)).OrderBy(query.Entry.Id.Desc()).Take(1), query.EntryIdColumn).Do(ctx)
 	if err != nil || len(rows) != 3 || len(rows[0].Entries) != 1 || rows[0].Entries[0].Id != 2 || rows[0].Entries[0].Label != "" || rows[0].Entries[0].Tenant != 1 || len(rows[1].Entries) != 1 || rows[1].Entries[0].Id != 3 {
 		t.Fatalf("projected composite: %v, %v", rows, err)
+	}
+}
+
+type integerBatchLog struct {
+	querier
+	missing bool
+	binds   []int
+}
+
+func (l *integerBatchLog) QueryContext(ctx context.Context, s string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(s, " IN (") {
+		l.binds = append(l.binds, len(args))
+		if l.missing && strings.Contains(s, "json_each(") {
+			return nil, fmt.Errorf("no such table: json_each")
+		}
+	}
+	return l.querier.QueryContext(ctx, s, args...)
+}
+
+func TestSQLiteIntegerBatch(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, s := range []string{
+		"CREATE TABLE include_authors(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE include_posts(id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL)",
+		"CREATE INDEX idx_author ON include_posts(author_id)",
+		"WITH RECURSIVE x(n) AS (VALUES(-64) UNION ALL SELECT n+1 FROM x WHERE n<63) INSERT INTO include_authors SELECT n FROM x",
+		"INSERT INTO include_posts SELECT id+101,id FROM include_authors",
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	for _, missing := range []bool{false, true} {
+		c := New(db, WithDialect("sqlite"))
+		log := &integerBatchLog{querier: c.executor, missing: missing}
+		c.executor = log
+		page := c.Author.Query().OrderBy(query.Author.Id.Asc())
+		if _, err := page.Take(127).Include(query.Author.Posts.Fetch()).Do(ctx); err != nil || !slices.Equal(log.binds, []int{127}) {
+			t.Fatal(err, log.binds)
+		}
+		log.binds = nil
+		rows, err := page.WithPosts(c.Post.Query().Where(query.Post.Id.Gt(0)).OrderBy(query.Post.Id.Asc()).Take(1)).Do(ctx)
+		if err != nil || len(rows) != 128 {
+			t.Fatal(err, len(rows))
+		}
+		counts, err := c.Author.CountPosts(ctx, append(rows, rows[0]), query.Post.Id.Gt(0))
+		if err != nil || len(counts) != 129 || counts[128] != 1 {
+			t.Fatal(err, counts)
+		}
+		for i, r := range rows {
+			if len(r.Posts) != 1 || r.Posts[0].Id != r.Id+101 || counts[i] != 1 {
+				t.Fatal(i, r, counts[i])
+			}
+		}
+		want := []int{2, 2}
+		if missing {
+			want = []int{2, 129, 2, 129}
+		}
+		if !slices.Equal(log.binds, want) {
+			t.Fatal(log.binds)
+		}
+	}
+	// Adjacent 64-bit identifiers must remain distinct across JSON decoding.
+	if strconv.IntSize == 64 {
+		if _, err := db.Exec("INSERT INTO include_authors VALUES (9007199254740992),(9007199254740993); INSERT INTO include_posts VALUES (901,9007199254740992),(902,9007199254740993)"); err != nil {
+			t.Fatal(err)
+		}
+		c := New(db, WithDialect("sqlite"))
+		rows, err := c.Author.Query().OrderBy(query.Author.Id.Desc()).Include(query.Author.Posts.Fetch()).Do(ctx)
+		if err != nil || len(rows) != 130 || len(rows[0].Posts) != 1 || len(rows[1].Posts) != 1 || rows[0].Posts[0].Id != 902 || rows[1].Posts[0].Id != 901 {
+			t.Fatal(err, rows)
+		}
 	}
 }

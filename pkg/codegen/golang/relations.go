@@ -76,6 +76,11 @@ func includeOptions(enabled bool) string {
 }
 
 // Keep the public IncludeClause (including positional struct literals) unchanged.
+// For indexed PostgreSQL text keys, ANY enables a single index scan over the
+// batch. OFFSET 0 keeps it separate from the ordinal join. The empty typed
+// array also supports clients that send quoted literals via the simple protocol.
+// VALUES avoids compound-SELECT depth limits for tuples. LIMIT 0 anchors
+// parameter types to the actual foreign key column (including UUID).
 // Integer keys use IN. For other keys the database matches tuples to ordinal
 // positions, preserving collation and type semantics without Go normalization.
 const relationHelpers = `
@@ -110,7 +115,7 @@ type relationQuery[T any] struct {
 	table, cols, filter, order string
 	args                       []any
 	take, skip                 int
-	limited                    bool
+	limited, indexed           bool
 	item                       T
 	dest                       []any
 	next                       func(context.Context, []T) error
@@ -141,7 +146,9 @@ func (q *relationQuery[T]) project(all, requested, required []string) error {
 func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys []K, parts func([]any, K) []any, count bool, packed []byte) (string, []any) {
 	c := q.c
 	capacity := len(keys) * len(fields)
-	if packed != nil {
+	pg, ok := any(keys).([]string)
+	array := ok && c.dialect == "postgresql"
+	if packed != nil || array {
 		capacity = 1
 	}
 	args := make([]any, len(q.args), len(q.args)+capacity)
@@ -151,7 +158,11 @@ func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys
 	if parts != nil {
 		width = 14/len(fields) + 5
 	}
-	from.Grow(96 + capacity*width)
+	if array {
+		from.Grow(288 + len(q.filter) + 2*len(q.table))
+	} else {
+		from.Grow(96 + capacity*width)
+	}
 	from.WriteString(" FROM ")
 	group := c.quoteIdentifier(fields[0])
 	if parts == nil {
@@ -162,24 +173,40 @@ func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys
 			from.WriteString(" WHERE ")
 		}
 		from.WriteString(group + " IN (")
-		for i, k := range keys {
-			if i > 0 {
-				from.WriteString(", ")
+		if packed != nil {
+			args = append(args, string(packed))
+			from.WriteString("SELECT value FROM json_each(?)")
+		} else {
+			for i, k := range keys {
+				if i > 0 {
+					from.WriteString(", ")
+				}
+				args = append(args, driverArg(k))
+				c.appendPlaceholder(&from, len(args))
 			}
-			args = append(args, driverArg(k))
-			c.appendPlaceholder(&from, len(args))
 		}
 		from.WriteByte(')')
 	} else {
-		if q.filter != "" {
+		if array && q.indexed {
+			from.WriteString("(SELECT * FROM " + q.table + " WHERE ")
+			if q.filter != "" {
+				from.WriteString("(" + q.filter + ") AND ")
+			}
+			from.WriteString(group + " = ANY(")
+			c.appendPlaceholder(&from, len(args)+1)
+			from.WriteString(") OFFSET 0)")
+		} else if q.filter != "" {
 			from.WriteString("(SELECT * FROM " + q.table + " WHERE " + q.filter + ")")
 		} else {
 			from.WriteString(q.table)
 		}
-		// A VALUES table has no compound-SELECT depth limit. A zero-row
-		// scalar subquery anchors PostgreSQL parameter types (e.g. UUID).
 		group = "g.__gco_ord"
-		if packed != nil {
+		if array {
+			args = append(args, formatDelimArray(pg, '{', '}', 18, writePGQuotedString))
+			from.WriteString(" r JOIN (SELECT n-1 AS __gco_ord, k AS __gco_k0 FROM unnest(COALESCE(")
+			c.appendPlaceholder(&from, len(args))
+			from.WriteString(", ARRAY(SELECT " + c.quoteIdentifier(fields[0]) + " FROM " + q.table + " LIMIT 0))) WITH ORDINALITY AS u(k,n)) g ON ")
+		} else if packed != nil {
 			args = append(args, string(packed))
 			from.WriteString(" r JOIN (SELECT key AS __gco_ord, value AS __gco_k0 FROM json_each(?)) g ON ")
 		} else {
@@ -305,12 +332,16 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 	if parts != nil {
 		dest = append(dest, &ordinal)
 	}
-	pack := q.c.dialect == "sqlite" && parts != nil
+	pack := q.c.dialect == "sqlite"
 	for start := 0; start < len(keys); start += size {
 		batch := keys[start:min(start+size, len(keys))]
 		var packed []byte
 		if pack {
-			packed = sqliteKeys(batch)
+			if parts != nil {
+				packed = sqliteKeys(batch)
+			} else if len(batch) >= 128 {
+				packed, _ = json.Marshal(batch)
+			}
 		}
 		s, args := relationSQL(q, fields, batch, parts, counts != nil, packed)
 		rows, err := q.c.executor.QueryContext(ctx, s, args...)
@@ -477,13 +508,13 @@ func emitIncludes(w *codeWriter, mm *modelMeta, incs []includeSpec) {
 
 func emitRelation(w *codeWriter, n string, v includeSpec) {
 	t, f := v.RemoteModel, v.GoField
-	w.line("\n// With" + f + " loads this relation using the child query. Limits apply per parent.")
+	w.line("\n// With" + f + " loads related rows with per-parent limits.")
 	w.line("func (b " + n + "QueryBuilder) With" + f + "(child " + t + "QueryBuilder, columns ...string) " + n + "QueryBuilder {")
 	w.line("	child.action = " + t + "Actions{}")
 	w.line("	b.includes = append(slices.Clip(b.includes), relationRequest{" + strconv.Quote(v.RelationName) + ", child, slices.Clone(columns)})")
 	w.line("	return b")
 	w.line("}")
-	w.line("\n// Count" + f + " returns one count per input row, including zero for missing relations.")
+	w.line("\n// Count" + f + " counts matches in input order, including zeros.")
 	w.line("func (a " + n + "Actions) Count" + f + "(ctx context.Context, rows []model." + n + ", where ...query." + t + "WhereClause) ([]int64, error) {")
 	w.line("	counts := make([]int64, len(rows))")
 	w.line("	err := a.fetch" + f + "(ctx, rows, a.client." + t + ".Query().Where(where...), nil, counts)")
@@ -511,6 +542,9 @@ func emitRelation(w *codeWriter, n string, v includeSpec) {
 	text := len(fields) == 1 && v.KeyGoType == "string"
 	if direct || text {
 		typ = v.KeyGoType
+	}
+	if text && v.RemoteIndexed {
+		w.line("	q.indexed = true")
 	}
 	w.line("	key := func(p *model." + n + ") (" + typ + ", bool) {")
 	if len(nilChecks) > 0 {

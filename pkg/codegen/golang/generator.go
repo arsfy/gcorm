@@ -364,6 +364,7 @@ type includeSpec struct {
 	RemoteModel    string
 	RemoteGoField  string
 	RemoteOptional bool
+	RemoteIndexed  bool
 	IsList         bool
 	KeyGoType      string
 }
@@ -386,6 +387,29 @@ func isComparableKeyField(f *ir.Field) bool {
 		return false
 	}
 	return true
+}
+
+// Only advertise a complete leading key. A partial or expression index may
+// not be usable for the relation's equality predicate.
+func indexedRelationField(m *ir.Model, f *ir.Field) bool {
+	leading := func(names []string) bool { return len(names) > 0 && names[0] == f.Name }
+	if f.IsID || f.IsUnique || m.PrimaryKey != nil && leading(m.PrimaryKey.Fields) {
+		return true
+	}
+	for _, u := range m.UniqueConstraints {
+		if leading(u.Fields) {
+			return true
+		}
+	}
+	for _, idx := range m.Indexes {
+		if idx.Where != "" || idx.Unsupported != "" || !leading(idx.Fields) {
+			continue
+		}
+		if len(idx.Columns) == 0 || idx.Columns[0].Expression == "" && idx.Columns[0].OpClass == "" && idx.Columns[0].Collation == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func buildModelIncludes(schema *ir.Schema) map[string][]includeSpec {
@@ -448,7 +472,8 @@ func buildModelIncludes(schema *ir.Schema) map[string][]includeSpec {
 				RelationName: f.Name, GoField: toUpperFirst(f.Name), RemoteModel: target.Name,
 				Local: left, Remote: right, IsList: f.IsList,
 				RemoteGoField: toUpperFirst(b.Name), RemoteOptional: b.IsOptional,
-				KeyGoType: includeKeyGoType(a, b),
+				KeyGoType:     includeKeyGoType(a, b),
+				RemoteIndexed: len(right) == 1 && indexedRelationField(target, b),
 			})
 		}
 	}
