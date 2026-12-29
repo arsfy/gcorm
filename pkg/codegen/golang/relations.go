@@ -462,7 +462,9 @@ func emitRelationSource(w *codeWriter, mm *modelMeta, inc []includeSpec) {
 	w.line("	q.dest = []any{" + mm.scanDestsClient + "}")
 	w.line("	if len(b.includes) > 0 {")
 	if len(inc) > 0 {
-		w.line("		q.next = func(ctx context.Context, rows []model." + n + ") error { return a.loadIncludes(ctx, rows, b.includes) }")
+		w.line("		q.next = func(ctx context.Context, rows []model." + n + ") error {")
+		w.line("			return a.loadIncludes(ctx, rows, b.includes)")
+		w.line("		}")
 		var extra []string
 		for _, spec := range inc {
 			for _, f := range spec.Local {
@@ -565,7 +567,9 @@ func emitRelation(w *codeWriter, n string, v includeSpec) {
 		if v.RemoteOptional {
 			rhs = "*" + rhs
 		}
-		w.line("		nil, func(r *model." + t + ") " + typ + " { return " + rhs + " },")
+		w.line("		nil, func(r *model." + t + ") " + typ + " {")
+		w.line("			return " + rhs)
+		w.line("		},")
 	} else if text {
 		w.line("		func(dst []any, k string) []any { return append(dst, k) }, nil,")
 	} else {
@@ -575,6 +579,8 @@ func emitRelation(w *codeWriter, n string, v includeSpec) {
 	if v.IsList {
 		rhs = "append(p." + f + ", r)"
 	}
-	w.line("		func(p *model." + n + ", r *model." + t + ") { p." + f + " = " + rhs + " }, counts)")
+	w.line("		func(p *model." + n + ", r *model." + t + ") {")
+	w.line("			p." + f + " = " + rhs)
+	w.line("		}, counts)")
 	w.line("}")
 }

@@ -1,0 +1,26 @@
+generator go {
+  provider    = "gco-go"
+  splitClient = true
+}
+
+enum État {
+  ACTIVE
+  待處理
+}
+
+model Café {
+  id     Int    @id
+  résumé String @unique
+  state  État
+}
+
+model AccountPaymentTransactionHistory {
+  id                              Int                              @id
+  subscriptionPaymentTransactions SubscriptionPaymentTransaction[]
+}
+
+model SubscriptionPaymentTransaction {
+  id                                         Int                              @id
+  originalAccountPaymentTransactionHistoryId Int
+  accountPaymentTransactionHistory           AccountPaymentTransactionHistory @relation(fields: [originalAccountPaymentTransactionHistoryId], references: [id])
+}

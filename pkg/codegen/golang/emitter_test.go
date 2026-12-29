@@ -72,11 +72,24 @@ func TestGeneratedFilesAreGoFmtClean(t *testing.T) {
 		t.Fatalf("compile errors: %v", compiled.Errors)
 	}
 
+	namesSrc, err := os.ReadFile("../../../testdata/gofmt.gcorm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := compiler.CompileFile("gofmt.gcorm", namesSrc)
+	if names.HasErrors() {
+		t.Fatal(names.Errors)
+	}
+	single := *names.Schema
+	single.Generators = nil
+
 	schemas := []struct {
 		name   string
 		schema *ir.Schema
 	}{
 		{"full_schema", compiled.Schema},
+		{"long_and_unicode_names", &single},
+		{"long_and_unicode_names_split", names.Schema},
 		{"golden", goldenSchema()},
 		{"feature_postgres", featureSchema("postgresql")},
 		{"feature_mysql", featureSchema("mysql")},

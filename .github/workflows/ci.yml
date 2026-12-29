@@ -35,6 +35,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check generated Go files with gofmt
+        run: bash .github/scripts/check-generated-gofmt.sh
+
       - name: Test
         run: go test -race -coverprofile=coverage.out ./...
 

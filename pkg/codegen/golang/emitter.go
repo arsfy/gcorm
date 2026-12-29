@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
@@ -75,7 +76,10 @@ func (w *codeWriter) int(n int) {
 	w.buf = strconv.AppendInt(w.buf, int64(n), 10)
 }
 
-func (w *codeWriter) spaces(n int) {
+// padded matches gofmt's rune-based column widths and leaves one space.
+func (w *codeWriter) padded(s string, width int) {
+	w.str(s)
+	n := width - utf8.RuneCountInString(s) + 1
 	for n > len(padSpaces) {
 		w.buf = append(w.buf, padSpaces...)
 		n -= len(padSpaces)
@@ -459,15 +463,12 @@ func emitEnums(enums []*ir.Enum) ([]byte, error) {
 			w.line("const (")
 			maxName := 0
 			for _, v := range enum.Values {
-				if l := len(enum.Name) + len(v.Name); l > maxName {
-					maxName = l
-				}
+				maxName = max(maxName, utf8.RuneCountInString(v.Name))
 			}
 			for _, v := range enum.Values {
 				w.byte('\t')
 				w.str(enum.Name)
-				w.str(v.Name)
-				w.spaces(maxName - (len(enum.Name) + len(v.Name)) + 1)
+				w.padded(v.Name, maxName)
 				w.str(enum.Name)
 				w.str(" = ")
 				w.quoted(enumDBValue(v))
@@ -567,29 +568,15 @@ func emitModels(metas []*modelMeta) ([]byte, error) {
 
 		maxName := 0
 		maxType := 0
-		for _, fm := range mm.scalarFields {
-			if len(fm.goName) > maxName {
-				maxName = len(fm.goName)
-			}
-			if len(fm.modelGoType) > maxType {
-				maxType = len(fm.modelGoType)
-			}
-		}
-		for _, fm := range mm.relationFields {
-			if len(fm.goName) > maxName {
-				maxName = len(fm.goName)
-			}
-			if len(fm.modelGoType) > maxType {
-				maxType = len(fm.modelGoType)
-			}
+		for i := range mm.fields {
+			maxName = max(maxName, utf8.RuneCountInString(mm.fields[i].goName))
+			maxType = max(maxType, utf8.RuneCountInString(mm.fields[i].modelGoType))
 		}
 
 		for _, fm := range mm.scalarFields {
 			w.byte('\t')
-			w.str(fm.goName)
-			w.spaces(maxName - len(fm.goName) + 1)
-			w.str(fm.modelGoType)
-			w.spaces(maxType - len(fm.modelGoType) + 1)
+			w.padded(fm.goName, maxName)
+			w.padded(fm.modelGoType, maxType)
 			w.str("`db:")
 			w.str(fm.tagCol)
 			w.str(" json:\"")
@@ -598,10 +585,8 @@ func emitModels(metas []*modelMeta) ([]byte, error) {
 		}
 		for _, fm := range mm.relationFields {
 			w.byte('\t')
-			w.str(fm.goName)
-			w.spaces(maxName - len(fm.goName) + 1)
-			w.str(fm.modelGoType)
-			w.spaces(maxType - len(fm.modelGoType) + 1)
+			w.padded(fm.goName, maxName)
+			w.padded(fm.modelGoType, maxType)
 			w.str("`db:\"-\" json:\"")
 			w.str(fm.lowerName)
 			w.line(",omitempty\"`")
@@ -697,9 +682,7 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 		if !p.Relations && mm.fields[i].isRelation {
 			continue
 		}
-		if len(mm.fields[i].goName) > maxFieldName {
-			maxFieldName = len(mm.fields[i].goName)
-		}
+		maxFieldName = max(maxFieldName, utf8.RuneCountInString(mm.fields[i].goName))
 	}
 	for i := range mm.fields {
 		fm := &mm.fields[i]
@@ -707,8 +690,7 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 			continue
 		}
 		w.byte('\t')
-		w.str(fm.goName)
-		w.spaces(maxFieldName - len(fm.goName) + 1)
+		w.padded(fm.goName, maxFieldName)
 		w.str(lower)
 		w.str(fm.goName)
 		if fm.isRelation {
@@ -1089,25 +1071,19 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 	w.line("CreateInput struct {")
 	maxCreate := 0
 	for _, fm := range mm.writableFields {
-		if len(fm.goName) > maxCreate {
-			maxCreate = len(fm.goName)
-		}
+		maxCreate = max(maxCreate, utf8.RuneCountInString(fm.goName))
 	}
 	for _, fm := range mm.relationFields {
-		if len(fm.goName) > maxCreate {
-			maxCreate = len(fm.goName)
-		}
+		maxCreate = max(maxCreate, utf8.RuneCountInString(fm.goName))
 	}
 	for _, fm := range mm.writableFields {
 		w.byte('\t')
-		w.str(fm.goName)
-		w.spaces(maxCreate - len(fm.goName) + 1)
+		w.padded(fm.goName, maxCreate)
 		w.line(fm.createGoType)
 	}
 	for _, fm := range mm.relationFields {
 		w.byte('\t')
-		w.str(fm.goName)
-		w.spaces(maxCreate - len(fm.goName) + 1)
+		w.padded(fm.goName, maxCreate)
 		w.byte('*')
 		w.str(fm.field.ModelType)
 		w.line("CreateNestedInput")
@@ -1148,14 +1124,11 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 	w.line("WhereUniqueInput struct {")
 	maxUniq := 0
 	for _, fm := range mm.uniqueFields {
-		if len(fm.goName) > maxUniq {
-			maxUniq = len(fm.goName)
-		}
+		maxUniq = max(maxUniq, utf8.RuneCountInString(fm.goName))
 	}
 	for _, fm := range mm.uniqueFields {
 		w.byte('\t')
-		w.str(fm.goName)
-		w.spaces(maxUniq - len(fm.goName) + 1)
+		w.padded(fm.goName, maxUniq)
 		w.byte('*')
 		w.line(setGoTypeForField(fm.field))
 	}
@@ -3353,31 +3326,28 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	if hasModels {
 		maxClientField = len("errorHandler")
 		for _, mm := range metas {
-			if len(mm.model.Name) > maxClientField {
-				maxClientField = len(mm.model.Name)
-			}
+			maxClientField = max(maxClientField, utf8.RuneCountInString(mm.model.Name))
 		}
 	}
-	w.str("\tdb")
-	w.spaces(maxClientField - 2 + 1)
+	w.byte('\t')
+	w.padded("db", maxClientField)
 	w.line("*sql.DB")
-	w.str("\ttx")
-	w.spaces(maxClientField - 2 + 1)
+	w.byte('\t')
+	w.padded("tx", maxClientField)
 	w.line("*clientTx")
 	if hasModels {
-		w.str("\texecutor")
-		w.spaces(maxClientField - len("executor") + 1)
+		w.byte('\t')
+		w.padded("executor", maxClientField)
 		w.line("querier")
-		w.str("\tdialect")
-		w.spaces(maxClientField - len("dialect") + 1)
+		w.byte('\t')
+		w.padded("dialect", maxClientField)
 		w.line("string")
-		w.str("\terrorHandler")
-		w.spaces(maxClientField - len("errorHandler") + 1)
+		w.byte('\t')
+		w.padded("errorHandler", maxClientField)
 		w.line("func(error) error")
 		for _, mm := range metas {
 			w.byte('\t')
-			w.str(mm.model.Name)
-			w.spaces(maxClientField - len(mm.model.Name) + 1)
+			w.padded(mm.model.Name, maxClientField)
 			w.str(mm.model.Name)
 			w.line("Actions")
 		}
