@@ -240,10 +240,10 @@ func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Not(v {{queryGoType $fie
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "!=", Value: v}
 }
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) In(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
-	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IN", Value: {{if eq (queryGoType $field) "int64"}}inInt64{{else}}inValues{{end}}(vals)}
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IN", Value: {{if and (not $.BoxInt64In) (eq (queryGoType $field) "int64")}}inInt64{{else}}inValues{{end}}(vals)}
 }
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) NotIn(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
-	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "NOT IN", Value: {{if eq (queryGoType $field) "int64"}}inInt64{{else}}inValues{{end}}(vals)}
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "NOT IN", Value: {{if and (not $.BoxInt64In) (eq (queryGoType $field) "int64")}}inInt64{{else}}inValues{{end}}(vals)}
 }
 {{- if or (eq $field.ScalarType "Int") (eq $field.ScalarType "SmallInt") (eq $field.ScalarType "BigInt") (eq $field.ScalarType "Float") (eq $field.ScalarType "Decimal") (eq $field.ScalarType "DateTime")}}
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) LtExcluded() {{$.Model.Name}}WhereClause {

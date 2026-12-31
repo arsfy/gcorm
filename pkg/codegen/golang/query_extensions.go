@@ -12,8 +12,8 @@ func inValues[T any](values []T) []any {
 }
 `
 
-// Preserve []any for short predicates. Large BigInt predicates keep a typed
-// snapshot until the client knows which dialect will execute the query.
+// MySQL and SQLite clients build their []any snapshot directly with inValues.
+// PostgreSQL clients keep large BigInt predicates typed for array binding.
 const int64InThreshold = "128"
 
 const int64QueryTypes = `
@@ -221,37 +221,95 @@ func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, a
 	}
 `
 
+// A query can be executed with a different dialect from the one it was
+// generated for. Accept typed snapshots for every client, but only inspect
+// boxed lists in clients whose generated BigInt methods use that layout.
 const int64InPredicate = `	if ids, ok := w.Value.([]int64); ok && len(ids) >= ` + int64InThreshold + ` && (w.Operator == "IN" || w.Operator == "NOT IN") {
-		if c.dialect == "postgresql" {
-			b.WriteString(field)
-			if w.Operator == "IN" {
-				b.WriteString(" = ANY(")
-			} else {
-				b.WriteString(" <> ALL(")
-			}
-			*argIdx++
-			c.appendPlaceholder(b, *argIdx)
-			b.WriteString("::bigint[])")
-			var buf strings.Builder
-			buf.Grow(2 + 9*len(ids))
-			buf.WriteByte('{')
-			var digits [20]byte
-			for i, id := range ids {
-				if i > 0 {
-					buf.WriteByte(',')
-				}
-				buf.Write(strconv.AppendInt(digits[:0], id, 10))
-			}
-			buf.WriteByte('}')
-			*args = append(*args, buf.String())
-			return nil
-		}
-		values := make([]any, len(ids))
-		for i, id := range ids {
-			values[i] = id
-		}
-		w.Value = values
+		c.appendInt64In(b, field, w.Operator, ids, nil, argIdx, args)
+		return nil
 	}
+`
+
+const boxedInt64InPredicate = `	if values, ok := w.Value.([]any); ok && len(values) >= ` + int64InThreshold + ` && (w.Operator == "IN" || w.Operator == "NOT IN") && allInt64(values) {
+		c.appendInt64In(b, field, w.Operator, nil, values, argIdx, args)
+		return nil
+	}
+`
+
+const boxedInt64InHelpers = `
+func allInt64(values []any) bool {
+	for _, v := range values {
+		if _, ok := v.(int64); !ok {
+			return false
+		}
+	}
+	return true
+}
+`
+
+const int64InHelpers = `
+func (c *Client) appendInt64In(b *strings.Builder, field, op string, ids []int64, values []any, argIdx *int, args *[]any) {
+	// Exactly one of ids and values is populated.
+	n := max(len(ids), len(values))
+	if c.dialect == "postgresql" {
+		b.WriteString(field)
+		if op == "IN" {
+			b.WriteString(" = ANY(")
+		} else {
+			b.WriteString(" <> ALL(")
+		}
+		*argIdx++
+		c.appendPlaceholder(b, *argIdx)
+		b.WriteString("::bigint[])")
+		var buf strings.Builder
+		buf.Grow(2 + 9*n)
+		buf.WriteByte('{')
+		var digits [20]byte
+		for i := range n {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			var id int64
+			if ids != nil {
+				id = ids[i]
+			} else {
+				id = values[i].(int64)
+			}
+			buf.Write(strconv.AppendInt(digits[:0], id, 10))
+		}
+		buf.WriteByte('}')
+		*args = append(*args, buf.String())
+		return
+	}
+
+	b.Grow(len(field) + len(op) + 3*n + 2)
+	b.WriteString(field)
+	b.WriteByte(' ')
+	b.WriteString(op)
+	b.WriteString(" (?")
+	for i := 1; i < n; i++ {
+		b.WriteString(", ?")
+	}
+	b.WriteByte(')')
+	*argIdx += n
+	if len(*args) == 0 && values != nil {
+		*args = values[:n:n]
+		return
+	}
+	if cap(*args)-len(*args) < n {
+		// Leave space for trailing predicates without growing the whole list again.
+		grown := make([]any, len(*args), len(*args)+n+4)
+		copy(grown, *args)
+		*args = grown
+	}
+	if values != nil {
+		*args = append(*args, values...)
+	} else {
+		for _, id := range ids {
+			*args = append(*args, id)
+		}
+	}
+}
 `
 
 const predicateEnd = `	return c.appendLeafCondition(b, field, w.Field, w.Operator, w.Value, encode, argIdx, args)
@@ -446,4 +504,4 @@ func upsertGuard[W predicateType](c *Client, condition W, updateLen int, quote f
 }
 `
 
-const queryExtensions = rowLockType + lockExtensions + rawScanMethod + predicateExtensions + int64InPredicate + predicateEnd + upsertExtensions
+const queryExtensions = rowLockType + lockExtensions + rawScanMethod + `{{.Predicates}}` + upsertExtensions

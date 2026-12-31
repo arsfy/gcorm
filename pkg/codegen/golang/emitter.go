@@ -907,7 +907,7 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 			emitFieldClauseMethod(&w, recv, "Not", fm.queryGoType, name, fm.colQuoted, "!=")
 
 			inFn := "inValues"
-			if fm.queryGoType == "int64" {
+			if fm.queryGoType == "int64" && !p.boxInt64In {
 				inFn = "inInt64"
 			}
 			for _, op := range []string{"In", "NotIn"} {

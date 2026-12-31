@@ -15,13 +15,16 @@ type generationPlan struct {
 	targets                                    map[string]bool
 	split, configured, fixedBulk, variableBulk bool
 	cuid, lists, wide, keyTime, updatedTime    bool
-	int64In                                    bool
+	int64In, boxInt64In                        bool
 }
 
 func planGeneration(s *ir.Schema, metas []*modelMeta) generationPlan {
 	p := generationPlan{GeneratorFeatures: ir.GeneratorFeatures{
 		Aggregate: true, GroupBy: true, Bulk: true, Relations: true, Upsert: true, Locking: true, Raw: true,
 	}}
+	if ds := s.Datasource; ds != nil {
+		p.boxInt64In = ds.Provider == "mysql" || ds.Provider == "sqlite"
+	}
 	if len(s.Generators) > 0 {
 		g := s.Generators[0]
 		p.split = g.SplitClient
@@ -140,11 +143,18 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 	if p.Locking {
 		w.str(lockExtensions)
 	}
-	w.str(predicateExtensions)
-	if p.int64In {
-		w.str(int64InPredicate)
+	w.str(p.predicates())
+}
+
+func (p generationPlan) predicates() string {
+	switch {
+	case !p.int64In:
+		return predicateExtensions + predicateEnd
+	case p.boxInt64In:
+		return predicateExtensions + int64InPredicate + boxedInt64InPredicate + predicateEnd + boxedInt64InHelpers + int64InHelpers
+	default:
+		return predicateExtensions + int64InPredicate + predicateEnd + int64InHelpers
 	}
-	w.str(predicateEnd)
 }
 
 // Keep actions in the same Go package even when emitting one file per model.

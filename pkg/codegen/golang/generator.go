@@ -231,6 +231,7 @@ func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, base
 				"SetGoType":   setGoTypeForField,
 				"Lower":       toLowerFirst,
 				"ModelImport": modelImport,
+				"BoxInt64In":  plan.boxInt64In,
 			})
 			if err != nil {
 				return nil, err
@@ -238,7 +239,7 @@ func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, base
 		}
 		if i == 0 {
 			content = append(content, sharedQueryTypes...)
-			if plan.int64In {
+			if plan.int64In && !plan.boxInt64In {
 				content = append(content, int64QueryTypes...)
 			}
 			if plan.Upsert {
@@ -349,6 +350,7 @@ func (g *Generator) generateClient(models []*ir.Model, metas []*modelMeta, baseI
 			"Includes":        includes,
 			"BaseImport":      baseImport,
 			"Dialect":         g.dialect,
+			"Predicates":      plan.predicates(),
 		})
 		if err != nil {
 			return nil, err
