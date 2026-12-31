@@ -129,6 +129,9 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 	if p.lists || p.targets != nil {
 		w.str(arrayFormatHelpers)
 	}
+	if p.lists || p.int64In {
+		w.str(integerArrayHelper)
+	}
 	if p.lists {
 		w.str(clientListEncodeHelpers)
 	}

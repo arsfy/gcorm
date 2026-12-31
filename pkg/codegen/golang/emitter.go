@@ -1404,14 +1404,68 @@ func formatDelimArray[T any](xs []T, open, close byte, grow int, write func(*str
 }
 `
 
-const clientListEncodeHelpers = `
-func formatIntArray[T ~int | ~int16 | ~int32 | ~int64](xs []T, open, close byte) string {
-	var num [24]byte
-	return formatDelimArray(xs, open, close, 6, func(b *strings.Builder, n T) {
-		b.Write(strconv.AppendInt(num[:0], int64(n), 10))
-	})
+const integerArrayHelper = `
+// Exactly one of xs and boxed supplies the array elements.
+func formatIntArray[T ~int | ~int16 | ~int32 | ~int64](xs []T, boxed []any, open, close byte) string {
+	at := func(i int) int64 {
+		if boxed != nil {
+			return boxed[i].(int64)
+		}
+		return int64(xs[i])
+	}
+	n := max(len(xs), len(boxed))
+	if n == 0 {
+		if open == '[' {
+			return "[]"
+		}
+		return "{}"
+	}
+	size := 2*n + 1 // Delimiters, commas and one digit per value.
+	for i := range n {
+		v := at(i)
+		u := uint64(v)
+		if v < 0 {
+			size++
+			u = -u // Unsigned negation also handles MinInt64.
+		}
+		for u >= 100_000_000 {
+			u /= 100_000_000
+			size += 8
+		}
+		if u >= 10_000 {
+			u /= 10_000
+			size += 4
+		}
+		if u >= 100 {
+			u /= 100
+			size += 2
+		}
+		if u >= 10 {
+			size++
+		}
+	}
+	var b strings.Builder
+	b.Grow(size)
+	b.WriteByte(open)
+	var scratch [256]byte
+	buf := scratch[:0]
+	for i := range n {
+		if cap(buf)-len(buf) < 21 { // A comma and a signed int64.
+			b.Write(buf)
+			buf = buf[:0]
+		}
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = strconv.AppendInt(buf, at(i), 10)
+	}
+	b.Write(buf)
+	b.WriteByte(close)
+	return b.String()
 }
+`
 
+const clientListEncodeHelpers = `
 func formatJSONStringArray(xs []string) (string, bool) {
 	if len(xs) == 0 {
 		return "[]", true
@@ -1444,13 +1498,13 @@ func (v listValue) Value() (driver.Value, error) {
 		case []string:
 			return formatDelimArray(xs, '{', '}', 8, writePGQuotedString), nil
 		case []int:
-			return formatIntArray(xs, '{', '}'), nil
+			return formatIntArray(xs, nil, '{', '}'), nil
 		case []int64:
-			return formatIntArray(xs, '{', '}'), nil
+			return formatIntArray(xs, nil, '{', '}'), nil
 		case []int32:
-			return formatIntArray(xs, '{', '}'), nil
+			return formatIntArray(xs, nil, '{', '}'), nil
 		case []int16:
-			return formatIntArray(xs, '{', '}'), nil
+			return formatIntArray(xs, nil, '{', '}'), nil
 		case []float64:
 			var num [32]byte
 			return formatDelimArray(xs, '{', '}', 10, func(b *strings.Builder, f float64) {
@@ -1472,13 +1526,13 @@ func (v listValue) Value() (driver.Value, error) {
 				return s, nil
 			}
 		case []int:
-			return formatIntArray(xs, '[', ']'), nil
+			return formatIntArray(xs, nil, '[', ']'), nil
 		case []int64:
-			return formatIntArray(xs, '[', ']'), nil
+			return formatIntArray(xs, nil, '[', ']'), nil
 		case []int32:
-			return formatIntArray(xs, '[', ']'), nil
+			return formatIntArray(xs, nil, '[', ']'), nil
 		case []int16:
-			return formatIntArray(xs, '[', ']'), nil
+			return formatIntArray(xs, nil, '[', ']'), nil
 		case []bool:
 			return formatDelimArray(xs, '[', ']', 6, func(b *strings.Builder, flag bool) {
 				if flag {

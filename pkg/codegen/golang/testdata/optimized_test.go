@@ -461,8 +461,17 @@ func TestUpdateAndInAllocations(t *testing.T) {
 			}
 		})
 	}
-	if small, large := measure(128), measure(1024); large > small+3 {
+	large := measure(len(ids))
+	if small := measure(128); large > small+3 {
 		t.Fatalf("per-ID allocations: 128 IDs %.0f, 1024 IDs %.0f", small, large)
+	}
+	for _, id := range []int64{1<<63 - 1, -1 << 63} {
+		for i := range ids {
+			ids[i] = id
+		}
+		if wide := measure(len(ids)); wide > large {
+			t.Errorf("IN buffer growth for %d: %.0f allocations, short IDs %.0f", id, wide, large)
+		}
 	}
 	update := testing.AllocsPerRun(20, func() {
 		if _, err := c.UserExpPending.Update().Where(f.Id.Equals(1)).Set(f.Processed.Set(true)).DoMany(ctx); err != nil {

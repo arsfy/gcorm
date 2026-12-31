@@ -502,7 +502,7 @@ func (c *Client) DB() *sql.DB {
 
 {{- if .Models}}
 
-` + arrayFormatHelpers + observerHelpers + mysqlUpsertHelpers + queryExtensions + groupCountHelpers + executionHelpers + orderingHelpers + `
+` + arrayFormatHelpers + integerArrayHelper + observerHelpers + mysqlUpsertHelpers + queryExtensions + groupCountHelpers + executionHelpers + orderingHelpers + `
 {{.RelationRuntime}}
 func writePair(b *strings.Builder, x, y string) { b.WriteString(x); b.WriteString(y) }
 func driverArg(v any) any { return v }

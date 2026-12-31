@@ -249,8 +249,6 @@ func allInt64(values []any) bool {
 
 const int64InHelpers = `
 func (c *Client) appendInt64In(b *strings.Builder, field, op string, ids []int64, values []any, argIdx *int, args *[]any) {
-	// Exactly one of ids and values is populated.
-	n := max(len(ids), len(values))
 	if c.dialect == "postgresql" {
 		b.WriteString(field)
 		if op == "IN" {
@@ -261,27 +259,12 @@ func (c *Client) appendInt64In(b *strings.Builder, field, op string, ids []int64
 		*argIdx++
 		c.appendPlaceholder(b, *argIdx)
 		b.WriteString("::bigint[])")
-		var buf strings.Builder
-		buf.Grow(2 + 9*n)
-		buf.WriteByte('{')
-		var digits [20]byte
-		for i := range n {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			var id int64
-			if ids != nil {
-				id = ids[i]
-			} else {
-				id = values[i].(int64)
-			}
-			buf.Write(strconv.AppendInt(digits[:0], id, 10))
-		}
-		buf.WriteByte('}')
-		*args = append(*args, buf.String())
+		array := formatIntArray(ids, values, '{', '}')
+		*args = append(*args, array)
 		return
 	}
 
+	n := max(len(ids), len(values))
 	b.Grow(len(field) + len(op) + 3*n + 2)
 	b.WriteString(field)
 	b.WriteByte(' ')

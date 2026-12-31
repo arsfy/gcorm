@@ -977,6 +977,26 @@ func TestPGArrayQuotedCommasDoNotInflateCapacity(t *testing.T) {
 	}
 }
 
+func TestIntArrayBuffer(t *testing.T) {
+	values := [...]int64{0, 9, -10, 99, 100, -1000, 10000, 99_999_999, 100_000_000, 1<<63 - 1, -1 << 63}
+	ids := make([]int64, 1024)
+	for i := range ids {
+		ids[i] = values[i%len(values)]
+	}
+	want, err := json.Marshal(ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	allocs := testing.AllocsPerRun(10, func() { got = formatIntArray(ids, nil, '[', ']') })
+	if got != string(want) {
+		t.Fatal("integer array differs from json.Marshal")
+	}
+	if allocs > 1 {
+		t.Fatalf("integer array used %.0f allocations, want one buffer", allocs)
+	}
+}
+
 func TestListCodecRoundTrips(t *testing.T) {
 	ts := time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC)
 	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
