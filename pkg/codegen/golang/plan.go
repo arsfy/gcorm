@@ -58,6 +58,9 @@ func planGeneration(s *ir.Schema, metas []*modelMeta) generationPlan {
 	return p
 }
 
+// Only generators that produce typed snapshots need a cross-dialect cache.
+func (p generationPlan) typedInt64In() bool { return p.int64In && !p.boxInt64In }
+
 func (p generationPlan) aggregates() bool { return p.Aggregate || p.GroupBy }
 
 // Raw[T] can scan slices even if the schema itself declares no lists.
@@ -71,6 +74,8 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 	}
 	if p.Bulk || p.targets != nil {
 		w.str(bindLimitHelper)
+	} else if p.typedInt64In() {
+		w.str(maxBindParamsHelper)
 	}
 	w.str(orderingHelpers)
 	if p.Bulk {
@@ -154,9 +159,9 @@ func (p generationPlan) predicates() string {
 	case !p.int64In:
 		return predicateExtensions + predicateEnd
 	case p.boxInt64In:
-		return predicateExtensions + int64InPredicate + boxedInt64InPredicate + predicateEnd + boxedInt64InHelpers + int64InHelpers
+		return predicateExtensions + int64InPredicate + boxedInt64InPredicate + predicateEnd + boxedInt64InHelpers + int64InHelpers + int64InArgs
 	default:
-		return predicateExtensions + int64InPredicate + predicateEnd + int64InHelpers
+		return predicateExtensions + int64InPredicate + predicateEnd + int64BindingHelpers + int64InHelpers + lookupInt64In + int64InArgs
 	}
 }
 

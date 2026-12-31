@@ -302,6 +302,35 @@ func BenchmarkOptimizedIn(b *testing.B) {
 	}
 }
 
+func BenchmarkOptimizedCrossDialectIn(b *testing.B) {
+	base, _, ids := setup(b, 1024)
+	for i := range ids {
+		ids[i] += 1_000_000
+	}
+	f := query.CommunityReply
+	ctx := b.Context()
+	for _, dialect := range []string{"mysql", "sqlite"} {
+		b.Run(dialect+"/reuse", func(b *testing.B) {
+			c := client.New(base.DB(), client.WithDialect(dialect))
+			w := f.Cid.In(ids...)
+			for b.Loop() {
+				if _, err := c.CommunityReply.DeleteMany(ctx, w); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(dialect+"/fresh", func(b *testing.B) {
+			c := client.New(base.DB(), client.WithDialect(dialect))
+			for b.Loop() {
+				ids[0]++
+				if _, err := c.CommunityReply.DeleteMany(ctx, f.Cid.In(ids...)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateBuilderIsolation(t *testing.T) {
 	c, m, _ := setup(t, 1)
 	m.trace = true

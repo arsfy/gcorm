@@ -224,9 +224,13 @@ func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, a
 // A query can be executed with a different dialect from the one it was
 // generated for. Accept typed snapshots for every client, but only inspect
 // boxed lists in clients whose generated BigInt methods use that layout.
-const int64InPredicate = `	if ids, ok := w.Value.([]int64); ok && len(ids) >= ` + int64InThreshold + ` && (w.Operator == "IN" || w.Operator == "NOT IN") {
-		c.appendInt64In(b, field, w.Operator, ids, nil, argIdx, args)
-		return nil
+const int64InPredicate = `	if ids, ok := w.Value.([]int64); ok && (w.Operator == "IN" || w.Operator == "NOT IN") {
+		if len(ids) >= ` + int64InThreshold + ` || (len(ids) > 0 && c.dialect != "postgresql") {
+			c.appendInt64In(b, field, w.Operator, ids, nil, argIdx, args)
+			return nil
+		}
+		// Use the ordinary empty-list rules and short PostgreSQL placeholders.
+		w.Value = boxInt64In(ids)
 	}
 `
 
@@ -247,7 +251,75 @@ func allInt64(values []any) bool {
 }
 `
 
+const initInt64Bindings = `	if c.dialect == "mysql" || c.dialect == "sqlite" {
+		c.inArgs = new(atomic.Pointer[int64Bindings])
+	}
+`
+
+const int64BindingHelpers = `
+// Keep two immutable bindings per client so alternating IN lists can be reused.
+// Compare every ID because callers can modify Value between executions.
+type int64Bindings [2]struct {
+	values  []any
+	pending weak.Pointer[int64]
+}
+
+func matchesInt64s(values []any, ids []int64) bool {
+	if len(values) != len(ids) {
+		return false
+	}
+	for i, id := range ids {
+		if values[i].(int64) != id {
+			return false
+		}
+	}
+	return true
+}
+
+// On first use, box directly into the statement's arguments. A weak reference
+// lets us recognize reuse without keeping a one-off input slice alive.
+func (c *Client) cachedInt64In(ids []int64) []any {
+	if c.inArgs == nil || len(ids) > c.maxBindParams() {
+		return nil
+	}
+	saved := c.inArgs.Load()
+	keep := 0
+	repeated := false
+	if saved != nil {
+		for i, entry := range saved {
+			if matchesInt64s(entry.values, ids) {
+				return entry.values
+			}
+			if entry.pending.Value() == &ids[0] {
+				// Identity only controls admission, never which values are bound.
+				repeated = true
+				keep = 1 - i
+			}
+		}
+	}
+	next := new(int64Bindings)
+	if saved != nil {
+		next[1] = saved[keep]
+	}
+	if repeated {
+		next[0].values = boxInt64In(ids)
+	} else {
+		next[0].pending = weak.Make(&ids[0])
+	}
+	c.inArgs.Store(next)
+	return next[0].values
+}
+`
+
 const int64InHelpers = `
+func boxInt64In(ids []int64) []any {
+	values := make([]any, len(ids))
+	for i, id := range ids {
+		values[i] = id
+	}
+	return values
+}
+
 func (c *Client) appendInt64In(b *strings.Builder, field, op string, ids []int64, values []any, argIdx *int, args *[]any) {
 	if c.dialect == "postgresql" {
 		b.WriteString(field)
@@ -275,7 +347,14 @@ func (c *Client) appendInt64In(b *strings.Builder, field, op string, ids []int64
 	}
 	b.WriteByte(')')
 	*argIdx += n
-	if len(*args) == 0 && values != nil {
+`
+
+const lookupInt64In = `	if values == nil {
+		values = c.cachedInt64In(ids)
+	}
+`
+
+const int64InArgs = `	if len(*args) == 0 && values != nil {
 		*args = values[:n:n]
 		return
 	}

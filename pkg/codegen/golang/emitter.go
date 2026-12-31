@@ -3439,6 +3439,9 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		if p.lists || p.targets != nil {
 			w.line("\t\"unicode/utf8\"")
 		}
+		if p.typedInt64In() {
+			w.line("\t\"weak\"")
+		}
 		if !p.split || p.Upsert || p.Locking {
 			w.line("")
 		}
@@ -3490,6 +3493,11 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		w.byte('\t')
 		w.padded("errorHandler", maxClientField)
 		w.line("func(error) error")
+		if p.typedInt64In() {
+			w.byte('\t')
+			w.padded("inArgs", maxClientField)
+			w.line("*atomic.Pointer[int64Bindings]")
+		}
 		for _, mm := range metas {
 			w.byte('\t')
 			w.padded(mm.model.Name, maxClientField)
@@ -3516,6 +3524,9 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		w.line("\tfor _, opt := range opts {")
 		w.line("\t\topt(c)")
 		w.line("\t}")
+		if p.typedInt64In() {
+			w.str(initInt64Bindings)
+		}
 		for _, mm := range metas {
 			w.str("\tc.")
 			w.str(mm.model.Name)
@@ -3601,6 +3612,9 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("func (c *Client) withTx(state *clientTx) *Client {")
 	if hasModels {
 		w.line("\ttxClient := &Client{db: c.db, tx: state, executor: c.observe(state.sqlTx), dialect: c.dialect, errorHandler: c.errorHandler}")
+		if p.typedInt64In() {
+			w.line("\ttxClient.inArgs = c.inArgs")
+		}
 		for _, mm := range metas {
 			w.str("\ttxClient.")
 			w.str(mm.model.Name)
@@ -5833,7 +5847,9 @@ func (c *Client) quoteIdentifier(name string) string {
 	}
 	return "\"" + strings.ReplaceAll(name, "\"", "\"\"") + "\""
 }
+` + maxBindParamsHelper
 
+const maxBindParamsHelper = `
 func (c *Client) maxBindParams() int {
 	if c.dialect == "sqlite" {
 		return 32766

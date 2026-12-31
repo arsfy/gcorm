@@ -404,6 +404,9 @@ import (
 {{- if .Models}}
 	"time"
     "unicode/utf8"
+{{- if .TypedInt64In}}
+	"weak"
+{{- end}}
 
 	"{{.BaseImport}}/model"
 	"{{.BaseImport}}/query"
@@ -428,6 +431,9 @@ type Client struct {
 	executor     querier
 	dialect      string
 	errorHandler func(error) error
+{{- if .TypedInt64In}}
+	inArgs *atomic.Pointer[int64Bindings]
+{{- end}}
 {{- end}}
 {{- range .Models}}
 	{{.Name}} {{.Name}}Actions
@@ -449,6 +455,7 @@ func New(db *sql.DB{{if .Models}}, opts ...Option{{end}}) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+{{if .TypedInt64In}}` + initInt64Bindings + `{{end}}
 {{- end}}
 {{- range .Models}}
 	c.{{.Name}} = {{.Name}}Actions{client: c}
@@ -1391,6 +1398,9 @@ func (c *Client) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*client
 
 func (c *Client) withTx(state *clientTx) *Client {
 	txClient := &Client{db: c.db, tx: state{{if .Models}}, executor: c.observe(state.sqlTx), dialect: c.dialect, errorHandler: c.errorHandler{{end}}}
+{{- if .TypedInt64In}}
+	txClient.inArgs = c.inArgs
+{{- end}}
 {{- range .Models}}
 	txClient.{{.Name}} = {{.Name}}Actions{client: txClient}
 {{- end}}
