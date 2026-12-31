@@ -19,7 +19,7 @@ required=(
 case "$dialect" in
   postgresql)
     : "${GCO_TEST_POSTGRES_URL:?Set the disposable PostgreSQL URL}"
-    required+=(TestPostgresTextArray 'TestPostgresTextArray/VARCHAR(64)'
+    required+=(TestPostgresBigIntIn TestPostgresTextArray 'TestPostgresTextArray/VARCHAR(64)'
       TestPostgresTextArray/UUID 'TestPostgresTextArray/CHAR(36)' TestBuilderClaim/8/32)
     ;;
   mysql)
@@ -36,7 +36,9 @@ case "$dialect" in
 esac
 
 # The split client exercises PostgreSQL arrays and SQLite key packing.
-if [[ "$dialect" != mysql ]]; then
+if [[ "$dialect" == postgresql ]]; then
+  relations='^(TestGeneratedIncludeQueries|TestSplitRelationsOnly|TestGeneratedClientWorkload)$'
+elif [[ "$dialect" == sqlite ]]; then
   relations='^(TestGeneratedIncludeQueries|TestSplitRelationsOnly)$'
 fi
 if [[ "$dialect" != postgresql ]]; then

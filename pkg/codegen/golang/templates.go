@@ -240,10 +240,10 @@ func ({{lower $.Model.Name}}{{upper $field.Name}}Field) Not(v {{queryGoType $fie
 	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "!=", Value: v}
 }
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) In(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
-	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IN", Value: inValues(vals)}
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "IN", Value: {{if eq (queryGoType $field) "int64"}}inInt64{{else}}inValues{{end}}(vals)}
 }
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) NotIn(vals ...{{queryGoType $field}}) {{$.Model.Name}}WhereClause {
-	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "NOT IN", Value: inValues(vals)}
+	return {{$.Model.Name}}WhereClause{Field: {{quote (columnName $field)}}, Operator: "NOT IN", Value: {{if eq (queryGoType $field) "int64"}}inInt64{{else}}inValues{{end}}(vals)}
 }
 {{- if or (eq $field.ScalarType "Int") (eq $field.ScalarType "SmallInt") (eq $field.ScalarType "BigInt") (eq $field.ScalarType "Float") (eq $field.ScalarType "Decimal") (eq $field.ScalarType "DateTime")}}
 func ({{lower $.Model.Name}}{{upper $field.Name}}Field) LtExcluded() {{$.Model.Name}}WhereClause {
@@ -1860,8 +1860,8 @@ func (b {{$model.Name}}QueryBuilder) Count(ctx context.Context) (int64, error) {
 // {{$model.Name}}UpdateBuilder builds a {{$model.Name}} update operation incrementally.
 type {{$model.Name}}UpdateBuilder struct {
 	action {{$model.Name}}Actions
-	wheres []query.{{$model.Name}}WhereClause
-	sets   []query.{{$model.Name}}SetClause
+	wheres updateList[query.{{$model.Name}}WhereClause]
+	sets   updateList[query.{{$model.Name}}SetClause]
 }
 
 // Update starts a staged {{$model.Name}} update operation.
@@ -1871,36 +1871,25 @@ func (a {{$model.Name}}Actions) Update() {{$model.Name}}UpdateBuilder {
 
 // Where appends WHERE clauses to the staged update operation.
 func (b {{$model.Name}}UpdateBuilder) Where(clauses ...query.{{$model.Name}}WhereClause) {{$model.Name}}UpdateBuilder {
-	next := {{$model.Name}}UpdateBuilder{
-		action: b.action,
-		wheres: make([]query.{{$model.Name}}WhereClause, 0, len(b.wheres)+len(clauses)),
-		sets:   append([]query.{{$model.Name}}SetClause(nil), b.sets...),
-	}
-	next.wheres = append(next.wheres, b.wheres...)
-	next.wheres = append(next.wheres, clauses...)
-	return next
+	b.wheres.add(clauses)
+	return b
 }
 
 // Set appends field assignments to the staged update operation.
 func (b {{$model.Name}}UpdateBuilder) Set(sets ...query.{{$model.Name}}SetClause) {{$model.Name}}UpdateBuilder {
-	next := {{$model.Name}}UpdateBuilder{
-		action: b.action,
-		wheres: append([]query.{{$model.Name}}WhereClause(nil), b.wheres...),
-		sets:   make([]query.{{$model.Name}}SetClause, 0, len(b.sets)+len(sets)),
-	}
-	next.sets = append(next.sets, b.sets...)
-	next.sets = append(next.sets, sets...)
-	return next
+	b.sets.add(sets)
+	return b
 }
 
 func (b {{$model.Name}}UpdateBuilder) combinedWhere() (query.{{$model.Name}}WhereClause, error) {
-	if len(b.wheres) == 0 {
+	wheres := b.wheres.values()
+	if len(wheres) == 0 {
 		return query.{{$model.Name}}WhereClause{}, fmt.Errorf("{{$model.Name}}.Update.Do: no where clause provided")
 	}
-	if len(b.wheres) == 1 {
-		return b.wheres[0], nil
+	if len(wheres) == 1 {
+		return wheres[0], nil
 	}
-	return query.{{$model.Name}}.AND(b.wheres...), nil
+	return query.{{$model.Name}}.AND(wheres...), nil
 }
 
 // Do executes the staged update as a single-row update.
@@ -1909,12 +1898,12 @@ func (b {{$model.Name}}UpdateBuilder) Do(ctx context.Context) (*model.{{$model.N
 	if err != nil {
 		return nil, err
 	}
-	return b.action.UpdateOne(ctx, where, b.sets...)
+	return b.action.UpdateOne(ctx, where, b.sets.values()...)
 }
 
 // DoMany executes the staged update as a multi-row update.
 func (b {{$model.Name}}UpdateBuilder) DoMany(ctx context.Context) (int64, error) {
-	return b.action.UpdateMany(ctx, b.wheres, b.sets...)
+	return b.action.UpdateMany(ctx, b.wheres.values(), b.sets.values()...)
 }
 
 // {{$model.Name}}DeleteBuilder builds a {{$model.Name}} delete operation incrementally.

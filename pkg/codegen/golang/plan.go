@@ -2,6 +2,7 @@ package golang
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/arsfy/gcorm/pkg/schema/ir"
@@ -14,6 +15,7 @@ type generationPlan struct {
 	targets                                    map[string]bool
 	split, configured, fixedBulk, variableBulk bool
 	cuid, lists, wide, keyTime, updatedTime    bool
+	int64In                                    bool
 }
 
 func planGeneration(s *ir.Schema, metas []*modelMeta) generationPlan {
@@ -29,6 +31,9 @@ func planGeneration(s *ir.Schema, metas []*modelMeta) generationPlan {
 		}
 	}
 	for _, m := range metas {
+		p.int64In = p.int64In || slices.ContainsFunc(m.scalarFields, func(f *fieldMeta) bool {
+			return f.queryGoType == "int64"
+		})
 		p.cuid = p.cuid || len(m.cuidFields) > 0
 		p.lists = p.lists || len(m.listFields) > 0
 		if p.Bulk {
@@ -136,6 +141,10 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 		w.str(lockExtensions)
 	}
 	w.str(predicateExtensions)
+	if p.int64In {
+		w.str(int64InPredicate)
+	}
+	w.str(predicateEnd)
 }
 
 // Keep actions in the same Go package even when emitting one file per model.

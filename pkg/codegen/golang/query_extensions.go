@@ -12,6 +12,19 @@ func inValues[T any](values []T) []any {
 }
 `
 
+// Preserve []any for short predicates. Large BigInt predicates keep a typed
+// snapshot until the client knows which dialect will execute the query.
+const int64InThreshold = "128"
+
+const int64QueryTypes = `
+func inInt64(ids []int64) any {
+	if len(ids) < ` + int64InThreshold + ` {
+		return inValues(ids)
+	}
+	return append([]int64(nil), ids...)
+}
+`
+
 const excludedType = `
 // ExcludedColumn marks a SetExcluded assignment, never an arbitrary SQL fragment.
 type ExcludedColumn string
@@ -99,6 +112,36 @@ func (c *Client) RawScan(ctx context.Context, statement string, scan func(*sql.R
 `
 
 const predicateExtensions = `
+// Keep a single clause inline. Longer chains own a fresh slice so a builder
+// can be reused after deriving another update from it.
+type updateList[T any] struct {
+	one    [1]T
+	many   []T
+	single bool
+}
+
+func (l *updateList[T]) values() []T {
+	if l.single {
+		return l.one[:]
+	}
+	return l.many
+}
+
+func (l *updateList[T]) add(v []T) {
+	if len(v) == 0 {
+		return
+	}
+	prev := l.values()
+	if len(prev) == 0 && len(v) == 1 {
+		l.one[0], l.single = v[0], true
+		return
+	}
+	l.many = make([]T, len(prev)+len(v))
+	copy(l.many, prev)
+	copy(l.many[len(prev):], v)
+	l.single = false
+}
+
 // All generated predicates have the same layout but retain distinct model types.
 type predicateData struct {
 	Field    string
@@ -176,7 +219,42 @@ func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, a
 	if guard && c.dialect != "mysql" {
 		field = "gco_target." + field
 	}
-	return c.appendLeafCondition(b, field, w.Field, w.Operator, w.Value, encode, argIdx, args)
+`
+
+const int64InPredicate = `	if ids, ok := w.Value.([]int64); ok && len(ids) >= ` + int64InThreshold + ` && (w.Operator == "IN" || w.Operator == "NOT IN") {
+		if c.dialect == "postgresql" {
+			b.WriteString(field)
+			if w.Operator == "IN" {
+				b.WriteString(" = ANY(")
+			} else {
+				b.WriteString(" <> ALL(")
+			}
+			*argIdx++
+			c.appendPlaceholder(b, *argIdx)
+			b.WriteString("::bigint[])")
+			var buf strings.Builder
+			buf.Grow(2 + 9*len(ids))
+			buf.WriteByte('{')
+			var digits [20]byte
+			for i, id := range ids {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.Write(strconv.AppendInt(digits[:0], id, 10))
+			}
+			buf.WriteByte('}')
+			*args = append(*args, buf.String())
+			return nil
+		}
+		values := make([]any, len(ids))
+		for i, id := range ids {
+			values[i] = id
+		}
+		w.Value = values
+	}
+`
+
+const predicateEnd = `	return c.appendLeafCondition(b, field, w.Field, w.Operator, w.Value, encode, argIdx, args)
 }
 `
 
@@ -368,4 +446,4 @@ func upsertGuard[W predicateType](c *Client, condition W, updateLen int, quote f
 }
 `
 
-const queryExtensions = rowLockType + lockExtensions + rawScanMethod + predicateExtensions + upsertExtensions
+const queryExtensions = rowLockType + lockExtensions + rawScanMethod + predicateExtensions + int64InPredicate + predicateEnd + upsertExtensions

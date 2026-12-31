@@ -906,13 +906,17 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 			emitFieldClauseMethod(&w, recv, "Equals", fm.queryGoType, name, fm.colQuoted, "=")
 			emitFieldClauseMethod(&w, recv, "Not", fm.queryGoType, name, fm.colQuoted, "!=")
 
+			inFn := "inValues"
+			if fm.queryGoType == "int64" {
+				inFn = "inInt64"
+			}
 			for _, op := range []string{"In", "NotIn"} {
 				sqlOp := "IN"
 				if op == "NotIn" {
 					sqlOp = "NOT IN"
 				}
 				w.line("func (" + recv + ") " + op + "(vals ..." + fm.queryGoType + ") " + name + "WhereClause {")
-				w.line("\treturn " + name + "WhereClause{Field: " + fm.colQuoted + ", Operator: \"" + sqlOp + "\", Value: inValues(vals)}")
+				w.line("\treturn " + name + "WhereClause{Field: " + fm.colQuoted + ", Operator: \"" + sqlOp + "\", Value: " + inFn + "(vals)}")
 				w.line("}")
 			}
 
@@ -2243,12 +2247,30 @@ func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operat
 			}
 			return nil
 		}
-		if cap(*args)-len(*args) < len(vals) {
+		// An initial run of int64 arguments already has the driver representation.
+		reuse := len(*args) == 0
+		if reuse {
+			for _, v := range vals {
+				if _, ok := v.(int64); !ok {
+					reuse = false
+					break
+				}
+			}
+		}
+		if reuse {
+			*args = vals[:len(vals):len(vals)]
+		} else if cap(*args)-len(*args) < len(vals) {
 			grown := make([]any, len(*args), len(*args)+len(vals))
 			copy(grown, *args)
 			*args = grown
 		}
-		b.Grow(len(field) + len(operator) + len(vals)*4 + 4)
+		width := 3
+		if c.dialect == "postgresql" {
+			for n := *argIdx + len(vals); n > 0; n /= 10 {
+				width++
+			}
+		}
+		b.Grow(len(field) + len(operator) + len(vals)*width + 4)
 		b.WriteString(field)
 		b.WriteByte(' ')
 		b.WriteString(operator)
@@ -2258,6 +2280,10 @@ func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operat
 				b.WriteString(", ")
 			}
 			*argIdx++
+			if reuse {
+				c.appendPlaceholder(b, *argIdx)
+				continue
+			}
 			encoded := v
 			if encode != nil {
 				encoded = encode(c, rawField, v)
@@ -4351,12 +4377,12 @@ func emitMutationBuilders(w *codeWriter, mm *modelMeta) {
 	w.str("\taction ")
 	w.str(name)
 	w.line("Actions")
-	w.str("\twheres []query.")
+	w.str("\twheres updateList[query.")
 	w.str(name)
-	w.line("WhereClause")
-	w.str("\tsets   []query.")
+	w.line("WhereClause]")
+	w.str("\tsets   updateList[query.")
 	w.str(name)
-	w.line("SetClause")
+	w.line("SetClause]")
 	w.line("}")
 
 	w.line("")
@@ -4375,7 +4401,7 @@ func emitMutationBuilders(w *codeWriter, mm *modelMeta) {
 	w.str("WhereClause) ")
 	w.str(name)
 	w.line("UpdateBuilder {")
-	w.line("\tb.wheres = append(slices.Clip(b.wheres), clauses...)")
+	w.line("\tb.wheres.add(clauses)")
 	w.line("\treturn b")
 	w.line("}")
 
@@ -4387,7 +4413,7 @@ func emitMutationBuilders(w *codeWriter, mm *modelMeta) {
 	w.str("SetClause) ")
 	w.str(name)
 	w.line("UpdateBuilder {")
-	w.line("\tb.sets = append(slices.Clip(b.sets), sets...)")
+	w.line("\tb.sets.add(sets)")
 	w.line("\treturn b")
 	w.line("}")
 
@@ -4397,25 +4423,26 @@ func emitMutationBuilders(w *codeWriter, mm *modelMeta) {
 	w.str("UpdateBuilder) Do(ctx context.Context) (*model.")
 	w.str(name)
 	w.line(", error) {")
-	w.line("\tif len(b.wheres) == 0 {")
+	w.line("\twheres := b.wheres.values()")
+	w.line("\tif len(wheres) == 0 {")
 	w.str("\t\treturn nil, fmt.Errorf(\"")
 	w.str(name)
 	w.line(".Update.Do: no where clause provided\")")
 	w.line("\t}")
-	w.line("\twhere := b.wheres[0]")
-	w.line("\tif len(b.wheres) > 1 {")
+	w.line("\twhere := wheres[0]")
+	w.line("\tif len(wheres) > 1 {")
 	w.str("\t\twhere = query.")
 	w.str(name)
-	w.line(".AND(b.wheres...)")
+	w.line(".AND(wheres...)")
 	w.line("\t}")
-	w.line("\treturn b.action.UpdateOne(ctx, where, b.sets...)")
+	w.line("\treturn b.action.UpdateOne(ctx, where, b.sets.values()...)")
 	w.line("}")
 
 	w.line("")
 	w.str("func (b ")
 	w.str(name)
 	w.line("UpdateBuilder) DoMany(ctx context.Context) (int64, error) {")
-	w.line("\treturn b.action.UpdateMany(ctx, b.wheres, b.sets...)")
+	w.line("\treturn b.action.UpdateMany(ctx, b.wheres.values(), b.sets.values()...)")
 	w.line("}")
 
 	// DeleteBuilder
@@ -4930,6 +4957,8 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 		w.str("\tsets = fill")
 		w.str(name)
 		w.line("UpdatedAt(sets)")
+	} else {
+		emitSingleFieldUpdate(w, mm, p.Upsert)
 	}
 	w.line("\tvar qb strings.Builder")
 	// The two-bind UPDATE needs 33 bytes beyond the table and raw field
@@ -4962,6 +4991,57 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 	w.str(name)
 	w.line(".UpdateMany\", qb.String(), args)")
 	w.line("}")
+}
+
+// Precompute one statement per dialect only when there is a single writable
+// non-key column. Wider models keep the general path to bound source size.
+func emitSingleFieldUpdate(w *codeWriter, m *modelMeta, upsert bool) {
+	key := m.singlePK
+	if key == nil || key.isList || strings.HasPrefix(key.colName, "__") {
+		return
+	}
+	var value *fieldMeta
+	for _, f := range m.writableFields {
+		if f != key {
+			if value != nil || f.isList {
+				return
+			}
+			value = f
+		}
+	}
+	if value == nil {
+		return
+	}
+	statement := func(table, col, pk, first, second string) string {
+		return strconv.Quote("UPDATE " + table + " SET " + col + " = " + first + " WHERE " + pk + " = " + second)
+	}
+	table := quotePGIdent(m.tableName)
+	pgTable := table
+	if m.model.Schema != "" {
+		pgTable = quotePGIdent(m.model.Schema) + "." + table
+	}
+	col, pk := quotePGIdent(value.colName), quotePGIdent(key.colName)
+	pg := statement(pgTable, col, pk, "$1", "$2")
+	my := statement(quoteMySQLIdent(m.tableName), quoteMySQLIdent(value.colName), quoteMySQLIdent(key.colName), "?", "?")
+	sqlite := statement(table, col, pk, "?", "?")
+	guard := ""
+	if upsert {
+		guard = "_, excluded := sets[0].Value.(query.ExcludedColumn); !excluded && "
+	}
+	w.line("\tif " + guard + "len(sets) == 1 && len(wheres) == 1 && sets[0].Field == " + value.colQuoted + " && wheres[0].Field == " + key.colQuoted + " && wheres[0].Operator == \"=\" {")
+	w.line("\t\tvar stmt string")
+	w.line("\t\tswitch a.client.dialect {")
+	w.line("\t\tcase \"postgresql\":")
+	w.line("\t\t\tstmt = " + pg)
+	w.line("\t\tcase \"mysql\":")
+	w.line("\t\t\tstmt = " + my)
+	w.line("\t\tcase \"sqlite\":")
+	w.line("\t\t\tstmt = " + sqlite)
+	w.line("\t\t}")
+	w.line("\t\tif stmt != \"\" {")
+	w.line("\t\t\treturn a.client.execRowsAffected(ctx, \"" + m.model.Name + ".UpdateMany\", stmt, []any{driverArg(sets[0].Value), driverArg(wheres[0].Value)})")
+	w.line("\t\t}")
+	w.line("\t}")
 }
 
 func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) {

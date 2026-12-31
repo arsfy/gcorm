@@ -238,6 +238,9 @@ func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, base
 		}
 		if i == 0 {
 			content = append(content, sharedQueryTypes...)
+			if plan.int64In {
+				content = append(content, int64QueryTypes...)
+			}
 			if plan.Upsert {
 				content = append(content, excludedType...)
 			}
