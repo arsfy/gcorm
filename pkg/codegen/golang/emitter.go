@@ -1421,7 +1421,20 @@ func formatIntArray[T ~int | ~int16 | ~int32 | ~int64](xs []T, boxed []any, open
 		return "{}"
 	}
 	size := 2*n + 1 // Delimiters, commas and one digit per value.
-	for i := range n {
+	// Count the leading run of nonnegative IDs with the same decimal width.
+	i := 0
+	if len(xs) > 0 && xs[0] >= 0 {
+		lo, hi, extra := uint64(0), uint64(10), 0
+		for uint64(xs[0]) >= hi {
+			lo, hi, extra = hi, hi*10, extra+1
+		}
+		// Check the sign before converting: the 19-digit range extends past MaxInt64.
+		for i < len(xs) && xs[i] >= 0 && uint64(xs[i])-lo < hi-lo {
+			i++
+		}
+		size += i * extra
+	}
+	for ; i < n; i++ {
 		v := at(i)
 		u := uint64(v)
 		if v < 0 {

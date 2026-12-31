@@ -979,10 +979,30 @@ func TestPGArrayQuotedCommasDoNotInflateCapacity(t *testing.T) {
 
 func TestIntArrayBuffer(t *testing.T) {
 	values := [...]int64{0, 9, -10, 99, 100, -1000, 10000, 99_999_999, 100_000_000, 1<<63 - 1, -1 << 63}
-	ids := make([]int64, 1024)
+	ids := make([]int64, 1000)
 	for i := range ids {
 		ids[i] = values[i%len(values)]
 	}
+	checkIntArrayBuffer(t, ids)
+
+	for _, pair := range [][2]int64{
+		{1_000_000, 9_999_999},
+		{9_999_999, 10_000_000},
+		{1_000_000, 999_999},
+		{1<<63 - 1, -1 << 63},
+	} {
+		for i := range ids[:128] {
+			ids[i] = pair[0]
+		}
+		for i := 128; i < len(ids); i++ {
+			ids[i] = pair[1]
+		}
+		checkIntArrayBuffer(t, ids)
+	}
+}
+
+func checkIntArrayBuffer(t *testing.T, ids []int64) {
+	t.Helper()
 	want, err := json.Marshal(ids)
 	if err != nil {
 		t.Fatal(err)
@@ -990,10 +1010,10 @@ func TestIntArrayBuffer(t *testing.T) {
 	var got string
 	allocs := testing.AllocsPerRun(10, func() { got = formatIntArray(ids, nil, '[', ']') })
 	if got != string(want) {
-		t.Fatal("integer array differs from json.Marshal")
+		t.Fatalf("integer array %d to %d differs from json.Marshal", ids[0], ids[len(ids)-1])
 	}
 	if allocs > 1 {
-		t.Fatalf("integer array used %.0f allocations, want one buffer", allocs)
+		t.Fatalf("integer array %d to %d used %.0f allocations, want one buffer", ids[0], ids[len(ids)-1], allocs)
 	}
 }
 
