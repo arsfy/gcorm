@@ -80,7 +80,11 @@ func testGeneratedClientFiles(t *testing.T, schema *ir.Schema, testFiles map[str
 		args = []string{"test", "-count=1", "-v", "./gen/..."}
 	}
 	if os.Getenv("GCO_RUN_GENERATED_BENCH") == "1" {
-		args = []string{"test", "-run", "^$", "-bench", "BenchmarkGenerated", "-benchmem", "./gen/..."}
+		args = []string{"test", "-run", "^$", "-bench", "^Benchmark(Generated|Diag|Scale|Optimized)", "-benchmem"}
+		if duration := os.Getenv("GCO_GENERATED_BENCHTIME"); duration != "" {
+			args = append(args, "-benchtime="+duration)
+		}
+		args = append(args, "./gen/...")
 	} else if os.Getenv("GCO_TEST_GENERATED_RACE") == "1" {
 		// The outer test's -race flag does not reach this separate module.
 		args = append(args, "-race")

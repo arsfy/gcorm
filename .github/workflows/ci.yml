@@ -80,7 +80,17 @@ jobs:
       - name: Generated client runtime benchmark smoke check
         env:
           GCO_RUN_GENERATED_BENCH: "1"
-        run: go test -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClientBulkCreateAndRawRuntime$'
+          GCO_GENERATED_BENCHTIME: "1x"
+        run: |
+          set -o pipefail
+          go test -v -count=1 ./pkg/codegen/golang \
+            -run '^TestGeneratedClient(BulkCreateAndRawRuntime|ThroughputBenchmarks|Workload)$' | tee generated-bench.log
+          for bench in GeneratedFindManyEquals GeneratedJSONLists/Tags Optimized/Count40 Optimized/Exec4 Diag/LinkTyped; do
+            if ! grep -Eq "^[[:space:]]*Benchmark${bench}(-[0-9]+)?[[:space:]]" generated-bench.log; then
+              echo "Missing generated benchmark: $bench"
+              exit 1
+            fi
+          done
 
   integration-postgres:
     name: integration (postgresql 17)
@@ -137,7 +147,8 @@ jobs:
             TestPostgresProbesWithExistingTempTablesAndQuotedNames \
             TestPostgresMigrationMultiSchemaLifecycle TestPostgresMigrationFunctionDependencies \
             TestPostgresMigrationRefusesReboundTrigger \
-            TestIntrospectPostgresMultiSchemaRoundTrip TestGeneratedClientPostgresMultiSchema TestGeneratedClientWriteGuards; do
+            TestIntrospectPostgresMultiSchemaRoundTrip TestGeneratedClientPostgresMultiSchema \
+            TestGeneratedClientPostgresRuntime TestGeneratedClientWriteGuards; do
             if ! grep -q "^--- PASS: $test (" pg-integration.log; then
               echo "Missing PostgreSQL test result for $test"
               exit 1
@@ -184,7 +195,7 @@ jobs:
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushMySQL'
             go test -race -v -count=1 ./pkg/tooling/dbpush -run '^TestPushTriggerLifecycle$/^mysql$'
             go test -race -v -count=1 ./pkg/tooling/migrate -run '^TestMySQLMigrate'
-            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClient(MySQLRuntime|WriteGuards)$'
+            go test -race -v -count=1 ./pkg/codegen/golang -run '^TestGeneratedClient(MySQLRuntime|TemplateFallbackMySQL|WriteGuards)$'
           } | tee mysql-integration.log
           if grep -E '^--- SKIP:|^\s+--- SKIP:' mysql-integration.log; then
             echo "Unexpected skipped MySQL integration test!"

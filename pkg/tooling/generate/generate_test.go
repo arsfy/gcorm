@@ -155,6 +155,9 @@ func TestRunGenerateFromSchemaFiles(t *testing.T) {
 		t.Fatalf("read guide doc: %v", err)
 	}
 	guideText := string(guideDoc)
+	if !strings.Contains(guideText, "ScanGroupCounts") || !strings.Contains(guideText, "UpsertOneExec") {
+		t.Fatal("guide missing group counts or execution-only upserts")
+	}
 	if !strings.Contains(guideText, "# Guide for Generated GCO Client") {
 		t.Fatalf("guide doc missing title: %s", guideText)
 	}
@@ -467,6 +470,9 @@ func TestRunSwitchClientProfile(t *testing.T) {
 		return collectFiles(t, filepath.Join(dir, "testout"))
 	}
 	files := run()
+	if strings.Contains(files["GUIDE.md"], "ScanGroupCounts") || strings.Contains(files["GUIDE.md"], "UpsertOneExec") {
+		t.Fatal("guide advertises omitted groupBy or upsert features")
+	}
 	actions := filepath.Join("client", "user_actions.go")
 	if !strings.Contains(files[actions], "func (a UserActions) Count(") || strings.Contains(files[actions], "BulkCreate(") {
 		t.Fatal("unexpected core action set")

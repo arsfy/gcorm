@@ -271,6 +271,10 @@ member, err := c.Member.UpsertOne(ctx,
 - `where` must be an equality (or `AND` of equalities) on a global unique key
   (`@id`, `@unique`, or unconditional `@@unique`). An empty `update` slice
   returns the existing row unchanged.
+- `UpsertOneExec` takes the same arguments as `UpsertOne` and returns the
+  affected row count (`int64, error`) without reading back the model.
+- On PostgreSQL and SQLite, use `f.Value.SetExcluded()` in the update list
+  of `UpsertOne` or `UpsertOneExec` to reuse the proposed column value.
 - **MySQL notes:** requires transactional tables, the same non-null key in
   `where` and `create`, and no change to that key in `update` (locks via
   `SELECT ... FOR UPDATE` so conflicts on another unique key never redirect the
@@ -353,6 +357,10 @@ groups, err := c.Post.GroupByWhere(ctx,
 
 `Aggregate` and `GroupBy` omit the `where` slice. `AVG`/`SUM` return `*float64`;
 `MIN`/`MAX` retain the driver's column value type (`[]byte` converts to `string`).
+
+`ScanGroupCounts(ctx, fields, wheres, dest, visit)` scans each group key into
+the corresponding pointers in `dest`, then calls `visit(count)` with the
+group's `COUNT(*)`. Returning an error from `visit` stops iteration.
 
 ## Raw SQL
 

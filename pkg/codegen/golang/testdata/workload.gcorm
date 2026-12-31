@@ -1,0 +1,58 @@
+datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "gco-go"
+  output = "./gen"
+  package = "gen"
+}
+
+enum TagType {
+  AUTHOR @map("author")
+  PTAG @map("ptag")
+}
+
+model Active {
+  date DateTime @id @db.Date
+  dau  Int @default(0)
+  wau  Int @default(0)
+  mau  Int @default(0)
+
+  @@map("active")
+}
+
+model Tag {
+  id BigInt @id @default(autoincrement())
+  type TagType
+  name String
+  nameZhcn String @default("") @map("name_zhcn")
+  count Int @default(0)
+
+  @@index([nameZhcn], name: "idx_tag_name_zhcn", where: "name_zhcn <> ''")
+  @@map("tag")
+}
+
+model BookTag {
+  bid BigInt
+  tagId BigInt @map("tag_id")
+
+  @@id([bid, tagId])
+  @@map("book_tag")
+}
+
+model CommunityReply {
+  rid BigInt @id @default(autoincrement())
+  cid BigInt
+
+  @@index([cid, rid])
+  @@map("community_reply")
+}
+
+model UserExpPending {
+  id BigInt @id @default(autoincrement())
+  processed Boolean @default(false)
+
+  @@map("user_exp_pending")
+}

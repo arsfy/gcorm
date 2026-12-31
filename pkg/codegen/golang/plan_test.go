@@ -93,20 +93,22 @@ func TestGenerationPlan(t *testing.T) {
 			}
 			if p := tc.features; p != nil {
 				for text, want := range map[string]bool{
-					"func (a UserActions) Count(":          true,
-					"func (a UserActions) AggregateWhere(": p.Aggregate,
-					"func (a UserActions) GroupByWhere(":   p.GroupBy,
-					"type UserAggregateOption struct":      p.Aggregate || p.GroupBy,
-					"func (a UserActions) BulkCreate(":     p.Bulk,
-					"func (a UserActions) UpsertOneIf(":    p.Upsert,
-					"func (userIdField) SetExcluded(":      p.Upsert,
-					"func (c *Client) mysqlUpsert(":        p.Upsert,
-					"func (b UserQueryBuilder) ForUpdate(": p.Locking,
-					"func (b PostQueryBuilder) Include(":   p.Relations,
-					"func (c *Client) RawScan(":            p.Raw,
-					"func scanRowsToMaps(":                 p.Bulk || p.Raw,
-					"type listScanner struct":              p.Raw,
-					"func bulkKeyTime(":                    false,
+					"func (a UserActions) Count(":           true,
+					"func (a UserActions) AggregateWhere(":  p.Aggregate,
+					"func (a UserActions) ScanGroupCounts(": p.GroupBy,
+					"func (a UserActions) UpsertOneExec(":   p.Upsert,
+					"func (a UserActions) GroupByWhere(":    p.GroupBy,
+					"type UserAggregateOption struct":       p.Aggregate || p.GroupBy,
+					"func (a UserActions) BulkCreate(":      p.Bulk,
+					"func (a UserActions) UpsertOneIf(":     p.Upsert,
+					"func (userIdField) SetExcluded(":       p.Upsert,
+					"func (c *Client) mysqlUpsert(":         p.Upsert,
+					"func (b UserQueryBuilder) ForUpdate(":  p.Locking,
+					"func (b PostQueryBuilder) Include(":    p.Relations,
+					"func (c *Client) RawScan(":             p.Raw,
+					"func scanRowsToMaps(":                  p.Bulk || p.Raw,
+					"type listScanner struct":               p.Raw,
+					"func bulkKeyTime(":                     false,
 				} {
 					if strings.Contains(src.String(), text) != want {
 						t.Errorf("presence of %q should be %v", text, want)

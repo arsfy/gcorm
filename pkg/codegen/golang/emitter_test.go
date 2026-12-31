@@ -327,11 +327,17 @@ model Post {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command("go", "test", "-race", "-v", "./gen/client", "-run", "TestE2E")
+	cmd := exec.Command("go", "test", "-race", "-v", "./gen/client", "-run", "^(TestE2E|TestConditionalDefaults$)")
 	cmd.Dir = dir
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("generated SQLite E2E tests failed: %v\n%s", err, output)
+	}
+	for _, name := range []string{"TestConditionalDefaults", "TestE2ECountsAndExec"} {
+		if !bytes.Contains(output, []byte("--- PASS: "+name+" (")) {
+			t.Fatalf("missing SQLite result for %s\n%s", name, output)
+		}
+		t.Logf("SQLite passed %s", name)
 	}
 }
 
@@ -426,6 +432,58 @@ func TestConditionalDefaults(t *testing.T) {
 		[]query.UserSetClause{f.Score.SetExcluded()}, f.Score.LtExcluded())
 	if err != nil || ok || row != nil {
 		t.Fatal(row, ok, err)
+	}
+}
+
+func TestE2ECountsAndExec(t *testing.T) {
+	c := openTestSQLiteClient(t)
+	ctx, f := t.Context(), query.User
+	create := []query.UserSetClause{f.Email.Set("one@example.test"), f.Score.Set(5)}
+	key := f.Email.Equals("one@example.test")
+	bad := client.New(c.DB(), client.WithDialect("unsupported"))
+	if n, err := bad.User.UpsertOneExec(ctx, key, create, nil); n != 0 || err == nil {
+		t.Fatal("unknown dialect accepted", n, err)
+	}
+	for _, want := range []int64{1, 0} {
+		if n, err := c.User.UpsertOneExec(ctx, key, create, nil); err != nil || n != want {
+			t.Fatal(n, err)
+		}
+	}
+	create[1] = f.Score.Set(7)
+	update := []query.UserSetClause{f.Score.SetExcluded()}
+	if n, err := c.User.UpsertOneExec(ctx, key, create, update); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	row, err := c.User.FindUnique(ctx, key)
+	if err != nil || row == nil || row.Score != 7 || row.UpdatedAt.IsZero() || row.Id == "" {
+		t.Fatal(row, err)
+	}
+	create[1] = f.Score.Set(8)
+	if row, err = c.User.UpsertOne(ctx, key, create, update); err != nil || row == nil || row.Score != 8 {
+		t.Fatal(row, err)
+	}
+	if _, err = c.User.CreateOne(ctx, f.Email.Set("two@example.test"), f.Name.Set("Sam")); err != nil {
+		t.Fatal(err)
+	}
+	var name sql.NullString
+	var score int
+	fields := []string{"name", "score"}
+	dest := []any{&name, &score, "untouched"}
+	seen := map[sql.NullString]int{}
+	err = c.User.ScanGroupCounts(ctx, fields, []query.UserWhereClause{f.Score.Gte(0)}, dest[:2], func(n int64) error {
+		if n != 1 { return fmt.Errorf("count = %d", n) }
+		seen[name] = score
+		return nil
+	})
+	if err != nil || len(seen) != 2 || seen[sql.NullString{}] != 8 || dest[2] != "untouched" {
+		t.Fatal(seen, dest, err)
+	}
+	groups, err := c.User.GroupBy(ctx, fields)
+	if err != nil || len(groups) != 2 { t.Fatal(groups, err) }
+	groups[0].Avg["test"], groups[0].Sum["test"] = nil, nil
+	groups[0].Min["test"], groups[0].Max["test"] = 1, 1
+	if len(groups[1].Avg)+len(groups[1].Sum)+len(groups[1].Min)+len(groups[1].Max) != 0 {
+		t.Fatal("shared aggregate maps")
 	}
 }
 

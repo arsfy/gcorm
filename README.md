@@ -142,11 +142,11 @@ generator client {
 | `crud` *(required in an explicit list)* | Typed queries, single- and multi-row updates/deletes, `Create`, `Count`, and transactions |
 | `bulk` | `BulkCreate` and `CreateMany` |
 | `relations` | `Fetch` and `Include` |
-| `upsert` | `UpsertOne`, `UpsertOneIf`, and excluded-column helpers |
+| `upsert` | `UpsertOne`, `UpsertOneExec`, `UpsertOneIf`, and excluded-column helpers |
 | `locking` | `ForUpdate`, `NoWait`, and `SkipLocked` |
 | `raw` | `Raw`, `RawScan`, `RawRows`, and `RawExec` |
 | `aggregate` | `Aggregate` and `AggregateWhere` |
-| `groupBy` | `GroupBy` and `GroupByWhere` (including aggregate options) |
+| `groupBy` | `GroupBy` and `GroupByWhere` (including aggregate options), plus `ScanGroupCounts` |
 
 - **`features`:** an explicit list omits unlisted operations (use
   `features = ["crud"]` for a minimal client). Feature selection applies at

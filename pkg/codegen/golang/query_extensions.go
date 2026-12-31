@@ -181,9 +181,19 @@ func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, a
 `
 
 const upsertExtensions = `
+// MySQL handles the write in mysqlUpsert under a locking read.
+func (c *Client) execUpsert(ctx context.Context, op, statement string, args []any, affected *int64) error {
+	if c.dialect != "postgresql" && c.dialect != "sqlite" {
+		return fmt.Errorf("%s unsupported on %s", op, c.dialect)
+	}
+	var err error
+	*affected, err = c.execRowsAffected(ctx, op, statement, args)
+	return err
+}
+
 func appendExcluded(b *strings.Builder, c *Client, col query.ExcludedColumn, allowed bool, quote func(*Client, string) (string, error)) error {
-	if !allowed {
-		return fmt.Errorf("SetExcluded requires PostgreSQL or SQLite UpsertOneIf")
+	if !allowed || (c.dialect != "postgresql" && c.dialect != "sqlite") {
+		return fmt.Errorf("SetExcluded requires a PostgreSQL or SQLite upsert update")
 	}
 	field, err := quote(c, string(col))
 	if err != nil {

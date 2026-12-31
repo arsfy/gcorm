@@ -502,7 +502,7 @@ func (c *Client) DB() *sql.DB {
 
 {{- if .Models}}
 
-` + arrayFormatHelpers + observerHelpers + mysqlUpsertHelpers + queryExtensions + orderingHelpers + `
+` + arrayFormatHelpers + observerHelpers + mysqlUpsertHelpers + queryExtensions + groupCountHelpers + executionHelpers + orderingHelpers + `
 {{.RelationRuntime}}
 func writePair(b *strings.Builder, x, y string) { b.WriteString(x); b.WriteString(y) }
 func driverArg(v any) any { return v }
@@ -1589,12 +1589,11 @@ func build{{$model.Name}}Set(c *Client, sets []query.{{$model.Name}}SetClause, a
 	args := make([]any, 0, len(sets))
 	for i, s := range sets {
 		if col, ok := s.Value.(query.ExcludedColumn); ok {
-			if !allowExcluded || s.Field != "" {
-				return "", nil, fmt.Errorf("SetExcluded requires PostgreSQL or SQLite UpsertOneIf")
+			var b strings.Builder
+			if err := appendExcluded(&b, c, col, allowExcluded && s.Field == "", quote{{$model.Name}}WritableField); err != nil {
+				return "", nil, err
 			}
-			field, err := quote{{$model.Name}}WritableField(c, string(col))
-			if err != nil { return "", nil, err }
-			parts[i] = field + " = EXCLUDED." + field
+			parts[i] = b.String()
 			continue
 		}
 		field, err := quote{{$model.Name}}WritableField(c, s.Field)
@@ -2113,6 +2112,9 @@ func (a {{$model.Name}}Actions) CreateOne(ctx context.Context, sets ...query.{{$
 	vals := make([]any, len(sets))
 	phs := make([]string, len(sets))
 	for i, s := range sets {
+		if _, excluded := s.Value.(query.ExcludedColumn); excluded {
+			return nil, fmt.Errorf("SetExcluded cannot be used in INSERT")
+		}
 		field, err := quote{{$model.Name}}WritableField(a.client, s.Field)
 		if err != nil { return nil, fmt.Errorf("{{$model.Name}}.CreateOne: %w", err) }
 		cols[i] = field
@@ -2232,16 +2234,25 @@ func (a {{$model.Name}}Actions) UpdateMany(ctx context.Context, wheres []query.{
 // equality, or an AND of equalities, over a unique key; it is the conflict
 // target. With no update fields an existing row is left unchanged and returned.
 func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$model.Name}}WhereClause, create []query.{{$model.Name}}SetClause, update []query.{{$model.Name}}SetClause) (*model.{{$model.Name}}, error) {
-	return a.upsertOne(ctx, where, create, update, nil)
+	return a.upsertOne(ctx, where, create, update, nil, nil)
+}
+
+// UpsertOneExec returns affected rows without reading back the model.
+func (a {{$model.Name}}Actions) UpsertOneExec(ctx context.Context, where query.{{$model.Name}}WhereClause, create, update []query.{{$model.Name}}SetClause) (int64, error) {
+	var n int64
+	if _, err := a.upsertOne(ctx, where, create, update, nil, &n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // UpsertOneIf inserts or conditionally updates. A skipped write returns nil, false, nil.
 func (a {{$model.Name}}Actions) UpsertOneIf(ctx context.Context, where query.{{$model.Name}}WhereClause, create, update []query.{{$model.Name}}SetClause, condition query.{{$model.Name}}WhereClause) (*model.{{$model.Name}}, bool, error) {
-	item, err := a.upsertOne(ctx, where, create, update, &condition)
+	item, err := a.upsertOne(ctx, where, create, update, &condition, nil)
 	return item, item != nil && err == nil, err
 }
 
-func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$model.Name}}WhereClause, create, update []query.{{$model.Name}}SetClause, condition *query.{{$model.Name}}WhereClause) (*model.{{$model.Name}}, error) {
+func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$model.Name}}WhereClause, create, update []query.{{$model.Name}}SetClause, condition *query.{{$model.Name}}WhereClause, affected *int64) (*model.{{$model.Name}}, error) {
 	if len(create) == 0 {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: no create fields provided")
 	}
@@ -2256,6 +2267,9 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 	phs := make([]string, len(create))
 	args := make([]any, 0, len(create)+len(update))
 	for i, s := range create {
+		if _, excluded := s.Value.(query.ExcludedColumn); excluded {
+			return nil, fmt.Errorf("SetExcluded cannot be used in INSERT")
+		}
 		field, err := quote{{$model.Name}}WritableField(a.client, s.Field)
 		if err != nil { return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err) }
 		cols[i] = field
@@ -2264,11 +2278,15 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 		args = append(args, encode{{$model.Name}}Value(a.client, s.Field, s.Value))
 	}
 	q := "INSERT INTO " + quoted{{$model.Name}}Table(a.client)
+{{- if eq (tableName $model) "excluded"}}
+	if a.client.dialect == "postgresql" || (condition != nil && a.client.dialect != "mysql") {
+{{- else}}
 	if condition != nil && a.client.dialect != "mysql" {
+{{- end}}
 		q += " AS gco_target"
 	}
 	q += " (" + strings.Join(cols, ", ") + ") VALUES (" + strings.Join(phs, ", ") + ")"
-	updateSQL, updateArgs, err := build{{$model.Name}}Set(a.client, update, &argIdx, condition != nil && a.client.dialect != "mysql")
+	updateSQL, updateArgs, err := build{{$model.Name}}Set(a.client, update, &argIdx, true)
 	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 	}
@@ -2289,11 +2307,11 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 		predicate, keyArgs, err := build{{$model.Name}}Where(a.client, []query.{{$model.Name}}WhereClause{where}, &argIdx)
 		if err != nil { return nil, err }
 		var item model.{{$model.Name}}
-		applied, err := a.client.mysqlUpsert(ctx, quoted{{$model.Name}}Table(a.client), quoted{{$model.Name}}Columns(a.client), q, updateSQL, predicate, args, updateArgs, keyArgs, guard, guardArgs, scan{{$model.Name}}Dest(a.client, &item)...)
+		applied, err := a.client.mysqlUpsert(ctx, quoted{{$model.Name}}Table(a.client), quoted{{$model.Name}}Columns(a.client), q, updateSQL, predicate, args, updateArgs, keyArgs, guard, guardArgs, affected, scan{{$model.Name}}Dest(a.client, &item)...)
 		if err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 		}
-		if !applied { return nil, nil }
+		if !applied || affected != nil { return nil, nil }
 		return &item, nil
 	}
 	if condition != nil {
@@ -2312,6 +2330,9 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 		}
 	} else {
 		q += " NOTHING"
+	}
+	if affected != nil {
+		return nil, a.client.execUpsert(ctx, "{{$model.Name}}.UpsertOneExec", q, args, affected)
 	}
 	if a.client.dialect == "postgresql" || a.client.dialect == "sqlite" {
 		q += " RETURNING " + quoted{{$model.Name}}Columns(a.client)
@@ -2449,6 +2470,11 @@ func (a {{$model.Name}}Actions) AggregateWhere(ctx context.Context, wheres []que
 		storeAggregate(fns[i], opt.Field, scanDest[i+1], result.Avg, result.Sum, result.Min, result.Max)
 	}
 	return result, nil
+}
+
+// ScanGroupCounts scans each group into dest before calling visit with COUNT(*).
+func (a {{$model.Name}}Actions) ScanGroupCounts(ctx context.Context, fields []string, wheres []query.{{$model.Name}}WhereClause, dest []any, visit func(int64) error) error {
+	return scanGroupCounts(ctx, a.client, quoted{{$model.Name}}Table(a.client), fields, wheres, dest, visit, quote{{$model.Name}}Field, encode{{$model.Name}}Value)
 }
 
 // GroupBy performs a GROUP BY query over all {{$model.Name}} records.

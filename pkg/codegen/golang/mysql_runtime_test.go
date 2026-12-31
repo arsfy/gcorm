@@ -204,6 +204,38 @@ func openTestMySQLClient(t *testing.T, opts ...client.Option) *client.Client {
 	return client.New(db, append([]client.Option{client.WithDialect("mysql")}, opts...)...)
 }
 
+func TestMySQLGeneratedClientExecRowsAffected(t *testing.T) {
+	for _, found := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clientFoundRows=%t", found), func(t *testing.T) {
+			cfg, err := mysql.ParseDSN(os.Getenv("GCO_TEST_MYSQL_DSN"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ClientFoundRows = found
+			t.Setenv("GCO_TEST_MYSQL_DSN", cfg.FormatDSN())
+			c := openTestMySQLClient(t)
+			f := query.User
+			key := f.Email.Equals("exec@example.test")
+			stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			create := []query.UserSetClause{f.Email.Set("exec@example.test"), f.Score.Set(5), f.UpdatedAt.Set(stamp)}
+			update := []query.UserSetClause{f.Score.Set(5), f.UpdatedAt.Set(stamp)}
+			var same int64
+			if found {
+				same = 1
+			}
+			for _, want := range []int64{1, same} {
+				n, err := c.User.UpsertOneExec(t.Context(), key, create, update)
+				if err != nil || n != want {
+					t.Fatalf("affected=%d, want %d, err=%v", n, want, err)
+				}
+			}
+			if n, err := c.User.UpsertOneExec(t.Context(), key, create, nil); err != nil || n != 0 {
+				t.Fatal(n, err)
+			}
+		})
+	}
+}
+
 func TestMySQLGeneratedClient(t *testing.T) {
 	ctx := context.Background()
 	var seenMySQLErr uint16

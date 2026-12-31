@@ -64,7 +64,7 @@ var mysqlReadCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 
 // MySQL's ON DUPLICATE KEY UPDATE can select a different unique key. Lock
 // the requested row and read the result in the same transaction instead.
-func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, dest ...any) (bool, error) {
+func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, affected *int64, dest ...any) (bool, error) {
 	var skipped bool
 	var conflict error
 	where := " WHERE " + predicate + " LIMIT 1"
@@ -78,7 +78,7 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 		guardExecArgs = make([]any, len(guardArgs)+len(keyArgs))
 		copy(guardExecArgs, guardArgs)
 		copy(guardExecArgs[len(guardArgs):], keyArgs)
-	} else if update != "" {
+	} else if update != "" || affected != nil {
 		lockQ = "SELECT 1" + fromWhere + " FOR UPDATE"
 	}
 	// A no-op UPDATE can leave the caller's snapshot stale.
@@ -101,6 +101,7 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 			}
 			return s
 		}
+		var result sql.Result
 		var err error
 		if guard != "" {
 			var allowed bool
@@ -109,7 +110,7 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 				skipped = true
 				return nil
 			}
-		} else if update != "" {
+		} else if update != "" || affected != nil {
 			var one int
 			err = exec.QueryRowContext(ctx, observe(lockQ), keyArgs...).Scan(&one)
 		} else {
@@ -120,7 +121,7 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 			if conflict != nil {
 				return c.dbError(conflict)
 			}
-			if _, err := exec.ExecContext(ctx, observe(insert), createArgs...); err != nil {
+			if result, err = exec.ExecContext(ctx, observe(insert), createArgs...); err != nil {
 				if c.tx == nil && mysqlInsertConflict(err) {
 					conflict = err
 					return err
@@ -132,9 +133,13 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 		case update == "":
 			return nil
 		default:
-			if _, err := exec.ExecContext(ctx, observe(updateQ), updateExecArgs...); err != nil {
+			if result, err = exec.ExecContext(ctx, observe(updateQ), updateExecArgs...); err != nil {
 				return c.dbError(err)
 			}
+		}
+		if affected != nil {
+			*affected, err = result.RowsAffected()
+			return c.dbError(err)
 		}
 		return c.dbError(exec.QueryRowContext(ctx, observe(readQ), keyArgs...).Scan(dest...))
 	}

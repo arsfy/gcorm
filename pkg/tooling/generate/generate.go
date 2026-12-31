@@ -373,6 +373,14 @@ func buildGuideDoc(schema *ir.Schema, version string) string {
 		b.WriteString("- `DoReturningValues(ctx)` returns selected `RETURNING` columns as row maps.\n")
 		b.WriteString("- `CreateMany(ctx, data)` delegates to `BulkCreate(data).Do(ctx)`.\n\n")
 	}
+	if features == nil || features.Upsert {
+		b.WriteString("## Upsert\n\n")
+		b.WriteString("Use `UpsertOne` for a model, `UpsertOneIf` for a conditional write, or `UpsertOneExec` for affected rows without model readback. PostgreSQL and SQLite support `SetExcluded()` in conflict updates. MySQL retains its locking lookup.\n\n")
+	}
+	if features == nil || features.GroupBy {
+		b.WriteString("## Group counts\n\n")
+		b.WriteString("Use `ScanGroupCounts(ctx, fields, wheres, dest, visit)` to scan group keys into matching pointers before each `visit(count)`. Discard partial results on error. Use `GroupByWhere` for aggregate maps.\n\n")
+	}
 	if features == nil || features.Raw {
 		b.WriteString("## Raw SQL\n\n")
 		b.WriteString("Use raw SQL for CTEs, complex joins, or dialect-specific statements:\n\n")

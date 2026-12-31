@@ -2,7 +2,7 @@
 
 Generated clients execute parameterized SQL and scan rows into typed structs
 with **no reflection** on normal CRUD paths. On an Apple M1 Pro with local
-databases, primary-key reads take **~629 ns** of client overhead, and mixed
+databases, primary-key reads take **~651 ns** of client overhead, and mixed
 8-worker workloads sustain **~9.8k–39.1k ops/s** depending on the engine.
 
 [Database Workloads](#database-workloads) · [Client Overhead](#client-overhead) · [Tuning & Fast Paths](#tuning--fast-paths) · [Running Benchmarks](#running-benchmarks) · [Tooling Benchmarks](#tooling-benchmarks) · [Methodology](#methodology--raw-data)
@@ -33,14 +33,14 @@ overhead without server or network latency:
 
 | Operation | Dialect | Time/op | B/op | Allocs/op |
 | --- | --- | ---: | ---: | ---: |
-| `FindUnique` (PK) | PostgreSQL | 629 ns | 712 | 13 |
-| `CreateOne` | PostgreSQL | 1.23 µs | 1,608 | 24 |
-| `UpdateOne` (PK) | PostgreSQL | 934 ns | 1,264 | 18 |
+| `FindUnique` (PK) | PostgreSQL | 651 ns | 712 | 13 |
+| `CreateOne` | PostgreSQL | 1.27 µs | 1,608 | 24 |
+| `UpdateOne` (PK) | PostgreSQL | 947 ns | 1,264 | 18 |
 | `UpsertOne` | PostgreSQL | 1.23 µs | 1,800 | 23 |
-| `FindMany` (100 rows) | PostgreSQL | 21.2 µs | 19,680 | 215 |
+| `FindMany` (100 rows) | PostgreSQL | 21.5 µs | 19,680 | 215 |
 | `FindMany` (100 rows) | MySQL | 22.5 µs | 22,080 | 315 |
-| `Raw[T]` (100 rows) | PostgreSQL | 17.5 µs | 33,248 | 17 |
-| `BulkCreate` (1,000 rows) | PostgreSQL | 122 µs | 316,660 | 2,756 |
+| `Raw[T]` (100 rows) | PostgreSQL | 18.2 µs | 33,248 | 17 |
+| `BulkCreate` (1,000 rows) | PostgreSQL | 113 µs | 302,290 | 2,754 |
 
 For the full suite—including MySQL text timestamps, `IN` lists, `GroupBy`,
 [raw scanning](ORM-Benchmarks.md#raw-projections),
@@ -137,7 +137,7 @@ that runs separately from application queries.
 | Workload | Time/op | B/op | Allocs/op |
 | --- | ---: | ---: | ---: |
 | Compile 4-model schema (`full_schema.gcorm`) | ~40 µs | ~42 KB | ~240 |
-| Generate Go client (4-model schema) | ~135 µs | ~322 KB | ~768 |
+| Generate Go client (4-model schema) | ~225 µs | ~360 KB | ~1,223 |
 | Compile wide indexed model (100 cols, 40 unique indexes) | ~148 µs | ~237 KB | ~1,035 |
 
 ### Multi-schema benchmarks
@@ -174,9 +174,9 @@ large index builds or SQLite rebuilds on a production-sized restore.
   Remote latency, larger working sets, and shared-key contention will produce
   different results.
 - **Display rounding:** Tables round timings and KiB values for readability.
-  Exact per-run observations are recorded in
+  See database runs in
   [databases.csv](https://github.com/arsfy/gcorm/blob/main/wiki/benchmarks/databases.csv)
-  and
+  and client medians in
   [orm.csv](https://github.com/arsfy/gcorm/blob/main/wiki/benchmarks/orm.csv).
 - **Concurrency notes:** Row-claim (`FOR UPDATE SKIP LOCKED`) and `UpsertOneIf`
   observations were originally exercised with `-race` enabled, so those

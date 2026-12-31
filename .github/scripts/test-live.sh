@@ -13,6 +13,7 @@ required=(
   TestCanceledSavepoint TestFailedBatchSavepoint TestLostSavepoint
   TestBuilderConditional TestBuilderExcluded TestBuilderVersionRace
   TestBuilderRawScan TestBuilderLocks TestBuilderAggregateProjection
+  TestBuilderExecAndCounts TestBuilderExecContendedKey
 )
 
 case "$dialect" in

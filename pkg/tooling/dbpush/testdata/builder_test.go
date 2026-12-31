@@ -531,3 +531,102 @@ func TestBuilderAggregateProjection(t *testing.T) {
 		t.Fatal(empty, err)
 	}
 }
+
+func TestBuilderExecAndCounts(t *testing.T) {
+	db, c := openLedger(t)
+	ctx := t.Context()
+	f := query.Ledger0
+	key := f.Id.Equals(1)
+	mysql := os.Getenv("LEDGER_DRIVER") == "mysql"
+	var statements []string
+	observed := client.New(db, client.WithSQLObserver(func(_ context.Context, sql string) { statements = append(statements, sql) }))
+	for i, amount := range []int{10, 20, 30} {
+		statements = nil
+		update := []query.Ledger0SetClause{f.Amount.Set(amount)}
+		if !mysql {
+			update[0] = f.Amount.SetExcluded()
+		}
+		if i == 2 {
+			update = nil
+		}
+		n, err := observed.Ledger0.UpsertOneExec(ctx, key, sampleRow(1, amount, "one"), update)
+		if err != nil || n != []int64{1, 1, 0}[i] {
+			t.Fatal(n, err)
+		}
+		if mysql {
+			want := 2
+			if i == 2 {
+				want = 1
+			}
+			if len(statements) != want || !strings.HasPrefix(statements[0], "SELECT 1 ") || !strings.HasSuffix(statements[0], " FOR UPDATE") {
+				t.Fatal(statements)
+			}
+		} else if len(statements) != 1 || !strings.HasPrefix(statements[0], "INSERT ") || strings.Contains(statements[0], "RETURNING") {
+			t.Fatal(statements)
+		}
+	}
+	if n, err := c.Ledger0.UpsertOneExec(ctx, f.Id.Equals(2), sampleRow(2, 99, "one"), []query.Ledger0SetClause{f.Amount.Set(99)}); err == nil || n != 0 {
+		t.Fatal("wrong unique key", n, err)
+	}
+	abort := errors.New("rollback")
+	err := c.Tx(ctx, func(tx *client.Client) error {
+		n, err := tx.Ledger0.UpsertOneExec(ctx, key, sampleRow(1, 88, "one"), []query.Ledger0SetClause{f.Amount.Set(88)})
+		if err != nil || n != 1 {
+			return fmt.Errorf("update in transaction: %d, %v", n, err)
+		}
+		return abort
+	})
+	if !errors.Is(err, abort) {
+		t.Fatal(err)
+	}
+	row, err := c.Ledger0.FindUnique(ctx, key)
+	if err != nil || row == nil || row.Amount != 20 {
+		t.Fatal(row, err)
+	}
+	if !mysql {
+		row, err = c.Ledger0.UpsertOne(ctx, key, sampleRow(1, 21, "one"), []query.Ledger0SetClause{f.Amount.SetExcluded()})
+		if err != nil || row == nil || row.Amount != 21 {
+			t.Fatal(row, err)
+		}
+	}
+	if n, err := c.Ledger0.UpsertOneExec(ctx, f.Id.Equals(2), sampleRow(2, row.Amount, "two"), nil); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	var tenant, amount, visits int
+	err = c.Ledger0.ScanGroupCounts(ctx, []string{"tenant", "amount"}, []query.Ledger0WhereClause{f.Amount.Gt(0), f.Id.In(1, 2, 3)}, []any{&tenant, &amount}, func(n int64) error {
+		visits++
+		if tenant != 7 || amount != row.Amount || n != 2 {
+			return fmt.Errorf("bad count %d/%d: %d", tenant, amount, n)
+		}
+		return nil
+	})
+	if err != nil || visits != 1 {
+		t.Fatal(err, visits)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if n, err := c.Ledger0.UpsertOneExec(canceled, key, sampleRow(1, 0, "one"), nil); !errors.Is(err, context.Canceled) || n != 0 {
+		t.Fatal(n, err)
+	}
+}
+
+func TestBuilderExecContendedKey(t *testing.T) {
+	_, c := openLedger(t)
+	f := query.Ledger0
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Go(func() {
+			<-start
+			n, err := c.Ledger0.UpsertOneExec(t.Context(), f.Id.Equals(1), sampleRow(1, i, "same"), []query.Ledger0SetClause{f.Amount.Set(i)})
+			if err != nil || n != 1 {
+				t.Errorf("upsert %d affected %d: %v", i, n, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if n, err := c.Ledger0.Count(t.Context()); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}

@@ -19,8 +19,8 @@ import (
 // incremental budgets below also cover small schemas and wide models.
 func TestCodegenBloatThreshold(t *testing.T) {
 	const (
-		maxBytes        = 224000
-		regressionLimit = 110.0 // ceiling after real query execution codegen and PostgreSQL client fixes
+		maxBytes        = 234000
+		regressionLimit = 115.0 // includes streaming counts and execution-only upserts
 	)
 
 	schemaSource, err := os.ReadFile("../../../testdata/full_schema.gcorm")
@@ -131,7 +131,7 @@ func TestCodegenSizeBudgets(t *testing.T) {
 			t.Errorf("%s: %d bytes exceeds budget of %d", label, got, limit)
 		}
 	}
-	check("fixed", one-perModel, 50000)
+	check("fixed", one-perModel, 52000)
 	check("per model", perModel, 61000)
 	check("10 models", ten, 660000)
 	check("100 models", hundred, 6150000)

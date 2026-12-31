@@ -46,8 +46,13 @@ func TestGeneratedClientThroughputBenchmarks(t *testing.T) {
 	if os.Getenv("GCO_RUN_GENERATED_BENCH") != "1" {
 		t.Skip("set GCO_RUN_GENERATED_BENCH=1 to run generated client throughput benchmarks")
 	}
+	lists, err := os.ReadFile("testdata/json_lists_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
 	testGeneratedClientFiles(t, throughputBenchSchema(), map[string]string{
 		"throughput_bench_test.go": throughputBenchSource,
+		"json_lists_test.go":       string(lists),
 	})
 }
 

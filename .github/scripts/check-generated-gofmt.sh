@@ -8,7 +8,7 @@ go build -o "$tmp/gco" ./cmd/gco
 # The generator resolves imports relative to the output module.
 printf 'module example.com/gofmt\n' > "$tmp/go.mod"
 
-for schema in examples/*/schema.gcorm testdata/*.gcorm testdata/multischema/schema; do
+for schema in examples/*/schema.gcorm testdata/*.gcorm testdata/multischema/schema pkg/codegen/golang/testdata/workload.gcorm; do
   out="$tmp/generated/$schema"
   echo "Generating $schema"
   "$tmp/gco" generate --schema "$schema" --output "$out"
