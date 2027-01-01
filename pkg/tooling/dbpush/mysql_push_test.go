@@ -1,7 +1,9 @@
 package dbpush
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -52,6 +54,78 @@ func openTestMySQLPushDB(t testing.TB) (*sql.DB, string) {
 	}
 	t.Cleanup(func() { db.Close() })
 	return db, dsn
+}
+
+func mysqlPushConn(t *testing.T, db *sql.DB) *sql.Conn {
+	t.Helper()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func TestPushMySQLLockCleanup(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired} {
+		t.Run(ctx.Err().Error(), func(t *testing.T) {
+			db, _ := openTestMySQLPushDB(t)
+			conn, other := mysqlPushConn(t, db), mysqlPushConn(t, db)
+			if err := acquireMySQLPushLock(t.Context(), conn); err != nil {
+				t.Fatal(err)
+			}
+			if err := releaseMySQLPushLock(ctx, conn); err != nil {
+				t.Errorf("release after %v: %v", ctx.Err(), err)
+			}
+			if err := conn.PingContext(t.Context()); err != nil {
+				t.Errorf("discarded a healthy session: %v", err)
+			}
+			// MySQL permits recursive acquisition on the same session.
+			var got int
+			if err := other.QueryRowContext(t.Context(), "SELECT GET_LOCK('gco_dbpush', 0)").Scan(&got); err != nil || got != 1 {
+				t.Fatalf("second session GET_LOCK = %d, err = %v", got, err)
+			}
+			if err := releaseMySQLPushLock(t.Context(), other); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPushMySQLDiscardsUnconfirmedUnlock(t *testing.T) {
+	for _, name := range []string{"missing lock", "different owner", "no result"} {
+		t.Run(name, func(t *testing.T) {
+			db, _ := openTestMySQLPushDB(t)
+			ctx := t.Context()
+			conn := mysqlPushConn(t, db)
+			switch name {
+			case "different owner":
+				other := mysqlPushConn(t, db)
+				if err := acquireMySQLPushLock(ctx, other); err != nil {
+					t.Fatal(err)
+				}
+				defer releaseMySQLPushLock(ctx, other)
+			case "no result":
+				if err := acquireMySQLPushLock(ctx, conn); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.ExecContext(ctx, "SET SESSION sql_select_limit = 0"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := releaseMySQLPushLock(ctx, conn)
+			if err == nil || name == "no result" && !errors.Is(err, sql.ErrNoRows) {
+				t.Errorf("unexpected unlock result: %v", err)
+			}
+			if err := conn.PingContext(ctx); !errors.Is(err, sql.ErrConnDone) {
+				t.Fatalf("session not discarded: %v", err)
+			}
+		})
+	}
 }
 
 func TestPushMySQLIdempotentWithEnumAndEvolution(t *testing.T) {

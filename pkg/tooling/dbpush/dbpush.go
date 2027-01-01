@@ -3,6 +3,7 @@ package dbpush
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/arsfy/gcorm/internal/sqlitelex"
@@ -500,21 +502,16 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 	}
 	defer conn.Close()
 
-	locked := false
 	if !opts.DisableLock {
 		if err := acquireMySQLPushLock(ctx, conn); err != nil {
 			return nil, err
 		}
-		locked = true
-	}
-	defer func() {
-		if locked {
-			unlockErr := releaseMySQLPushLock(ctx, conn)
-			if unlockErr != nil {
+		defer func() {
+			if unlockErr := releaseMySQLPushLock(ctx, conn); unlockErr != nil {
 				err = errors.Join(err, unlockErr)
 			}
-		}
-	}()
+		}()
+	}
 
 	reviews := make(mysqlColumnReviews)
 	currentSchema, err := readMySQLSchema(ctx, conn, targetSchema, reviews)
@@ -1282,11 +1279,22 @@ func acquireMySQLPushLock(ctx context.Context, conn *sql.Conn) error {
 }
 
 func releaseMySQLPushLock(ctx context.Context, conn *sql.Conn) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
 	var released sql.NullInt64
-	if err := conn.QueryRowContext(ctx, `SELECT RELEASE_LOCK('gco_dbpush')`).Scan(&released); err != nil {
+	err := conn.QueryRowContext(cleanup, `SELECT RELEASE_LOCK('gco_dbpush')`).Scan(&released)
+	if err == nil && released.Valid && released.Int64 == 1 {
+		return nil
+	}
+
+	// Named locks belong to the session. Only return it to the pool after
+	// MySQL has confirmed the release.
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	if err != nil {
 		return fmt.Errorf("release db push lock: %w", err)
 	}
-	return nil
+	return fmt.Errorf("release db push lock: session did not own gco_dbpush")
 }
 
 func ensureSchemaPushesTable(ctx context.Context, runner sqlRunner, provider string) error {
