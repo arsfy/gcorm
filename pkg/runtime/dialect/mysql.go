@@ -125,42 +125,36 @@ func mysqlErrorFromDriver(err error) (uint16, string, bool) {
 	var code uint16
 	var msg string
 	found := walkErrorChain(err, func(e error) bool {
-		rv := reflect.ValueOf(e)
-		for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
-			if rv.IsNil() {
-				return false
-			}
-			rv = rv.Elem()
-		}
-		if !rv.IsValid() || rv.Kind() != reflect.Struct {
+		rv := reflect.Indirect(reflect.ValueOf(e))
+		if rv.Kind() != reflect.Struct {
 			return false
 		}
-		numField := rv.FieldByName("Number")
-		if !numField.IsValid() {
+
+		// Number and Message alone are common on application errors. Match
+		// the driver's declared fields, even when SQLState is all zeros.
+		number, ok := mysqlErrorField(rv, "Number", reflect.TypeFor[uint16]())
+		if !ok || number.Uint() == 0 {
 			return false
 		}
-		switch numField.Kind() {
-		case reflect.Uint16, reflect.Uint32, reflect.Uint, reflect.Uint64:
-			v := numField.Uint()
-			if v == 0 || v > 0xFFFF {
-				return false
-			}
-			code = uint16(v)
-		case reflect.Int, reflect.Int16, reflect.Int32, reflect.Int64:
-			v := numField.Int()
-			if v <= 0 || v > 0xFFFF {
-				return false
-			}
-			code = uint16(v)
-		default:
+		if _, ok := mysqlErrorField(rv, "SQLState", reflect.TypeFor[[5]byte]()); !ok {
 			return false
 		}
-		if msgField := rv.FieldByName("Message"); msgField.IsValid() && msgField.Kind() == reflect.String {
-			msg = msgField.String()
+		message, ok := mysqlErrorField(rv, "Message", reflect.TypeFor[string]())
+		if !ok {
+			return false
 		}
+		code, msg = uint16(number.Uint()), message.String()
 		return true
 	})
 	return code, msg, found
+}
+
+func mysqlErrorField(v reflect.Value, name string, typ reflect.Type) (reflect.Value, bool) {
+	f, ok := v.Type().FieldByName(name)
+	if !ok || !f.IsExported() || len(f.Index) != 1 || f.Type != typ {
+		return reflect.Value{}, false
+	}
+	return v.Field(f.Index[0]), true
 }
 
 func classifyMySQLCode(err error, code uint16, msg string) *runtime.DBError {
