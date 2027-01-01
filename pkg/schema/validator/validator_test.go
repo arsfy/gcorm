@@ -743,7 +743,10 @@ func TestIndexSQLBoundaries(t *testing.T) {
 		attr := ast.Attribute{Name: kind, IsModelLevel: true, Args: []ast.AttributeArg{
 			posArg(arrayLit(ident("email"))), namedArg("name", strLit(name)), namedArg(option, strLit(sql)),
 		}}
-		return Validate(&ast.Document{Models: []ast.ModelDecl{mkModel("User", []ast.FieldDecl{mkField("email", "String")}, attr)}})
+		return Validate(&ast.Document{
+			Datasources: []ast.DatasourceDecl{validDatasource()},
+			Models:      []ast.ModelDecl{mkModel("User", []ast.FieldDecl{mkField("email", "String")}, attr)},
+		})
 	}
 	for _, tc := range []struct{ kind, option string }{{"index", "where"}, {"index", "expression"}, {"unique", "expression"}} {
 		for _, expr := range []string{" ", "email\x00", "email -- x", "email /*x*/", "email;", "'open", "(email", "email)"} {

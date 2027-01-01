@@ -54,7 +54,6 @@ func TestCompileRejectsInvalidTrigger(t *testing.T) {
 		{"body type", `body: env("SQL")`, "body must be a non-empty SQL string"},
 		{"blank body", `body: " \n"`, "body must be a non-empty SQL string"},
 		{"blank name", `name: ""`, "valid, non-empty database identifier"},
-		{"long name", `name: "` + strings.Repeat("审", 22) + `"`, "valid, non-empty database identifier"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			src := "model Item {\n  id Int @id\n  @@trigger(" + tt.args + ")\n}"
@@ -71,19 +70,21 @@ func TestCompileRejectsInvalidTrigger(t *testing.T) {
 
 func TestTriggerNamesAcrossSchemaFiles(t *testing.T) {
 	const trigger = `@@trigger(name: "audit", timing: After, event: Insert, body: "SELECT 1;")`
-	for _, provider := range []string{"sqlite", "mysql", "postgresql"} {
+	for _, provider := range []string{"sqlite", "mysql", "postgresql", ""} {
 		t.Run(provider, func(t *testing.T) {
 			files := map[string][]byte{
-				"db.gcorm":    []byte("datasource db { provider = \"" + provider + "\" url = \"local\" }"),
 				"items.gcorm": []byte("model Item {\n id Int @id\n " + trigger + "\n}"),
 				"logs.gcorm":  []byte("model Log {\n id Int @id\n " + trigger + "\n}"),
+			}
+			if provider != "" {
+				files["db.gcorm"] = []byte("datasource db { provider = \"" + provider + "\" url = \"local\" }")
 			}
 			docs, err := parser.ParseMulti(files)
 			if err != nil {
 				t.Fatal(err)
 			}
 			result := Compile(docs)
-			if provider == "postgresql" {
+			if provider == "postgresql" || provider == "" {
 				if result.HasErrors() {
 					t.Fatal(result.Errors)
 				}

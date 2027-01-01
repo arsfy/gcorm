@@ -177,6 +177,30 @@ func TestPostgresQuestionOperatorAfterCommentOrStrings(t *testing.T) {
 	}
 }
 
+func TestGroupConditionPrefixes(t *testing.T) {
+	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
+		t.Run(dialect, func(t *testing.T) {
+			b := New(dialect).Select("id").From("items").WhereGroup(func(g *Builder) {
+				g.Or("a = ?", 1).Where("b = ?", 2).Where("c = ?", 3)
+				g.OrGroup(func(sub *Builder) {
+					sub.And("d = ?", 4).WhereIn("e", 5, 6)
+				})
+				g.WhereGroup(func(sub *Builder) {
+					sub.OrGroup(func(inner *Builder) { inner.AndNotIn("f", 7) }).Or("g = ?", 8)
+				})
+			}).And("h = ?", 9)
+			want := "SELECT id FROM items WHERE (a = ? AND b = ? AND c = ? OR (d = ? AND e IN (?, ?)) AND ((f NOT IN (?)) OR g = ?)) AND h = ?"
+			if dialect == "postgresql" {
+				want = "SELECT id FROM items WHERE (a = $1 AND b = $2 AND c = $3 OR (d = $4 AND e IN ($5, $6)) AND ((f NOT IN ($7)) OR g = $8)) AND h = $9"
+			}
+			q, args := b.Build()
+			if b.Err() != nil || q != want || !reflect.DeepEqual(args, []any{1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+				t.Fatalf("got %q, args %v, err %v, want %q", q, args, b.Err(), want)
+			}
+		})
+	}
+}
+
 func TestBuilderUpsertAndGroupEdgeCases(t *testing.T) {
 	// PostgreSQL OnConflictDoUpdate + >8 args spill across group and HAVING.
 	b := New("postgresql").

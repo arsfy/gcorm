@@ -10,7 +10,6 @@ import (
 )
 
 func (v *validator) validateTriggers(ds *ast.DocumentSet) {
-	provider := datasourceProvider(ds)
 	triggerFunctions := map[string]bool{}
 	for _, doc := range ds.Documents {
 		for _, d := range doc.Functions {
@@ -27,19 +26,19 @@ func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 	for _, doc := range ds.Documents {
 		for _, model := range doc.Models {
 			names := databaseNames
-			if provider == "postgresql" {
+			if v.provider == "" || v.provider == "postgresql" {
 				names = make(map[string]bool)
 			}
 			for _, attr := range model.Attributes {
 				if attr.Name != "trigger" {
 					continue
 				}
-				name := v.validateTrigger(attr, provider, model, triggerFunctions)
+				name := v.validateTrigger(attr, model, triggerFunctions)
 				if name == "" {
 					continue
 				}
 				key := name
-				if provider == "sqlite" {
+				if v.provider == "sqlite" {
 					key = strings.Map(func(r rune) rune {
 						if r >= 'A' && r <= 'Z' {
 							return r + ('a' - 'A')
@@ -56,7 +55,7 @@ func (v *validator) validateTriggers(ds *ast.DocumentSet) {
 	}
 }
 
-func (v *validator) validateTrigger(attr ast.Attribute, provider string, model ast.ModelDecl, triggerFunctions map[string]bool) string {
+func (v *validator) validateTrigger(attr ast.Attribute, model ast.ModelDecl, triggerFunctions map[string]bool) string {
 	seen := make(map[string]bool)
 	var name string
 	events := map[string]bool{}
@@ -71,7 +70,7 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 		switch arg.Name {
 		case "name":
 			literal, ok := arg.Value.(ast.StringLiteral)
-			if !ok || !validDatabaseName(literal.Value, provider) {
+			if !ok || !validDatabaseName(literal.Value, v.provider) {
 				v.addError(pos, "@@trigger name must be a valid, non-empty database identifier string")
 			} else {
 				name = literal.Value
@@ -89,7 +88,7 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 				events[strings.ToUpper(id.Name)] = true
 			}
 		case "events":
-			if provider != "postgresql" {
+			if v.provider != "" && v.provider != "postgresql" {
 				v.addError(pos, "@@trigger events is only supported by postgresql")
 			}
 			list, ok := arg.Value.(ast.ArrayLiteral)
@@ -110,7 +109,7 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 				events[key] = true
 			}
 		case "function":
-			if provider != "postgresql" {
+			if v.provider != "" && v.provider != "postgresql" {
 				v.addError(pos, "@@trigger function is only supported by postgresql")
 			}
 			id, ok := arg.Value.(ast.Identifier)
@@ -134,7 +133,7 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 			v.validateTriggerColumns(arg, model)
 		case "body":
 			literal, ok := arg.Value.(ast.StringLiteral)
-			if literal.Source != "" && provider != "postgresql" {
+			if literal.Source != "" && v.provider != "" && v.provider != "postgresql" {
 				v.addError(pos, "sqlFile is only supported by postgresql")
 			}
 			if !ok || strings.TrimSpace(literal.Value) == "" || strings.ContainsRune(literal.Value, 0) {
@@ -169,7 +168,7 @@ func (v *validator) validateTrigger(attr ast.Attribute, provider string, model a
 		if !events["UPDATE"] {
 			v.addError(columnsPos, "@@trigger columns requires event: Update")
 		}
-		if provider == "mysql" {
+		if v.provider == "mysql" {
 			v.addError(columnsPos, "@@trigger columns (UPDATE OF) is not supported by MySQL")
 		}
 	}
@@ -214,8 +213,10 @@ func validDatabaseName(name, provider string) bool {
 		return !strings.HasPrefix(strings.ToLower(name), "sqlite_")
 	case "mysql":
 		return utf8.RuneCountInString(name) <= 64 && !strings.ContainsFunc(name, func(r rune) bool { return r > '\uFFFF' })
-	default:
+	case "postgresql":
 		return len(name) <= 63
+	default:
+		return true
 	}
 }
 

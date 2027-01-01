@@ -1,6 +1,7 @@
 package validator
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/arsfy/gcorm/pkg/schema/parser"
@@ -17,6 +18,45 @@ func validateSource(t *testing.T, src string) *ValidationResult {
 
 func datasourceBlock(provider, extra string) string {
 	return "datasource db {\n  provider = \"" + provider + "\"\n  url = \"x\"\n" + extra + "}\n"
+}
+
+func TestProviderlessTriggersAndExpressionIndexes(t *testing.T) {
+	name := strings.Repeat("审", 22)
+	src := `model Entry {
+  id Int @id
+  @@trigger(name: "` + name + `", timing: After, events: [Insert, Update], body: "SELECT 1")
+  @@index([id], name: "` + name + `", expression: "abs(id)")
+}`
+	requireNoErrors(t, validateSource(t, src))
+	pg := validateSource(t, datasourceBlock("postgresql", "")+src)
+	requireErrors(t, pg, "at most 63 bytes")
+	requireErrors(t, pg, "@@trigger name must be a valid")
+	for _, provider := range []string{"mysql", "sqlite"} {
+		r := validateSource(t, datasourceBlock(provider, "")+src)
+		requireErrors(t, r, "events is only supported by postgresql")
+		requireErrors(t, r, "expressions are only supported by postgresql")
+	}
+	requireErrors(t, validateSource(t, strings.Replace(src, "Insert, Update", "Insert, Insert", 1)), "duplicate trigger event")
+}
+
+func TestNumericDefaultLiterals(t *testing.T) {
+	for _, typ := range []string{"Int", "SmallInt", "BigInt", "Float", "Decimal"} {
+		t.Run(typ, func(t *testing.T) {
+			src := `model Item {
+  id Int @id
+  count ` + typ + ` @default(1.5)
+  nums ` + typ + `[] @default([1, 2.0])
+}`
+			r := validateSource(t, src)
+			if typ == "Float" || typ == "Decimal" {
+				requireNoErrors(t, r)
+				return
+			}
+			requireErrors(t, r, typ+" field must be an integer")
+			requireErrors(t, r, typ+"[] field must be integers")
+			requireNoErrors(t, validateSource(t, strings.NewReplacer("1.5", "1", "2.0", "2").Replace(src)))
+		})
+	}
 }
 
 func TestValidateNativeTypePerProvider(t *testing.T) {

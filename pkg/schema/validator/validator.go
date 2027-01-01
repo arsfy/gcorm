@@ -675,9 +675,12 @@ func (v *validator) validateDefaultArg(arg ast.AttributeArg, f ast.FieldDecl) {
 				"@default value for String field must be a string or function call")
 		}
 	case "Int", "SmallInt", "BigInt", "Float", "Decimal":
-		if _, ok := arg.Value.(ast.NumberLiteral); !ok {
+		if n, ok := arg.Value.(ast.NumberLiteral); !ok {
 			v.addError(arg.Span.Start, fmt.Sprintf(
 				"@default value for %s field must be a number or function call", f.Type.Name))
+		} else if n.IsFloat && containsString(integerScalars, f.Type.Name) {
+			v.addError(arg.Span.Start, fmt.Sprintf(
+				"@default value for %s field must be an integer or function call", f.Type.Name))
 		}
 	case "Boolean":
 		if _, ok := arg.Value.(ast.BooleanLiteral); !ok {
@@ -759,9 +762,12 @@ func (v *validator) validateListDefaultArg(arg ast.AttributeArg, f ast.FieldDecl
 					"@default array values for %s[] field must be strings", f.Type.Name))
 			}
 		case "Int", "SmallInt", "BigInt", "Float", "Decimal":
-			if _, ok := elem.(ast.NumberLiteral); !ok {
+			if n, ok := elem.(ast.NumberLiteral); !ok {
 				v.addError(elem.ExprSpan().Start, fmt.Sprintf(
 					"@default array values for %s[] field must be numbers", f.Type.Name))
+			} else if n.IsFloat && containsString(integerScalars, f.Type.Name) {
+				v.addError(elem.ExprSpan().Start, fmt.Sprintf(
+					"@default array values for %s[] field must be integers", f.Type.Name))
 			}
 		case "Boolean":
 			if _, ok := elem.(ast.BooleanLiteral); !ok {
@@ -1441,23 +1447,8 @@ func (v *validator) validateCrossReferences(ds *ast.DocumentSet) {
 	}
 }
 
-func datasourceProvider(ds *ast.DocumentSet) string {
-	for _, doc := range ds.Documents {
-		for _, datasource := range doc.Datasources {
-			for _, entry := range datasource.Entries {
-				if entry.Key == "provider" {
-					if value, ok := entry.Value.(ast.StringLiteral); ok {
-						return value.Value
-					}
-				}
-			}
-		}
-	}
-	return "postgresql"
-}
-
 func (v *validator) validateExpressionIndexProvider(ds *ast.DocumentSet) {
-	if provider := datasourceProvider(ds); provider == "" || provider == "postgresql" {
+	if v.provider == "" || v.provider == "postgresql" {
 		return
 	}
 	for _, doc := range ds.Documents {

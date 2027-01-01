@@ -72,6 +72,16 @@ func TestMySQLClassifyErrorAgainstServer(t *testing.T) {
 	mustExec(`INSERT INTO parent (id) VALUES (1)`)
 	mustExec(`INSERT INTO item (id, email, qty, name, parent_id, label) VALUES (1, 'a@x', 1, 'ok', 1, 'x')`)
 
+	t.Run("signal", func(t *testing.T) {
+		_, err := db.Exec(`SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'check constraint requested by user'`)
+		if e, ok := err.(*mysql.MySQLError); !ok || e.Number != 1644 {
+			t.Fatalf("expected ER_SIGNAL_EXCEPTION, got %v", err)
+		}
+		if got := (MySQL{}).ClassifyError(err); got != nil {
+			t.Fatalf("ClassifyError(%v) = %v, want nil", err, got)
+		}
+	})
+
 	tests := []struct {
 		name string
 		stmt string

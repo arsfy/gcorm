@@ -52,6 +52,10 @@ func (MySQL) RewriteLimitOffset(limit, offset *int) string {
 	return sb.String()
 }
 
+// ER_SIGNAL_EXCEPTION carries application-defined text. It must not be
+// classified from keywords in that text, even when it resembles a server error.
+const mysqlSignalException = 1644
+
 func (MySQL) ClassifyError(err error) *runtime.DBError {
 	if err == nil {
 		return nil
@@ -71,6 +75,9 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 	// without importing a specific MySQL driver into pkg/runtime/dialect.
 	driverCode, driverMsg, hasDriver := mysqlErrorFromDriver(err)
 	if hasDriver {
+		if driverCode == mysqlSignalException {
+			return nil
+		}
 		if classified := classifyMySQLCode(err, driverCode, driverMsg); classified != nil {
 			return classified
 		}
@@ -78,6 +85,9 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 
 	msg := err.Error()
 	if code, ok := extractMySQLErrorNumber(msg); ok && code != driverCode {
+		if code == mysqlSignalException {
+			return nil
+		}
 		if classified := classifyMySQLCode(err, code, msg); classified != nil {
 			return classified
 		}
@@ -188,7 +198,7 @@ func classifyMySQLCode(err error, code uint16, msg string) *runtime.DBError {
 		return e
 	case 1048:
 		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
-	case 1644, 3819:
+	case 3819:
 		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
 	case 1213:
 		return gcoerr.Wrap(err, gcoerr.CodeDeadlock, "deadlock detected")

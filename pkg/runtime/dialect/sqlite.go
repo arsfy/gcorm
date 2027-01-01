@@ -190,6 +190,7 @@ func (SQLite) DefaultValueExpression(funcName string, args []string) string {
 func (SQLite) SupportsFeature(feature runtime.Feature) bool {
 	switch feature {
 	case runtime.FeatureCascadeDelete,
+		runtime.FeaturePartialIndex,
 		runtime.FeatureUpsert:
 		return true
 	case runtime.FeatureReturning,
@@ -199,8 +200,7 @@ func (SQLite) SupportsFeature(feature runtime.Feature) bool {
 		runtime.FeatureArrays,
 		runtime.FeatureEnumType,
 		runtime.FeatureSerialType,
-		runtime.FeatureIdentityColumn,
-		runtime.FeaturePartialIndex:
+		runtime.FeatureIdentityColumn:
 		return false
 	default:
 		return false

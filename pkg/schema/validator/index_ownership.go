@@ -104,7 +104,10 @@ func (v *validator) validateIndexOwnership(m ast.ModelDecl) map[string]bool {
 				if arg.Name == "name" {
 					if lit, ok := arg.Value.(ast.StringLiteral); ok {
 						name = lit.Value
-						if pg && !validDatabaseName(name, "postgresql") {
+						if v.provider == "" && !validDatabaseName(name, "") {
+							v.addError(arg.Span.Start, "@@"+a.Name+" name must be a valid, non-empty database identifier")
+						}
+						if v.provider == "postgresql" && !validDatabaseName(name, v.provider) {
 							v.addError(arg.Span.Start, "@@"+a.Name+" name must be a valid PostgreSQL identifier of at most 63 bytes")
 							// Also report collisions using the physical truncated name.
 							name = sqlname.ClipUTF8(name, sqlname.MaxIdentifierBytes)

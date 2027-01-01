@@ -61,6 +61,18 @@ func TestMySQLClassifyErrorFindsDriverInChain(t *testing.T) {
 	}
 }
 
+func TestMySQLSignalIsNotAConstraintError(t *testing.T) {
+	for _, err := range []error{
+		&mysql.MySQLError{Number: 1644, Message: "order closed"},
+		fmt.Errorf("checkout: %w", &mysql.MySQLError{Number: 1644, Message: "duplicate entry"}),
+		errors.New("Error 1644 (45000): check constraint violated"),
+	} {
+		if got := (MySQL{}).ClassifyError(err); got != nil {
+			t.Errorf("ClassifyError(%v) = %v, want nil", err, got)
+		}
+	}
+}
+
 func TestMySQLClassifyErrorMessageFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -229,7 +229,7 @@ func TestSupportsFeature(t *testing.T) {
 		{runtime.FeatureSerialType, true, true, false},
 		{runtime.FeatureIdentityColumn, true, false, false},
 		{runtime.FeatureUpsert, true, true, true},
-		{runtime.FeaturePartialIndex, true, false, false},
+		{runtime.FeaturePartialIndex, true, false, true},
 	}
 
 	pg := PostgreSQL{}
@@ -478,7 +478,7 @@ func TestMySQLClassifyError(t *testing.T) {
 		},
 		{
 			name: "check constraint",
-			err:  fmt.Errorf("Error 1644: Check constraint violated"),
+			err:  fmt.Errorf("Error 3819: Invalid quantity"),
 			code: gcoerr.CodeCheckViolation,
 		},
 		{

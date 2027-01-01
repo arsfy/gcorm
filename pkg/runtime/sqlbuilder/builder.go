@@ -1,7 +1,6 @@
 package sqlbuilder
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -36,7 +35,7 @@ type Builder struct {
 	hasOffset  bool
 	returning  string
 	inSet      bool
-	hasWhere   bool
+	inGroup    bool
 	err        error
 }
 
@@ -226,37 +225,42 @@ func (b *Builder) From(table string) *Builder {
 // Where adds a WHERE clause. Occurrences of "?" in condition are rewritten
 // to dialect-specific placeholders.
 func (b *Builder) Where(condition string, args ...any) *Builder {
-	b.inSet = false
-	b.writeSep()
-	b.writeString("WHERE ")
-	b.rewriteCondition(condition, len(args))
-	b.appendArgs(args)
-	b.hasWhere = true
-	return b
+	return b.appendCondition("WHERE ", condition, args)
 }
 
 // And adds an AND clause.
 func (b *Builder) And(condition string, args ...any) *Builder {
-	b.inSet = false
-	b.writeSep()
-	b.writeString("AND ")
-	b.rewriteCondition(condition, len(args))
-	b.appendArgs(args)
-	return b
+	return b.appendCondition("AND ", condition, args)
 }
 
 // Or adds an OR clause.
 func (b *Builder) Or(condition string, args ...any) *Builder {
+	return b.appendCondition("OR ", condition, args)
+}
+
+func (b *Builder) writeConditionPrefix(prefix string) {
 	b.inSet = false
+	if b.inGroup {
+		if b.bufLen() == 0 {
+			return
+		}
+		if prefix == "WHERE " {
+			prefix = "AND "
+		}
+	}
 	b.writeSep()
-	b.writeString("OR ")
+	b.writeString(prefix)
+}
+
+func (b *Builder) appendCondition(prefix, condition string, args []any) *Builder {
+	b.writeConditionPrefix(prefix)
 	b.rewriteCondition(condition, len(args))
 	b.appendArgs(args)
 	return b
 }
 
 // WhereGroup adds a parenthesized WHERE (...) condition built via sub-builder.
-// Inside fn, callers use Where/And/Or (the leading WHERE in the group is omitted).
+// The first condition has no prefix, and subsequent Where calls act as And.
 func (b *Builder) WhereGroup(fn func(*Builder)) *Builder {
 	return b.appendGroup("WHERE ", fn)
 }
@@ -271,31 +275,22 @@ func (b *Builder) OrGroup(fn func(*Builder)) *Builder {
 	return b.appendGroup("OR ", fn)
 }
 
-var wherePrefixBytes = []byte("WHERE ")
-
 func (b *Builder) appendGroup(prefix string, fn func(*Builder)) *Builder {
-	b.inSet = false
-	var sub Builder
-	sub.dialect = b.dialect
-	sub.paramCount = b.paramCount
+	sub := Builder{dialect: b.dialect, paramCount: b.paramCount, inGroup: true}
 	fn(&sub)
 	if sub.err != nil && b.err == nil {
 		b.err = sub.err
 	}
 	b.paramCount = sub.paramCount
 	b.appendArgs(sub.argsSlice())
-	inner := bytes.TrimPrefix(sub.bufBytes(), wherePrefixBytes)
+	inner := sub.bufBytes()
 	if len(inner) == 0 {
 		return b
 	}
-	b.writeSep()
-	b.writeString(prefix)
+	b.writeConditionPrefix(prefix)
 	b.writeByte('(')
 	b.writeBytes(inner)
 	b.writeByte(')')
-	if prefix == "WHERE " {
-		b.hasWhere = true
-	}
 	return b
 }
 
@@ -320,12 +315,7 @@ func (b *Builder) AndNotIn(column string, vals ...any) *Builder {
 }
 
 func (b *Builder) appendIn(prefix, column string, negated bool, vals []any) *Builder {
-	b.inSet = false
-	b.writeSep()
-	b.writeString(prefix)
-	if prefix == "WHERE " {
-		b.hasWhere = true
-	}
+	b.writeConditionPrefix(prefix)
 	if len(vals) == 0 {
 		if negated {
 			b.writeString("1 = 1")
