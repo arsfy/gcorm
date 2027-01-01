@@ -506,7 +506,8 @@ var (
 		"columnName":        columnName,
 		"isNumeric":         isNumericField,
 		"uniqueFields":      uniqueFields,
-		"upsertIndexGuard":  upsertIndexGuard,
+		"sqliteRowID":       sqliteRowID,
+		"autoIntKey":        autoIntKey,
 		"upsertKeys":        upsertKeyLiterals,
 		"hasRelations":      hasRelationFields,
 		"createInputValues": createInputValues,
@@ -1032,56 +1033,25 @@ func globalUniqueIndex(idx *ir.Index) bool {
 	})
 }
 
-// upsertIndexGuard rejects a partial or expression key used as an ordinary
-// ON CONFLICT target. A separate global key on the same columns still works,
-// regardless of column order. Leave unrelated legacy conflict targets alone.
-func upsertIndexGuard(m *ir.Model) string {
-	if !slices.ContainsFunc(m.Indexes, func(idx *ir.Index) bool {
-		return idx.IsUnique && !globalUniqueIndex(idx)
-	}) {
-		return ""
-	}
-	key := func(fields []string) string {
-		names := slices.Clone(fields)
-		slices.Sort(names)
-		return strings.Join(names, "\x00")
-	}
-	covered := make(map[string]bool)
-	columns := make(map[string]string)
-	for _, f := range m.ScalarFields() {
-		columns[f.Name] = quotePGIdent(columnName(f))
-		if f.IsID || f.IsUnique {
-			covered[f.Name] = true
+func autoIntKey(f *ir.Field) bool {
+	return isIntScalar(f) && (f.Identity != "" || f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "autoincrement")
+}
+
+// SQLite's three hidden rowid aliases can each be shadowed by a mapped
+// column, including a generated column. Only use an alias that is free.
+func sqliteRowID(m *ir.Model) string {
+	fields := m.ScalarFields()
+	for _, alias := range []string{"rowid", "_rowid_", "oid"} {
+		if !slices.ContainsFunc(fields, func(f *ir.Field) bool {
+			return strings.EqualFold(columnName(f), alias)
+		}) {
+			return alias
 		}
 	}
-	if m.PrimaryKey != nil {
-		covered[key(m.PrimaryKey.Fields)] = true
+	if pk := singlePKField(m); autoIntKey(pk) {
+		return quotePGIdent(columnName(pk))
 	}
-	for _, uc := range m.UniqueConstraints {
-		covered[key(uc.Fields)] = true
-	}
-	for _, idx := range m.Indexes {
-		if globalUniqueIndex(idx) {
-			covered[key(idx.Fields)] = true
-		}
-	}
-	var b strings.Builder
-	for _, idx := range m.Indexes {
-		if !idx.IsUnique || len(idx.Fields) == 0 {
-			continue
-		}
-		k := key(idx.Fields)
-		if covered[k] {
-			continue
-		}
-		covered[k] = true
-		fmt.Fprintf(&b, "\tif len(conflictCols) == %d", len(idx.Fields))
-		for _, field := range idx.Fields {
-			fmt.Fprintf(&b, " && slices.Contains(conflictCols, %q)", columns[field])
-		}
-		fmt.Fprintf(&b, " {\n\t\treturn nil, fmt.Errorf(\"%s.UpsertOne: a partial or expression index is not a global unique key\")\n\t}\n", m.Name)
-	}
-	return b.String()
+	return ""
 }
 
 // uniqueFields returns fields that are ID or unique.

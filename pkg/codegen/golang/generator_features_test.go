@@ -286,16 +286,54 @@ func TestPartialUniqueUpsertGuards(t *testing.T) {
 	defer func() { clientTmpl = original }()
 	for _, tmpl := range []string{original, original + "\n"} {
 		clientTmpl = tmpl
-		files, err := NewGenerator(s, WithModulePath("example.com/gentest/gen")).Generate()
-		if err != nil {
-			t.Fatal(err)
+		testGeneratedClientFiles(t, s, map[string]string{
+			"capture_driver_test.go": featureCaptureDriverSource,
+			"partial_key_test.go":    partialKeyTestSource,
+		})
+	}
+}
+
+const partialKeyTestSource = `package client_test
+
+import (
+	"database/sql"
+	"errors"
+	"strings"
+	"testing"
+
+	"example.com/gentest/gen/client"
+	"example.com/gentest/gen/query"
+)
+
+func TestPartialKeys(t *testing.T) {
+	db, err := sql.Open("capture_features", "")
+	if err != nil { t.Fatal(err) }
+	defer db.Close()
+	f, nick := query.Account, "n"
+	create := []query.AccountSetClause{f.Id.Set(1), f.Code.Set("c"), f.Tenant.Set("t"), f.Nickname.Set(nick), f.Email.Set("e")}
+	update := []query.AccountSetClause{f.Note.Set("updated")}
+	for _, dialect := range []string{"postgresql", "sqlite"} {
+		c := client.New(db, client.WithDialect(dialect))
+		resetCapture()
+		partial := f.AND(f.Nickname.Equals(&nick), f.Tenant.Equals("t"))
+		_, err := c.Account.UpsertOne(t.Context(), partial, create, update)
+		if err == nil || !strings.Contains(err.Error(), "global unique key") || len(captured()) != 0 {
+			t.Fatalf("%s accepted partial key: %v, %v", dialect, err, captured())
 		}
-		src := fileContent(t, files, "client/client.go")
-		if strings.Count(src, "not a global unique key") != 1 || !strings.Contains(src, `slices.Contains(conflictCols, "\"tenant\"\"key\"")`) {
-			t.Fatal("missing or repeated partial key guard")
+		// A separate global key still applies even if a partial index covers the same columns.
+		for _, key := range []query.AccountWhereClause{f.Id.Equals(1), f.Code.Equals("c"), f.AND(f.Tenant.Equals("t"), f.Email.Equals("e"))} {
+			resetCapture()
+			_, err := c.Account.UpsertOne(t.Context(), key, create, update)
+			if !errors.Is(err, sql.ErrNoRows) || len(captured()) != 1 {
+				t.Fatalf("%s rejected global key %+v: %v", dialect, key, err)
+			}
+		}
+		if !strings.Contains(captured()[0].query, "ON CONFLICT (\"tenant\"\"key\", \"email\")") {
+			t.Fatal(captured()[0].query)
 		}
 	}
 }
+`
 
 func TestIdentityModeWrites(t *testing.T) {
 	for _, mode := range []string{"Always", "ByDefault"} {

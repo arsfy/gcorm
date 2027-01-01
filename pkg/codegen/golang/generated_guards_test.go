@@ -51,6 +51,11 @@ model Child {
 		}
 		fmt.Fprintf(&schema, " @@map(\"wide%d\")\n}\n", width)
 	}
+	schema.WriteString("model WideDefaults {\n id Int @id @default(autoincrement())\n")
+	for i := range 64 {
+		fmt.Fprintf(&schema, " v%d Int @default(9)\n", i)
+	}
+	schema.WriteString("}\n")
 	result := compiler.CompileFile("guards.gcorm", []byte(schema.String()))
 	if result.HasErrors() {
 		t.Fatal(result.Errors)
@@ -225,6 +230,19 @@ func checkWide(t *testing.T, c *client.Client) {
 	b, err := c.Wide65.BulkCreate([]query.Wide65CreateInput{{Id: 1}, {Id: 2, V64: &v}}).DoReturning(t.Context())
 	if err != nil || len(b) != 2 || b[0].V64 != 9 || b[1].V64 != 12 || b[0].Modified.IsZero() {
 		t.Fatalf("65 columns: %+v, %v", b, err)
+	}
+	var ddl strings.Builder
+	ddl.WriteString("CREATE TABLE WideDefaults(id INTEGER PRIMARY KEY")
+	for i := range 64 {
+		fmt.Fprintf(&ddl, ", v%d INTEGER DEFAULT 9", i)
+	}
+	exec(t, c, ddl.String()+", UNIQUE(v0))")
+	batch := c.WideDefaults.BulkCreate([]query.WideDefaultsCreateInput{{}, {}})
+	if n, err := batch.OnConflictDoNothing(query.WideDefaultsV0Column).Do(t.Context()); err != nil || n != 1 {
+		t.Fatal("wide default target", n, err)
+	}
+	if _, err := batch.OnConflictDoNothing(query.WideDefaultsIdColumn).DoReturning(t.Context()); err == nil {
+		t.Fatal("wide default insert ignored a conflict on v0")
 	}
 }
 

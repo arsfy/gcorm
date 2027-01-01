@@ -1179,7 +1179,7 @@ type bulkStatement struct {
 // default: the DEFAULT keyword on postgresql/mysql, and on sqlite (which has no
 // DEFAULT in multi-row VALUES) consecutive rows with the same provided columns
 // share a statement that omits the unprovided columns, preserving row order.
-func (c *Client) buildBulkInsert(table string, columns []string, rows [][]any, provided [][]bool, batchSize int, conflictDoNothing bool, conflictColumns, returningColumns []string) []bulkStatement {
+func (c *Client) buildBulkInsert(table, rowID string, columns []string, rows [][]any, provided [][]bool, batchSize int, conflictDoNothing bool, conflictColumns, returningColumns []string) ([]bulkStatement, error) {
 	type rowGroup struct {
 		cols []int
 		rows []int
@@ -1223,17 +1223,21 @@ func (c *Client) buildBulkInsert(table string, columns []string, rows [][]any, p
 		}
 		suffix := c.bulkInsertSuffix(firstQuotedCol, conflictDoNothing, conflictColumns, returningColumns)
 		if len(g.cols) == 0 {
-			insert := "INSERT INTO " + table + " DEFAULT VALUES"
-			if c.dialect == "mysql" {
-				insert = "INSERT INTO " + table + " () VALUES ()"
-			}
-			if c.dialect == "sqlite" && conflictDoNothing {
-				// SQLite rejects an upsert clause after DEFAULT VALUES.
-				insert = "INSERT OR IGNORE INTO " + table + " DEFAULT VALUES"
-				suffix = c.bulkInsertSuffix("", false, nil, returningColumns)
+			var q string
+			switch c.dialect {
+			case "sqlite":
+				var err error
+				q, err = sqliteDefaultInsert(table, rowID, suffix, conflictDoNothing)
+				if err != nil {
+					return nil, err
+				}
+			case "mysql":
+				q = "INSERT INTO " + table + " () VALUES ()" + suffix
+			default:
+				q = "INSERT INTO " + table + " DEFAULT VALUES" + suffix
 			}
 			for range g.rows {
-				stmts = append(stmts, bulkStatement{query: insert + suffix})
+				stmts = append(stmts, bulkStatement{query: q})
 			}
 			continue
 		}
@@ -1270,7 +1274,7 @@ func (c *Client) buildBulkInsert(table string, columns []string, rows [][]any, p
 			stmts = append(stmts, bulkStatement{query: qb.String(), args: args})
 		}
 	}
-	return stmts
+	return stmts, nil
 }
 `
 
@@ -1921,7 +1925,7 @@ func (c *Client) bulkRowsPerStatement(requested, width int) int {
 `
 
 const variableBulkBatches = `
-func (c *Client) sqliteBulkBatches(n int, table string, cols []string, batchSize int, conflictDoNothing bool, conflictCols, returningCols []string, maskAt func(int) uint64, writeRow func(*strings.Builder, []any, int, uint64) []any, fn func(string, []any) error) error {
+func (c *Client) sqliteBulkBatches(n int, table, rowID string, cols []string, batchSize int, conflictDoNothing bool, conflictCols, returningCols []string, maskAt func(int) uint64, writeRow func(*strings.Builder, []any, int, uint64) []any, fn func(string, []any) error) error {
 	suffix := c.bulkInsertSuffix("", conflictDoNothing, conflictCols, returningCols)
 	var qb strings.Builder
 	var args []any
@@ -1932,7 +1936,10 @@ func (c *Client) sqliteBulkBatches(n int, table string, cols []string, batchSize
 			runEnd++
 		}
 		if mask == 0 {
-			q := c.sqliteDefaultInsert(table, conflictDoNothing, conflictCols, returningCols)
+			q, err := sqliteDefaultInsert(table, rowID, suffix, conflictDoNothing)
+			if err != nil {
+				return err
+			}
 			for r := runStart; r < runEnd; r++ {
 				if err := fn(q, nil); err != nil {
 					return err
@@ -2117,7 +2124,21 @@ func (c *Client) queryCount(ctx context.Context, op, q string, args []any) (int6
 }
 `
 
-const bulkValues = `
+// SQLite rejects ON CONFLICT after DEFAULT VALUES. Supplying NULL for the
+// hidden rowid lets SQLite fill every user column and enforce the exact target.
+const sqliteDefaultInsert = `
+func sqliteDefaultInsert(table, rowID, suffix string, ignore bool) (string, error) {
+	if !ignore {
+		return "INSERT INTO " + table + " DEFAULT VALUES" + suffix, nil
+	}
+	if rowID == "" {
+		return "", fmt.Errorf("SQLite default insert with ON CONFLICT requires an accessible rowid")
+	}
+	return "INSERT INTO " + table + " (" + rowID + ") VALUES (NULL)" + suffix, nil
+}
+`
+
+const bulkValues = sqliteDefaultInsert + `
 func (c *Client) sqliteInsertPrefix(table string, cols []string, mask uint64) (string, int) {
 	var pb strings.Builder
 	pb.WriteString("INSERT INTO ")
@@ -2136,13 +2157,6 @@ func (c *Client) sqliteInsertPrefix(table string, cols []string, mask uint64) (s
 	}
 	pb.WriteString(") VALUES ")
 	return pb.String(), active
-}
-
-func (c *Client) sqliteDefaultInsert(table string, conflictDoNothing bool, conflictCols, returningCols []string) string {
-	if conflictDoNothing {
-		return "INSERT OR IGNORE INTO " + table + " DEFAULT VALUES" + c.bulkInsertSuffix("", false, nil, returningCols)
-	}
-	return "INSERT INTO " + table + " DEFAULT VALUES" + c.bulkInsertSuffix("", false, conflictCols, returningCols)
 }
 
 func appendSQLiteVal(qb *strings.Builder, args []any, first bool, v any) ([]any, bool) {
@@ -4934,6 +4948,15 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 		w.str("\t\tif s.Field == ")
 		w.str(mm.singlePK.colQuoted)
 		w.line(" && s.Value != nil {")
+		if autoIntKey(mm.singlePK.field) {
+			w.line("\t\t\tif s.Value == " + mm.singlePK.setGoType + "(0) {")
+			w.line("\t\t\t\tid, err := res.LastInsertId()")
+			w.line("\t\t\t\tif err != nil {")
+			w.line("\t\t\t\t\treturn nil, fmt.Errorf(\"" + name + ".CreateOne last insert id: %w\", a.client.dbError(err))")
+			w.line("\t\t\t\t}")
+			w.line("\t\t\t\ts.Value = id")
+			w.line("\t\t\t}")
+		}
 		w.str("\t\t\treturn a.FindUnique(ctx, query.")
 		w.str(name)
 		w.str("WhereClause{Field: ")
@@ -5134,8 +5157,8 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.str("\n// UpsertOne creates or updates a single ")
 	w.str(name)
 	w.line(" record. where must be an")
-	w.line("// equality, or an AND of equalities, over a unique key; it is the conflict")
-	w.line("// target. With no update fields an existing row is left unchanged and returned.")
+	w.line("// equality or AND of equalities matching a unique key in create. update cannot")
+	w.line("// change that key. An empty update returns the existing row on conflict.")
 	w.str("func (a ")
 	w.str(name)
 	w.str("Actions) UpsertOne(ctx context.Context, where query.")
@@ -5223,14 +5246,19 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	}
 	w.line("\t}")
 	w.line("\ta.client.appendValuesPlaceholders(&qb, len(create))")
-	idxGuard := upsertIndexGuard(mm.model)
+	w.line("\tvar target *strings.Builder")
+	w.line("\tif a.client.dialect != \"mysql\" {")
+	w.line("\t\tqb.WriteString(\" ON CONFLICT (\")")
+	w.line("\t\ttarget = &qb")
+	w.line("\t}")
+	w.line("\tvar conflictN int")
+	w.line("\tif err := appendConflictCols(target, a.client, where, quote" + name + "Field, nil, &conflictN); err != nil {")
+	w.line("\t\treturn nil, err")
+	w.line("\t}")
+	w.line("\tif err := checkUpsertTarget(where, create, update, condition != nil, " + lower + "UpsertKeys); err != nil {")
+	w.line("\t\treturn nil, fmt.Errorf(\"" + name + ".UpsertOne: %w\", err)")
+	w.line("\t}")
 	w.line("\tif a.client.dialect == \"mysql\" {")
-	w.line("\t\tif err := appendConflictCols(nil, a.client, where, quote" + name + "Field, nil, nil); err != nil {")
-	w.line("\t\t\treturn nil, err")
-	w.line("\t\t}")
-	w.line("\t\tif err := checkUpsertTarget(where, create, update, condition != nil, " + lower + "UpsertKeys); err != nil {")
-	w.line("\t\t\treturn nil, fmt.Errorf(\"" + name + ".UpsertOne: %w\", err)")
-	w.line("\t\t}")
 	w.line("\t\tvar guard string")
 	w.line("\t\tvar guardArgs []any")
 	w.line("\t\tif condition != nil {")
@@ -5271,27 +5299,11 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.line("\t\t}")
 	w.line("\t\treturn &item, nil")
 	w.line("\t}")
-	w.line("\tqb.WriteString(\" ON CONFLICT (\")")
-	w.line("\tvar conflictN int")
-	if idxGuard != "" {
-		w.line("\tvar conflictCols []string")
-		w.line("\tif err := appendConflictCols(&qb, a.client, where, quote" + name + "Field, &conflictCols, &conflictN); err != nil {")
-	} else {
-		w.line("\tif err := appendConflictCols(&qb, a.client, where, quote" + name + "Field, nil, &conflictN); err != nil {")
-	}
-	w.line("\t\treturn nil, err")
-	w.line("\t}")
-	w.line("\tif condition != nil || affected != nil {")
-	w.line("\t\tif err := checkUpsertTarget(where, create, update, condition != nil, " + lower + "UpsertKeys); err != nil {")
-	w.line("\t\t\treturn nil, fmt.Errorf(\"" + name + ".UpsertOne: %w\", err)")
-	w.line("\t\t}")
-	w.line("\t}")
 	w.line("\tif condition != nil {")
 	w.line("\t\tif err := checkUpsertIf(a.client.dialect, len(update)); err != nil {")
 	w.line("\t\t\treturn nil, err")
 	w.line("\t\t}")
 	w.line("\t}")
-	w.str(idxGuard)
 	w.line("\tif len(update) > 0 {")
 	w.line("\t\tqb.WriteString(\") DO UPDATE SET \")")
 	w.str("\t\tif err := append")
@@ -5633,7 +5645,11 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 		w.line("\tvar q string")
 		w.line("\tswitch c.dialect {")
 		w.line("\tcase \"sqlite\":")
-		w.line("\t\tq = c.sqliteDefaultInsert(table, b.conflictDoNothing, b.conflictColumns, returningColumns)")
+		w.line("\t\tvar err error")
+		w.line("\t\tq, err = sqliteDefaultInsert(table, " + strconv.Quote(sqliteRowID(mm.model)) + ", c.bulkInsertSuffix(\"\", b.conflictDoNothing, b.conflictColumns, returningColumns), b.conflictDoNothing)")
+		w.line("\t\tif err != nil {")
+		w.line("\t\t\treturn err")
+		w.line("\t\t}")
 		w.line("\tcase \"mysql\":")
 		w.line("\t\tq = \"INSERT INTO \" + table + \" () VALUES ()\" + c.bulkInsertSuffix(\"\", b.conflictDoNothing, b.conflictColumns, returningColumns)")
 		w.line("\tdefault:")
@@ -5715,7 +5731,7 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 		w.line("\t\t}")
 		w.str("\t\treturn c.sqliteBulkBatches(len(b.data), quoted")
 		w.str(name)
-		w.line("Table(c), pgCols, b.batchSize, b.conflictDoNothing, b.conflictColumns, returningColumns, maskAt, writeRow, fn)")
+		w.line("Table(c), " + strconv.Quote(sqliteRowID(mm.model)) + ", pgCols, b.batchSize, b.conflictDoNothing, b.conflictColumns, returningColumns, maskAt, writeRow, fn)")
 	} else {
 		w.line("\t\trows := make([][]any, len(b.data))")
 		w.line("\t\tprovided := make([][]bool, len(b.data))")
@@ -5742,9 +5758,13 @@ func emitBulkCreateEachBatch(w *codeWriter, mm *modelMeta) {
 		w.str("\t\tcolumns := []string{")
 		w.str(mm.writableColNamesCSV)
 		w.line("}")
-		w.str("\t\tfor _, stmt := range c.buildBulkInsert(quoted")
+		w.str("\t\tstmts, err := c.buildBulkInsert(quoted")
 		w.str(name)
-		w.line("Table(c), columns, rows, provided, b.batchSize, b.conflictDoNothing, b.conflictColumns, returningColumns) {")
+		w.line("Table(c), " + strconv.Quote(sqliteRowID(mm.model)) + ", columns, rows, provided, b.batchSize, b.conflictDoNothing, b.conflictColumns, returningColumns)")
+		w.line("\t\tif err != nil {")
+		w.line("\t\t\treturn err")
+		w.line("\t\t}")
+		w.line("\t\tfor _, stmt := range stmts {")
 		w.line("\t\t\tif err := fn(stmt.query, stmt.args); err != nil {")
 		w.line("\t\t\t\treturn err")
 		w.line("\t\t\t}")

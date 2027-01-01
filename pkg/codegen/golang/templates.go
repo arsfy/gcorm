@@ -539,143 +539,7 @@ func (c *Client) maxBindParams() int {
 	return 65535
 }
 
-// bulkRowsPerStatement clamps a requested batch size so that rows of the given
-// width stay within the dialect's bind-parameter limit.
-func (c *Client) bulkRowsPerStatement(requested, width int) int {
-	limit := c.maxBindParams()
-	if width > 0 {
-		limit /= width
-	}
-	if limit < 1 {
-		limit = 1
-	}
-	if requested <= 0 || requested > limit {
-		return limit
-	}
-	return requested
-}
-
-// bulkStatement is one INSERT statement of a bulk create.
-type bulkStatement struct {
-	query string
-	args  []any
-}
-
-// buildBulkInsert splits rows into INSERT statements. provided[r][i] reports
-// whether column i of row r has a value; unprovided columns use the database
-// default: the DEFAULT keyword on postgresql/mysql, and on sqlite (which has no
-// DEFAULT in multi-row VALUES) consecutive rows with the same provided columns
-// share a statement that omits the unprovided columns, preserving row order.
-func (c *Client) buildBulkInsert(table string, columns []string, rows [][]any, provided [][]bool, batchSize int, conflictDoNothing bool, conflictColumns, returningColumns []string) []bulkStatement {
-	type rowGroup struct {
-		cols []int
-		rows []int
-	}
-	var groups []*rowGroup
-	if c.dialect == "sqlite" {
-		for r := range rows {
-			if r > 0 && slices.Equal(provided[r], provided[r-1]) {
-				last := groups[len(groups)-1]
-				last.rows = append(last.rows, r)
-				continue
-			}
-			var cols []int
-			for i := range columns {
-				if provided[r][i] {
-					cols = append(cols, i)
-				}
-			}
-			groups = append(groups, &rowGroup{cols: cols, rows: []int{r}})
-		}
-	} else {
-		all := &rowGroup{cols: make([]int, len(columns)), rows: make([]int, len(rows))}
-		for i := range columns {
-			all.cols[i] = i
-		}
-		for r := range rows {
-			all.rows[r] = r
-		}
-		groups = append(groups, all)
-	}
-
-	var stmts []bulkStatement
-	for _, g := range groups {
-		quotedCols := make([]string, len(g.cols))
-		for j, col := range g.cols {
-			quotedCols[j] = c.quoteIdentifier(columns[col])
-		}
-		suffix := c.bulkInsertSuffix(quotedCols, conflictDoNothing, conflictColumns, returningColumns)
-		if len(g.cols) == 0 {
-			insert := "INSERT INTO " + table + " DEFAULT VALUES"
-			if c.dialect == "mysql" {
-				insert = "INSERT INTO " + table + " () VALUES ()"
-			}
-			if c.dialect == "sqlite" && conflictDoNothing {
-				// SQLite rejects an upsert clause after DEFAULT VALUES.
-				insert = "INSERT OR IGNORE INTO " + table + " DEFAULT VALUES"
-				suffix = c.bulkInsertSuffix(quotedCols, false, nil, returningColumns)
-			}
-			for range g.rows {
-				stmts = append(stmts, bulkStatement{query: insert + suffix})
-			}
-			continue
-		}
-		perStatement := c.bulkRowsPerStatement(batchSize, len(g.cols))
-		for start := 0; start < len(g.rows); start += perStatement {
-			end := min(start+perStatement, len(g.rows))
-			argIdx := 0
-			var args []any
-			valueSets := make([]string, 0, end-start)
-			for _, r := range g.rows[start:end] {
-				phs := make([]string, len(g.cols))
-				for j, col := range g.cols {
-					if !provided[r][col] {
-						phs[j] = "DEFAULT"
-						continue
-					}
-					argIdx++
-					phs[j] = c.placeholder(argIdx)
-					args = append(args, rows[r][col])
-				}
-				valueSets = append(valueSets, "("+strings.Join(phs, ", ")+")")
-			}
-			q := "INSERT INTO " + table + " (" + strings.Join(quotedCols, ", ") + ") VALUES " + strings.Join(valueSets, ", ") + suffix
-			stmts = append(stmts, bulkStatement{query: q, args: args})
-		}
-	}
-	return stmts
-}
-
-func (c *Client) bulkInsertSuffix(quotedCols []string, conflictDoNothing bool, conflictColumns, returningColumns []string) string {
-	var q string
-	if conflictDoNothing {
-		switch c.dialect {
-		case "mysql":
-			if len(quotedCols) > 0 {
-				q += " ON DUPLICATE KEY UPDATE " + quotedCols[0] + " = " + quotedCols[0]
-			}
-		default:
-			q += " ON CONFLICT"
-			if len(conflictColumns) > 0 {
-				quoted := make([]string, len(conflictColumns))
-				for i, field := range conflictColumns {
-					quoted[i] = c.quoteIdentifier(field)
-				}
-				q += " (" + strings.Join(quoted, ", ") + ")"
-			}
-			q += " DO NOTHING"
-		}
-	}
-	if len(returningColumns) > 0 {
-		quoted := make([]string, len(returningColumns))
-		for i, field := range returningColumns {
-			quoted[i] = c.quoteIdentifier(field)
-		}
-		q += " RETURNING " + strings.Join(quoted, ", ")
-	}
-	return q
-}
-
+` + bulkHelpers + sqliteDefaultInsert + clientWideBulkHelpers + bulkSuffix + `
 // singleRowWhere returns the WHERE clause (with a leading space) that limits an
 // UPDATE or DELETE to at most one row matching whereSQL.
 func (c *Client) singleRowWhere(table string, pkColumns []string, whereSQL string) string {
@@ -1688,14 +1552,14 @@ func (b {{$model.Name}}CreateManyBuilder) BatchSize(n int) {{$model.Name}}Create
 	return next
 }
 
-func (b {{$model.Name}}CreateManyBuilder) statements(returningColumns []string) []bulkStatement {
+func (b {{$model.Name}}CreateManyBuilder) statements(returningColumns []string) ([]bulkStatement, error) {
 	rows := make([][]any, len(b.data))
 	provided := make([][]bool, len(b.data))
 	for i, d := range b.data {
 		rows[i], provided[i] = {{lower $model.Name}}CreateInputRow(b.action.client, d)
 	}
 	columns := []string{ {{writableColNamesCSV $model}} }
-	return b.action.client.buildBulkInsert(quoted{{$model.Name}}Table(b.action.client), columns, rows, provided, b.batchSize, b.conflictDoNothing, b.conflictColumns, returningColumns)
+	return b.action.client.buildBulkInsert(quoted{{$model.Name}}Table(b.action.client), {{quote (sqliteRowID $model)}}, columns, rows, provided, b.batchSize, b.conflictDoNothing, b.conflictColumns, returningColumns)
 }
 
 // Do executes the bulk insert and returns total affected rows.
@@ -1704,7 +1568,9 @@ func (b {{$model.Name}}CreateManyBuilder) Do(ctx context.Context) (int64, error)
 		return 0, nil
 	}
 	var total int64
-	for _, stmt := range b.statements(nil) {
+	stmts, err := b.statements(nil)
+	if err != nil { return 0, err }
+	for _, stmt := range stmts {
 		result, err := b.action.client.executor.ExecContext(ctx, stmt.query, stmt.args...)
 		if err != nil {
 			return total, fmt.Errorf("{{$model.Name}}.BulkCreate: %w", b.action.client.dbError(err))
@@ -1731,7 +1597,9 @@ func (b {{$model.Name}}CreateManyBuilder) DoReturning(ctx context.Context) ([]mo
 		return []model.{{$model.Name}}{}, nil
 	}
 	results := []model.{{$model.Name}}{}
-	for _, stmt := range b.statements([]string{ {{scalarColNamesCSV $model}} }) {
+	stmts, err := b.statements([]string{ {{scalarColNamesCSV $model}} })
+	if err != nil { return nil, err }
+	for _, stmt := range stmts {
 		rows, err := c.executor.QueryContext(ctx, stmt.query, stmt.args...)
 		if err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturning: %w", c.dbError(err))
@@ -1769,7 +1637,9 @@ func (b {{$model.Name}}CreateManyBuilder) DoReturningValues(ctx context.Context)
 		returningColumns = []string{ {{scalarColNamesCSV $model}} }
 	}
 	results := []map[string]any{}
-	for _, stmt := range b.statements(returningColumns) {
+	stmts, err := b.statements(returningColumns)
+	if err != nil { return nil, err }
+	for _, stmt := range stmts {
 		rows, err := c.executor.QueryContext(ctx, stmt.query, stmt.args...)
 		if err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.BulkCreate.DoReturningValues: %w", c.dbError(err))
@@ -2137,6 +2007,13 @@ func (a {{$model.Name}}Actions) CreateOne(ctx context.Context, sets ...query.{{$
 {{- with $pk := singlePKField $model}}
 	for _, s := range sets {
 		if s.Field == {{quote (columnName $pk)}} && s.Value != nil {
+{{- if autoIntKey $pk}}
+			if s.Value == {{setGoType $pk}}(0) {
+				id, err := res.LastInsertId()
+				if err != nil { return nil, fmt.Errorf("{{$model.Name}}.CreateOne last insert id: %w", a.client.dbError(err)) }
+				s.Value = id
+			}
+{{- end}}
 			return a.FindUnique(ctx, query.{{$model.Name}}WhereClause{Field: {{quote (columnName $pk)}}, Operator: "=", Value: s.Value})
 		}
 	}
@@ -2230,8 +2107,8 @@ func (a {{$model.Name}}Actions) UpdateMany(ctx context.Context, wheres []query.{
 }
 
 // UpsertOne creates or updates a single {{$model.Name}} record. where must be an
-// equality, or an AND of equalities, over a unique key; it is the conflict
-// target. With no update fields an existing row is left unchanged and returned.
+// equality or AND of equalities matching a unique key in create. update cannot
+// change that key. An empty update returns the existing row on conflict.
 func (a {{$model.Name}}Actions) UpsertOne(ctx context.Context, where query.{{$model.Name}}WhereClause, create []query.{{$model.Name}}SetClause, update []query.{{$model.Name}}SetClause) (*model.{{$model.Name}}, error) {
 	return a.upsertOne(ctx, where, create, update, nil, nil)
 }
@@ -2291,10 +2168,8 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 	}
 	var conflictCols []string
 	if err := appendConflictCols(nil, a.client, where, quote{{$model.Name}}Field, &conflictCols, nil); err != nil { return nil, err }
-	if condition != nil || affected != nil || a.client.dialect == "mysql" {
-		if err := checkUpsertTarget(where, create, update, condition != nil, {{upsertKeys $model}}); err != nil {
-			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
-		}
+	if err := checkUpsertTarget(where, create, update, condition != nil, {{upsertKeys $model}}); err != nil {
+		return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 	}
 	if a.client.dialect == "mysql" {
 		var guard string
@@ -2317,7 +2192,7 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 		if err := checkUpsertIf(a.client.dialect, len(update)); err != nil { return nil, err }
 	}
 	args = append(args, updateArgs...)
-{{upsertIndexGuard $model}}	q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
+	q += " ON CONFLICT (" + strings.Join(conflictCols, ", ") + ") DO"
 	if len(update) > 0 {
 		q += " UPDATE SET " + updateSQL
 		if condition != nil {

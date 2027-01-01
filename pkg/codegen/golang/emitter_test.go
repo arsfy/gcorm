@@ -301,6 +301,12 @@ model Rollup {
 
   @@map("ExClUdEd")
 }
+
+model Defaults {
+  id    Int @id @default(autoincrement())
+  tag   String @unique @default("entry")
+  token Int @unique @default(7) @map("RowID")
+}
 `
 	ds, err := parser.ParseMulti(map[string][]byte{"schema.gcorm": []byte(schemaSrc)})
 	if err != nil {
@@ -340,7 +346,7 @@ model Rollup {
 	if err != nil {
 		t.Fatalf("generated SQLite E2E tests failed: %v\n%s", err, output)
 	}
-	for _, name := range []string{"TestConditionalDefaults", "TestE2ECountsAndExec", "TestE2EExcludedTable"} {
+	for _, name := range []string{"TestConditionalDefaults", "TestE2ECountsAndExec", "TestE2EExcludedTable", "TestE2EDefaultConflictTarget"} {
 		if !bytes.Contains(output, []byte("--- PASS: "+name+" (")) {
 			t.Fatalf("missing SQLite result for %s\n%s", name, output)
 		}
@@ -442,6 +448,45 @@ func TestConditionalDefaults(t *testing.T) {
 	}
 }
 
+func TestE2EDefaultConflictTarget(t *testing.T) {
+	ctx, c := t.Context(), openTestSQLiteClient(t)
+	if _, err := c.DB().ExecContext(ctx, "CREATE TABLE Defaults (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT UNIQUE DEFAULT 'entry', RowID INTEGER NOT NULL UNIQUE DEFAULT 7)"); err != nil {
+		t.Fatal(err)
+	}
+	one := c.Defaults.BulkCreate([]query.DefaultsCreateInput{{}})
+	target := one.OnConflictDoNothing(query.DefaultsTagColumn)
+	rows, err := target.DoReturning(ctx)
+	if err != nil || len(rows) != 1 || rows[0].Token != 7 || rows[0].Id <= 0 {
+		t.Fatal(rows, err)
+	}
+	if n, err := target.Do(ctx); err != nil || n != 0 {
+		t.Fatal("target conflict", n, err)
+	}
+	if _, err := c.DB().ExecContext(ctx, "UPDATE Defaults SET tag = 'other'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.DoReturningValues(ctx); err == nil {
+		t.Error("ignored conflict on another unique index")
+	}
+	if n, err := one.OnConflictDoNothing().Do(ctx); err != nil || n != 0 {
+		t.Fatal("untargeted unique conflict", n, err)
+	}
+	if _, err := c.DB().ExecContext(ctx, "CREATE TABLE owners (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, constraint := range []string{"NOT NULL", "DEFAULT 7 CHECK (RowID > 9)", "DEFAULT 7 REFERENCES owners(id)"} {
+		if _, err := c.DB().ExecContext(ctx, "DROP TABLE Defaults; CREATE TABLE Defaults (id INTEGER PRIMARY KEY, tag TEXT UNIQUE DEFAULT 'entry', RowID INTEGER "+constraint+")"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := target.Do(ctx); err == nil {
+			t.Errorf("ignored %s", constraint)
+		}
+		if _, err := one.OnConflictDoNothing().Do(ctx); err == nil {
+			t.Errorf("ignored %s without a target", constraint)
+		}
+	}
+}
+
 func TestE2EExcludedTable(t *testing.T) {
 	c := openTestSQLiteClient(t)
 	ctx, f := t.Context(), query.Rollup
@@ -467,6 +512,9 @@ func TestE2EExcludedTable(t *testing.T) {
 	}
 	if n, err := c.Rollup.UpsertOneExec(ctx, f.Id.Equals(2), create, nil); err == nil || n != 0 {
 		t.Error("accepted mismatched conflict key", n, err)
+	}
+	if row, err := c.Rollup.UpsertOne(ctx, f.Id.Equals(2), create, update); err == nil || row != nil {
+		t.Error("UpsertOne accepted mismatched conflict key", row, err)
 	}
 }
 

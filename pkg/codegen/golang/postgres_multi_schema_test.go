@@ -122,7 +122,10 @@ func TestMultiSchemaWrites(t *testing.T) {
 		query.Sample.AND(query.Sample.DatasetId.Equals(7), query.Sample.Slot.Equals(&slot)),
 		query.Sample.AND(query.Sample.Slot.Equals(&slot), query.Sample.DatasetId.Equals(7)),
 	} {
-		if _, err := c.Sample.UpsertOne(ctx, target, create, nil); err == nil || !strings.Contains(err.Error(), "global unique key") {
+		if _, err := c.Sample.UpsertOne(ctx, target, create, nil); err == nil || !strings.Contains(err.Error(), "missing conflict column slot") {
+			t.Fatal(err)
+		}
+		if _, err := c.Sample.UpsertOne(ctx, target, append(create, query.Sample.Slot.Set(slot)), nil); err == nil || !strings.Contains(err.Error(), "global unique key") {
 			t.Fatal(err)
 		}
 	}

@@ -587,6 +587,9 @@ func TestBuilderExecAndCounts(t *testing.T) {
 		if err == nil || n != 0 || len(statements) != 0 {
 			t.Fatalf("%s: n=%d err=%v SQL=%v", tc.name, n, err, statements)
 		}
+		if row, err := observed.Ledger0.UpsertOne(ctx, tc.where, tc.create, tc.update); err == nil || row != nil || len(statements) != 0 {
+			t.Fatalf("%s: row=%v err=%v SQL=%v", tc.name, row, err, statements)
+		}
 	}
 	if n, err := c.Ledger0.UpsertOneExec(ctx, f.Id.Equals(2), sampleRow(2, 99, "one"), []query.Ledger0SetClause{f.Amount.Set(99)}); err == nil || n != 0 {
 		t.Fatal("wrong unique key", n, err)
@@ -607,8 +610,7 @@ func TestBuilderExecAndCounts(t *testing.T) {
 		t.Fatal(row, err)
 	}
 	if !mysql {
-		// Legacy UpsertOne uses where to choose columns and create to supply values.
-		row, err = c.Ledger0.UpsertOne(ctx, f.Id.Equals(2), sampleRow(1, 21, "one"), []query.Ledger0SetClause{f.Amount.SetExcluded()})
+		row, err = c.Ledger0.UpsertOne(ctx, key, sampleRow(1, 21, "one"), []query.Ledger0SetClause{f.Amount.SetExcluded()})
 		if err != nil || row == nil || row.Id != 1 || row.Amount != 21 {
 			t.Fatal(row, err)
 		}

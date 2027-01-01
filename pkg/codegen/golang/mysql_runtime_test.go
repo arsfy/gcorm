@@ -236,6 +236,34 @@ func TestMySQLGeneratedClientExecRowsAffected(t *testing.T) {
 	}
 }
 
+func TestMySQLGeneratedClientZeroAutoID(t *testing.T) {
+	c := openTestMySQLClient(t)
+	c.DB().SetMaxOpenConns(1)
+	ctx, f := t.Context(), query.User
+	// Leave a real row at zero to catch a successful read of the wrong row.
+	for _, tc := range []struct {
+		mode, email string
+		id int
+	}{
+		{"NO_AUTO_VALUE_ON_ZERO", "zero@example.test", 0},
+		{"", "generated@example.test", 0},
+		{"", "explicit@example.test", 42},
+	} {
+		if _, err := c.DB().ExecContext(ctx, "SET SESSION sql_mode = ?", tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		row, err := c.User.CreateOne(ctx, f.Id.Set(tc.id), f.Email.Set(tc.email))
+		if err != nil || row == nil || row.Email != tc.email {
+			t.Fatalf("CreateOne(%s): %+v, %v", tc.email, row, err)
+		}
+		if tc.mode == "" && tc.id == 0 {
+			if row.Id <= 0 { t.Fatalf("expected generated id, got %d", row.Id) }
+		} else if row.Id != tc.id {
+			t.Fatalf("expected explicit id %d, got %d", tc.id, row.Id)
+		}
+	}
+}
+
 func TestMySQLGeneratedClient(t *testing.T) {
 	ctx := context.Background()
 	var seenMySQLErr uint16

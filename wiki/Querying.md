@@ -269,14 +269,14 @@ member, err := c.Member.UpsertOne(ctx,
 ```
 
 - `where` must be an equality (or `AND` of equalities) on a global unique key
-  (`@id`, `@unique`, or unconditional `@@unique`). An empty `update` slice
-  returns the existing row unchanged.
+  (`@id`, `@unique`, or unconditional `@@unique`). `create` must supply the same
+  non-null key values. `update` cannot change that key. An empty `update`
+  slice returns the existing row unchanged.
 - `UpsertOneExec` takes the same arguments as `UpsertOne` and returns the
   affected row count (`int64, error`) without reading back the model.
 - On PostgreSQL and SQLite, use `f.Value.SetExcluded()` in the update list
   of `UpsertOne` or `UpsertOneExec` to reuse the proposed column value.
-- **MySQL notes:** requires transactional tables, the same non-null key in
-  `where` and `create`, and no change to that key in `update` (locks via
+- **MySQL notes:** requires transactional tables (locks via
   `SELECT ... FOR UPDATE` so conflicts on another unique key never redirect the
   update). Standalone calls run at `READ COMMITTED` and recover once from
   concurrent insert races (`1062`/`1213`); inside an existing transaction,
