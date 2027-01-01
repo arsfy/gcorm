@@ -7,7 +7,141 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"modernc.org/sqlite"
 )
+
+func sqliteRebuildDir(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	mig := filepath.Join(dir, "rebuild")
+	if err := os.Mkdir(mig, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mig, "manifest.json"), []byte(`{"id":"rebuild"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mig, "up.sql"), []byte(sqliteRebuildScript(body)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestDeploySQLiteFailedRebuild(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	applySQLiteMigration(t, db, `PRAGMA foreign_keys = ON;
+CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
+INSERT INTO items VALUES (1, NULL);`)
+
+	dir := sqliteRebuildDir(t, `CREATE TABLE new_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+INSERT INTO new_items SELECT * FROM items;
+DROP TABLE items;
+ALTER TABLE new_items RENAME TO items;`)
+	ctx := t.Context()
+	if _, err := Deploy(ctx, db, "sqlite", dir); err == nil || !strings.Contains(err.Error(), "NOT NULL constraint failed") {
+		t.Fatalf("Deploy = %v, want failed copy", err)
+	}
+	checkSQLiteMigrationString(t, db, "PRAGMA foreign_keys", "1")
+	checkSQLiteMigrationString(t, db, "PRAGMA legacy_alter_table", "0")
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name = 'new_items'", "0")
+
+	// Another connection must see a committed failure and be able to write.
+	other, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	checkSQLiteMigrationString(t, other, "SELECT status FROM __gco_migrations WHERE id = 'rebuild'", "failed")
+	applySQLiteMigration(t, other, "UPDATE items SET label = 'fixed' WHERE id = 1")
+	if err := Resolve(ctx, db, "sqlite", dir, "rebuild", "rolled_back"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Deploy(ctx, db, "sqlite", dir); err != nil {
+		t.Fatal(err)
+	}
+	checkSQLiteMigrationString(t, other, "SELECT label FROM items WHERE id = 1", "fixed")
+}
+
+func TestSQLiteMigrationAlreadyRolledBack(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	applySQLiteMigration(t, db, "PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; CREATE TABLE items (id INTEGER PRIMARY KEY)")
+	script := `PRAGMA foreign_keys = ON;
+BEGIN IMMEDIATE;
+PRAGMA legacy_alter_table = OFF;
+INSERT INTO items VALUES (1);
+INSERT OR ROLLBACK INTO items VALUES (1);
+COMMIT;`
+	if err := applyMigrationSQL(t.Context(), db, "sqlite", script); err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		t.Fatalf("expected automatic rollback, got %v", err)
+	}
+	checkSQLiteMigrationString(t, db, "PRAGMA foreign_keys", "0")
+	checkSQLiteMigrationString(t, db, "PRAGMA legacy_alter_table", "1")
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM items", "0")
+}
+
+func setMigrationAuthorizer(t *testing.T, db *sql.DB, fn sqlite.AuthorizerFn) {
+	t.Helper()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.Raw(func(c any) error {
+		return c.(sqlite.AuthorizerRegisterer).RegisterAuthorizer(fn)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeploySQLiteCanceledRebuild(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	dir := sqliteRebuildDir(t, "CREATE TABLE partial (id INTEGER); INSERT INTO partial VALUES (1);")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	setMigrationAuthorizer(t, db, func(action sqlite.AuthorizerActionCode, name, _, _, _ string) sqlite.AuthorizerReturnCode {
+		if action == sqlite.AuthInsert && name == "partial" {
+			cancel()
+		}
+		return sqlite.AuthorizerOK
+	})
+	if _, err := Deploy(ctx, db, "sqlite", dir); err == nil || ctx.Err() == nil {
+		t.Fatalf("expected canceled rebuild, got %v", err)
+	}
+	checkSQLiteMigrationString(t, db, "PRAGMA foreign_keys", "1")
+	checkSQLiteMigrationString(t, db, "PRAGMA legacy_alter_table", "0")
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name = 'partial'", "0")
+	checkSQLiteMigrationString(t, db, "SELECT status FROM __gco_migrations WHERE id = 'rebuild'", "failed")
+}
+
+func TestSQLiteMigrationDiscardsUnrestoredConnection(t *testing.T) {
+	for _, fail := range []string{"rollback", "foreign_keys"} {
+		t.Run(fail, func(t *testing.T) {
+			db := openSQLiteMigrationDB(t)
+			setMigrationAuthorizer(t, db, func(action sqlite.AuthorizerActionCode, name, value, _, _ string) sqlite.AuthorizerReturnCode {
+				if fail == "rollback" && action == sqlite.AuthTransaction && name == "ROLLBACK" {
+					return sqlite.AuthorizerDeny
+				}
+				if fail == "foreign_keys" && action == sqlite.AuthPragma && name == "foreign_keys" && value != "" && value != "OFF" {
+					return sqlite.AuthorizerIgnore
+				}
+				return sqlite.AuthorizerOK
+			})
+			err := applyMigrationSQL(t.Context(), db, "sqlite", sqliteRebuildScript("INSERT INTO missing VALUES (1);"))
+			if err == nil || !strings.Contains(err.Error(), "no such table") || !strings.Contains(err.Error(), fail) {
+				t.Fatalf("expected original and cleanup errors, got %v", err)
+			}
+			if got := db.Stats().OpenConnections; got != 0 {
+				t.Fatalf("kept %d connections after failed restore", got)
+			}
+		})
+	}
+}
 
 func TestDeployStatusAndResolveSQLite(t *testing.T) {
 	dir := t.TempDir()

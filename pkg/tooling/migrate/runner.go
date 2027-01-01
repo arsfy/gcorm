@@ -3,7 +3,9 @@ package migrate
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -80,7 +82,13 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 
 		start := time.Now()
 		record := func(q migrationRunner, status string) error {
-			return upsertMigrationRecord(ctx, q, dialect, MigrationRecord{
+			recordCtx := ctx
+			if dialect == "sqlite" && status == "failed" {
+				var cancel context.CancelFunc
+				recordCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+			}
+			return upsertMigrationRecord(recordCtx, q, dialect, MigrationRecord{
 				ID: mig.ID, Checksum: mig.Checksum, ExecutionTimeMs: time.Since(start).Milliseconds(), Status: status, ToolVersion: buildinfo.Version(),
 			})
 		}
@@ -90,7 +98,9 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 			err = applyMigrationSQL(ctx, db, dialect, mig.UpSQL)
 		}
 		if err != nil {
-			_ = record(session, "failed")
+			if recordErr := record(session, "failed"); recordErr != nil {
+				err = errors.Join(err, fmt.Errorf("record failed migration: %w", recordErr))
+			}
 			return res, fmt.Errorf("apply migration %q: %w", mig.ID, err)
 		}
 		if dialect != "postgresql" {
@@ -354,12 +364,10 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 			return err
 		}
 		defer conn.Close()
-		for _, stmt := range stmts {
-			if _, err := conn.ExecContext(ctx, stmt); err != nil {
-				return fmt.Errorf("exec %q: %w", truncateSQL(stmt), err)
-			}
+		if dialect == "sqlite" {
+			return applySQLiteScript(ctx, conn, stmts)
 		}
-		return nil
+		return execMigrationStatements(ctx, conn, stmts)
 	}
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -368,12 +376,74 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := execMigrationStatements(ctx, tx, stmts); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func execMigrationStatements(ctx context.Context, q migrationRunner, stmts []string) error {
 	for _, stmt := range stmts {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		if _, err := q.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("exec %q: %w", truncateSQL(stmt), err)
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+type sqlitePragma struct {
+	name  string
+	value int
+}
+
+func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string) error {
+	settings := []sqlitePragma{{name: "foreign_keys"}, {name: "legacy_alter_table"}}
+	for i, p := range settings {
+		if err := conn.QueryRowContext(ctx, "PRAGMA "+p.name).Scan(&settings[i].value); err != nil {
+			return fmt.Errorf("read SQLite %s: %w", p.name, err)
+		}
+	}
+	err := execMigrationStatements(ctx, conn, stmts)
+	if err == nil {
+		return nil
+	}
+
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if restoreErr := rollbackSQLiteScript(cleanup, conn, settings); restoreErr != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return errors.Join(err, fmt.Errorf("clean up SQLite migration: %w", restoreErr))
+	}
+	return err
+}
+
+func rollbackSQLiteScript(ctx context.Context, conn *sql.Conn, settings []sqlitePragma) error {
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		// BEGIN may have failed, or INSERT OR ROLLBACK may have already
+		// ended the transaction. Verify that a fresh transaction can run
+		// before discarding a potentially in-memory database.
+		if _, probeErr := conn.ExecContext(ctx, "BEGIN"); probeErr != nil {
+			return fmt.Errorf("rollback: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+			return fmt.Errorf("rollback probe: %w", err)
+		}
+	}
+	for _, p := range settings {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA %s = %d", p.name, p.value)); err != nil {
+			return fmt.Errorf("restore %s: %w", p.name, err)
+		}
+		// SQLite can silently ignore PRAGMA assignments, including
+		// foreign_keys changes inside a transaction.
+		var got int
+		if err := conn.QueryRowContext(ctx, "PRAGMA "+p.name).Scan(&got); err != nil {
+			return fmt.Errorf("verify %s: %w", p.name, err)
+		}
+		if got != p.value {
+			return fmt.Errorf("restore %s: got %d, want %d", p.name, got, p.value)
+		}
+	}
+	return nil
 }
 
 func scriptManagesOwnTx(stmts []string) bool {
