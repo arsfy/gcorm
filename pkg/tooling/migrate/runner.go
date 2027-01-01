@@ -80,15 +80,20 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		start := time.Now()
 		record := func(q migrationRunner, status string) error {
 			recordCtx := ctx
-			if dialect == "sqlite" && status == "failed" {
+			// SQLite history outside a transaction must survive cancellation
+			// during cleanup. Atomic writes use the transaction's own context.
+			if _, atomic := q.(*sql.Tx); dialect == "sqlite" && !atomic {
 				var cancel context.CancelFunc
 				recordCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
 			}
-			return upsertMigrationRecord(recordCtx, q, dialect, MigrationRecord{
+			return session.record(recordCtx, q, dialect, MigrationRecord{
 				ID: mig.ID, Checksum: mig.Checksum, ExecutionTimeMs: time.Since(start).Milliseconds(), Status: status, ToolVersion: buildinfo.Version(),
 			})
 		}
@@ -99,15 +104,14 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 			// MySQL DDL commits implicitly and cancellation may destroy the
 			// locked connection. Persist a retry barrier before the first SQL.
 			session.discard = true
-			if _, err := session.ExecContext(ctx, "SET SESSION autocommit = 1"); err != nil {
-				return res, fmt.Errorf("enable MySQL migration history writes: %w", err)
-			}
 			if err := record(session, "failed"); err != nil {
 				return res, fmt.Errorf("mark migration %q incomplete: %w", mig.ID, err)
 			}
-			if err := applyMySQLScript(ctx, session.conn, mig.UpSQL); err != nil {
+			if err := applyMySQLScript(ctx, session.conn, mig.UpSQL, session.autocommit); err != nil {
 				return res, fmt.Errorf("apply migration %q: %w", mig.ID, err)
 			}
+		case "sqlite":
+			err = runSQLiteMigration(ctx, db, mig.UpSQL, record)
 		default:
 			err = applyMigrationSQL(ctx, db, dialect, mig.UpSQL)
 		}
@@ -117,7 +121,7 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 			}
 			return res, fmt.Errorf("apply migration %q: %w", mig.ID, err)
 		}
-		if dialect != "postgresql" {
+		if dialect != "postgresql" && dialect != "sqlite" {
 			if err := record(session, "applied"); err != nil {
 				return res, fmt.Errorf("record applied migration %q: %w", mig.ID, err)
 			}
@@ -222,7 +226,7 @@ func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID
 		checksum = checksumString(string(data))
 	}
 
-	return upsertMigrationRecord(ctx, session, dialect, MigrationRecord{
+	return session.record(ctx, session, dialect, MigrationRecord{
 		ID:              migrationID,
 		Checksum:        checksum,
 		ExecutionTimeMs: 0,
@@ -333,7 +337,7 @@ func loadMigrationRecords(ctx context.Context, db migrationRunner) (map[string]M
 	return records, nil
 }
 
-func upsertMigrationRecord(ctx context.Context, db migrationRunner, dialect string, rec MigrationRecord) error {
+func (s *migrationSession) record(ctx context.Context, db migrationRunner, dialect string, rec MigrationRecord) error {
 	switch dialect {
 	case "postgresql":
 		_, err := db.ExecContext(ctx, `INSERT INTO __gco_migrations (id, checksum, execution_time_ms, status, tool_version)
@@ -342,10 +346,30 @@ ON CONFLICT (id) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = now(),
 			rec.ID, rec.Checksum, rec.ExecutionTimeMs, rec.Status, rec.ToolVersion)
 		return err
 	case "mysql":
-		_, err := db.ExecContext(ctx, `INSERT INTO __gco_migrations (id, checksum, execution_time_ms, status, tool_version)
+		const query = `INSERT INTO __gco_migrations (id, checksum, execution_time_ms, status, tool_version)
 VALUES (?, ?, ?, ?, ?)
-ON DUPLICATE KEY UPDATE checksum = VALUES(checksum), applied_at = CURRENT_TIMESTAMP(3), execution_time_ms = VALUES(execution_time_ms), status = VALUES(status), tool_version = VALUES(tool_version)`,
-			rec.ID, rec.Checksum, rec.ExecutionTimeMs, rec.Status, rec.ToolVersion)
+ON DUPLICATE KEY UPDATE checksum = VALUES(checksum), applied_at = CURRENT_TIMESTAMP(3), execution_time_ms = VALUES(execution_time_ms), status = VALUES(status), tool_version = VALUES(tool_version)`
+		// Every pending migration records both failed and applied on the
+		// locked connection. Reuse one statement for the whole deployment.
+		if s.discard && s.history == nil {
+			stmt, err := s.conn.PrepareContext(ctx, query)
+			if err == nil {
+				s.history = stmt
+			}
+		}
+		args := []any{rec.ID, rec.Checksum, rec.ExecutionTimeMs, rec.Status, rec.ToolVersion}
+		var err error
+		if s.history != nil {
+			_, err = s.history.ExecContext(ctx, args...)
+		} else {
+			// Resolve is a single write. Also support drivers configured
+			// for client-side interpolation without prepared statements.
+			_, err = db.ExecContext(ctx, query, args...)
+		}
+		if err == nil && !s.autocommit {
+			// Persist history without changing the script's transaction mode.
+			_, err = s.conn.ExecContext(ctx, "COMMIT AND NO CHAIN NO RELEASE")
+		}
 		return err
 	default: // sqlite
 		_, err := db.ExecContext(ctx, `INSERT INTO __gco_migrations (id, checksum, execution_time_ms, status, tool_version)
@@ -372,21 +396,26 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 		}
 		defer conn.Close()
 		defer conn.Raw(func(any) error { return driver.ErrBadConn })
-		return applyMySQLScript(ctx, conn, script)
+		var autocommit bool
+		if err := conn.QueryRowContext(ctx, "SELECT @@SESSION.autocommit").Scan(&autocommit); err != nil {
+			return err
+		}
+		return applyMySQLScript(ctx, conn, script, autocommit)
 	}
-	stmts := splitSQLStatements(script, dialect)
-	if len(stmts) == 0 {
-		return nil
-	}
+	return runSQLiteMigration(ctx, db, script, nil)
+}
 
-	// SQLite table rebuilds control their transaction and PRAGMAs.
+func runSQLiteMigration(ctx context.Context, db *sql.DB, script string, record func(migrationRunner, string) error) error {
+	stmts := splitSQLStatements(script, "sqlite")
+	// A script may commit before history can be written. A durable failure
+	// marker prevents replay if the process dies or the final write fails.
 	if scriptManagesOwnTx(stmts) {
 		conn, err := db.Conn(ctx)
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
-		return applySQLiteScript(ctx, conn, stmts)
+		return applySQLiteScript(ctx, conn, stmts, record)
 	}
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -397,6 +426,11 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 
 	if err := execMigrationStatements(ctx, tx, stmts); err != nil {
 		return err
+	}
+	if record != nil {
+		if err := record(tx, "applied"); err != nil {
+			return fmt.Errorf("record SQLite migration: %w", err)
+		}
 	}
 	return tx.Commit()
 }
@@ -415,20 +449,70 @@ type sqlitePragma struct {
 	value int
 }
 
-func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string) error {
+// sqliteHistoryCommit returns the COMMIT that can atomically record this
+// script, or -1 if there may be other commits or writes outside the transaction.
+func sqliteHistoryCommit(stmts []string) int {
+	start, commit := 0, len(stmts)-1
+	// Allow the connection-local settings surrounding sqliteRebuildScript.
+	if len(stmts) >= 6 && stmts[0] == "PRAGMA foreign_keys = OFF" &&
+		stmts[2] == "PRAGMA legacy_alter_table = ON" &&
+		stmts[commit-1] == "PRAGMA legacy_alter_table = OFF" && stmts[commit] == "PRAGMA foreign_keys = ON" {
+		start, commit = 1, commit-2
+	}
+	if start >= commit || !strings.EqualFold(stmts[commit], "COMMIT") {
+		return -1
+	}
+	switch strings.ToUpper(stmts[start]) {
+	case "BEGIN", "BEGIN TRANSACTION", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN EXCLUSIVE":
+	default:
+		return -1
+	}
+	for _, stmt := range stmts[start+1 : commit] {
+		if stmt == "PRAGMA legacy_alter_table = ON" {
+			continue
+		}
+		word, _, _ := strings.Cut(stmt, " ")
+		switch strings.ToUpper(word) {
+		case "CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE", "REPLACE", "SELECT":
+		default:
+			return -1
+		}
+	}
+	return commit
+}
+
+func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string, record func(migrationRunner, string) error) error {
+	commit := -1
+	if record != nil {
+		commit = sqliteHistoryCommit(stmts)
+		if commit < 0 {
+			if err := record(conn, "failed"); err != nil {
+				return fmt.Errorf("mark SQLite migration incomplete: %w", err)
+			}
+		}
+	}
 	settings := []sqlitePragma{{name: "foreign_keys"}, {name: "legacy_alter_table"}}
 	for i, p := range settings {
 		if err := conn.QueryRowContext(ctx, "PRAGMA "+p.name).Scan(&settings[i].value); err != nil {
 			return fmt.Errorf("read SQLite %s: %w", p.name, err)
 		}
 	}
-	err := execMigrationStatements(ctx, conn, stmts)
+	var err error
+	if commit >= 0 {
+		err = execMigrationStatements(ctx, conn, stmts[:commit])
+		if err == nil {
+			err = record(conn, "applied")
+		}
+		stmts = stmts[commit:]
+	}
+	if err == nil {
+		err = execMigrationStatements(ctx, conn, stmts)
+	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err == nil {
-		// SQLite rejects nested BEGIN. A successful script must have ended
-		// its transaction before we can record it as applied. Roll back
-		// either this empty probe or the unfinished script below.
+		// SQLite rejects nested BEGIN. Roll back either this empty probe
+		// or the unfinished script before returning the connection.
 		if _, probeErr := conn.ExecContext(cleanup, "BEGIN"); probeErr != nil {
 			err = fmt.Errorf("verify SQLite migration ended its transaction: %w", probeErr)
 		}
@@ -436,6 +520,9 @@ func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string) erro
 	if restoreErr := rollbackSQLiteScript(cleanup, conn, settings); restoreErr != nil {
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		return errors.Join(err, fmt.Errorf("clean up SQLite migration: %w", restoreErr))
+	}
+	if err == nil && record != nil && commit < 0 {
+		return record(conn, "applied")
 	}
 	return err
 }
@@ -453,12 +540,19 @@ func rollbackSQLiteScript(ctx context.Context, conn *sql.Conn, settings []sqlite
 		}
 	}
 	for _, p := range settings {
+		// Rebuild scripts normally restore both settings themselves.
+		var got int
+		if err := conn.QueryRowContext(ctx, "PRAGMA "+p.name).Scan(&got); err != nil {
+			return fmt.Errorf("read %s: %w", p.name, err)
+		}
+		if got == p.value {
+			continue
+		}
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA %s = %d", p.name, p.value)); err != nil {
 			return fmt.Errorf("restore %s: %w", p.name, err)
 		}
 		// SQLite can silently ignore PRAGMA assignments, including
 		// foreign_keys changes inside a transaction.
-		var got int
 		if err := conn.QueryRowContext(ctx, "PRAGMA "+p.name).Scan(&got); err != nil {
 			return fmt.Errorf("verify %s: %w", p.name, err)
 		}

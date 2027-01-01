@@ -127,6 +127,9 @@ func runDiff(args []string) error {
 		return err
 	}
 	newSchema := loaded.Schema
+	if err := schemautil.ValidateImplicitPostgresNames(newSchema); err != nil {
+		return err
+	}
 
 	// Load previous schema (nil when no prior migrations exist).
 	prevSchema, err := loadPreviousSchema(migrationDir)
@@ -263,6 +266,9 @@ func runInitSQL(args []string) error {
 		return err
 	}
 	newSchema := loaded.Schema
+	if err := schemautil.ValidateImplicitPostgresNames(newSchema); err != nil {
+		return err
+	}
 
 	cs := Diff(nil, newSchema)
 	if cs.Err != nil {

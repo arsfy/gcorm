@@ -52,9 +52,15 @@ func (MySQL) RewriteLimitOffset(limit, offset *int) string {
 	return sb.String()
 }
 
-// ER_SIGNAL_EXCEPTION carries application-defined text. It must not be
-// classified from keywords in that text, even when it resembles a server error.
-const mysqlSignalException = 1644
+// User signals and invalid CHECK definitions are not row violations,
+// even if a wrapper adds text like "constraint failed".
+func skipMySQLFallback(code uint16) bool {
+	switch code {
+	case 1644, 3814, 3820, 3822:
+		return true
+	}
+	return false
+}
 
 func (MySQL) ClassifyError(err error) *runtime.DBError {
 	if err == nil {
@@ -75,7 +81,7 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 	// without importing a specific MySQL driver into pkg/runtime/dialect.
 	driverCode, driverMsg, hasDriver := mysqlErrorFromDriver(err)
 	if hasDriver {
-		if driverCode == mysqlSignalException {
+		if skipMySQLFallback(driverCode) {
 			return nil
 		}
 		if classified := classifyMySQLCode(err, driverCode, driverMsg); classified != nil {
@@ -85,7 +91,7 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 
 	msg := err.Error()
 	if code, ok := extractMySQLErrorNumber(msg); ok && code != driverCode {
-		if code == mysqlSignalException {
+		if skipMySQLFallback(code) {
 			return nil
 		}
 		if classified := classifyMySQLCode(err, code, msg); classified != nil {
@@ -93,8 +99,8 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 		}
 	}
 
-	// A wrapper can hide the driver's message while still unwrapping to it.
-	if driverMsg != "" && !strings.Contains(msg, driverMsg) {
+	// Match the driver's own message before considering wrapper text.
+	if driverMsg != "" {
 		if classified := classifyMySQLMessage(err, driverMsg); classified != nil {
 			return classified
 		}
@@ -121,7 +127,7 @@ func classifyMySQLMessage(err error, msg string) *runtime.DBError {
 	case containsAny(msg, "cannot be null"):
 		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
 
-	case containsAny(msg, "check constraint") && containsAny(msg, "is violated", "constraint violated", "constraint violation", "constraint failed"):
+	case mysqlCheckViolation(msg):
 		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
 
 	case containsAny(msg, "deadlock found when trying to get lock", "deadlock detected"):
@@ -144,6 +150,23 @@ func classifyMySQLMessage(err error, msg string) *runtime.DBError {
 	}
 
 	return nil
+}
+
+func mysqlCheckViolation(msg string) bool {
+	_, rest, ok := strings.Cut(strings.ToLower(msg), "check constraint ")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	if len(rest) > 0 && strings.ContainsRune("'`\"", rune(rest[0])) {
+		_, rest, ok = strings.Cut(rest[1:], rest[:1])
+		if !ok {
+			return false
+		}
+		rest = strings.TrimSpace(rest)
+	}
+	return strings.HasPrefix(rest, "is violated") || strings.HasPrefix(rest, "violated") ||
+		strings.HasPrefix(rest, "violation") || strings.HasPrefix(rest, "failed")
 }
 
 func mysqlErrorFromDriver(err error) (uint16, string, bool) {

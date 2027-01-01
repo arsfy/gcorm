@@ -236,6 +236,20 @@ func TestMySQLGeneratedClientExecRowsAffected(t *testing.T) {
 	}
 }
 
+func TestMySQLGeneratedClientRawAutoKey(t *testing.T) {
+	c := openTestMySQLClient(t)
+	ctx, f := t.Context(), query.User
+	for _, v := range []any{"0", []byte("0"), "00", float64(0)} {
+		key, set := f.Id.Equals(0), f.Id.Set(0)
+		key.Value, set.Value = v, v
+		create := []query.UserSetClause{set, f.Email.Set("raw@x")}
+		if n, err := c.User.UpsertOneExec(ctx, f.AND(key), create, nil); err == nil || n != 0 || !strings.Contains(err.Error(), "integer") {
+			t.Fatalf("input %T: n=%d err=%v", v, n, err)
+		}
+	}
+	if n, err := c.User.Count(ctx); n != 0 || err != nil { t.Fatal(n,err) }
+}
+
 func TestMySQLGeneratedClientUpsertZeroAutoID(t *testing.T) {
 	for _, op := range []string{"one", "exec", "if"} {
 		t.Run(op, func(t *testing.T) {

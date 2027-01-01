@@ -508,7 +508,7 @@ var (
 		"uniqueFields":      uniqueFields,
 		"sqliteRowID":       sqliteRowID,
 		"autoIntKey":        autoIntKey,
-		"mysqlZeroAutoKey":  mysqlZeroAutoKey,
+		"mysqlAutoColumn":   mysqlAutoColumn,
 		"upsertKeys":        upsertKeyLiterals,
 		"hasRelations":      hasRelationFields,
 		"createInputValues": createInputValues,
@@ -1038,13 +1038,13 @@ func autoIntKey(f *ir.Field) bool {
 	return isIntScalar(f) && (f.Identity != "" || f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "autoincrement")
 }
 
-func mysqlZeroAutoKey(m *ir.Model) string {
+func mysqlAutoColumn(m *ir.Model) string {
 	for _, f := range m.ScalarFields() {
 		if autoIntKey(f) {
-			return fmt.Sprintf("zeroAutoKey(where, %q)", columnName(f))
+			return fmt.Sprintf("%q", columnName(f))
 		}
 	}
-	return "false"
+	return ""
 }
 
 // SQLite's three hidden rowid aliases can each be shadowed by a mapped

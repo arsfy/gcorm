@@ -338,3 +338,61 @@ func TestNormalizeMySQLMigrateURL(t *testing.T) {
 		t.Fatalf("passthrough = (%q, %v), want %q", got2, err, dsn)
 	}
 }
+
+func TestDeploySQLiteCancelAfterCommit(t *testing.T) {
+	for _, script := range []string{
+		"BEGIN IMMEDIATE; INSERT INTO probe VALUES (1); COMMIT;",
+		"BEGIN; COMMIT; INSERT INTO probe VALUES (1);",
+	} {
+		t.Run(script, func(t *testing.T) {
+			db := openSQLiteMigrationDB(t)
+			applySQLiteMigration(t, db, "CREATE TABLE probe(v INTEGER)")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			begins := 0
+			setMigrationAuthorizer(t, db, func(action sqlite.AuthorizerActionCode, name, _, _, _ string) sqlite.AuthorizerReturnCode {
+				if action == sqlite.AuthTransaction && name == "BEGIN" {
+					begins++
+					if begins == 2 {
+						cancel() // The script committed. Cleanup is probing the connection.
+					}
+				}
+				return sqlite.AuthorizerOK
+			})
+			dir := singleMigrationDir(t, script)
+			if _, err := Deploy(ctx, db, "sqlite", dir); err != nil || ctx.Err() == nil {
+				t.Fatalf("deploy after commit: %v, context: %v", err, ctx.Err())
+			}
+			checkSQLiteMigrationString(t, db, "SELECT status FROM __gco_migrations", "applied")
+			if res, err := Deploy(t.Context(), db, "sqlite", dir); err != nil || len(res.Skipped) != 1 {
+				t.Fatal(res, err)
+			}
+			checkSQLiteMigrationString(t, db, "SELECT COUNT(*) FROM probe", "1")
+		})
+	}
+}
+
+func TestDeploySQLiteHistoryFailure(t *testing.T) {
+	const insert = "INSERT INTO probe VALUES(1);"
+	for _, tc := range []struct{ name, script, rows string }{
+		{"ordinary", insert, "0"},
+		{"generated rebuild", sqliteRebuildScript(insert), "0"},
+		{"custom", "BEGIN; " + insert + " COMMIT;", "0"},
+		{"outside transaction", "BEGIN; COMMIT; " + insert, "1"},
+		{"multiple commits", sqliteRebuildScript(insert + " COMMIT; BEGIN;"), "1"},
+	} {
+		db := openSQLiteMigrationDB(t)
+		applySQLiteMigration(t, db, CreateMigrationsTable("sqlite"))
+		applySQLiteMigration(t, db, "CREATE TABLE probe(v INTEGER)")
+		applySQLiteMigration(t, db, "CREATE TRIGGER reject_success BEFORE INSERT ON __gco_migrations WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT, 'history unavailable'); END")
+		dir := singleMigrationDir(t, tc.script)
+		if _, err := Deploy(t.Context(), db, "sqlite", dir); err == nil || !strings.Contains(err.Error(), "history unavailable") {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		checkSQLiteMigrationString(t, db, "SELECT COUNT(*) FROM probe", tc.rows)
+		checkSQLiteMigrationString(t, db, "SELECT status FROM __gco_migrations", "failed")
+		if _, err := Deploy(t.Context(), db, "sqlite", dir); err == nil || !strings.Contains(err.Error(), "failed state") {
+			t.Fatal(err)
+		}
+	}
+}

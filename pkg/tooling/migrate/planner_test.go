@@ -1961,3 +1961,22 @@ func TestIndexOwnershipKeyAliasesAndUnsupportedDiagnostics(t *testing.T) {
 		after.Indexes = []*ir.Index{{Name: "manual"}}
 	}
 }
+
+func TestDiffWithoutTargetDatasource(t *testing.T) {
+	m := testModel("Item", testField("id", "Int"))
+	m.Indexes = []*ir.Index{{Name: strings.Repeat("i", 64), Fields: []string{"id"}}}
+	target := &ir.Schema{Models: []*ir.Model{m}}
+	for _, dialect := range []string{"sqlite", "mysql"} {
+		gen := DDLGenerator{Dialect: dialect, Schema: target}
+		for _, old := range []*ir.Schema{nil, {Datasource: &ir.Datasource{Provider: dialect}}} {
+			cs := Diff(old, target)
+			up := gen.GenerateUp(cs)
+			if cs.Err != nil || !strings.Contains(up, m.Indexes[0].Name) {
+				t.Fatalf("%s: %s, %v", dialect, up, cs.Err)
+			}
+			if dialect == "sqlite" {
+				applySQLiteMigration(t, openSQLiteMigrationDB(t), up)
+			}
+		}
+	}
+}

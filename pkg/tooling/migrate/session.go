@@ -21,9 +21,11 @@ type migrationRunner interface {
 
 type migrationSession struct {
 	migrationRunner
-	conn    *sql.Conn
-	discard bool
-	close   func() error
+	conn       *sql.Conn
+	discard    bool
+	autocommit bool
+	history    *sql.Stmt
+	close      func() error
 }
 
 // Lock before creating or reading history. PostgreSQL and MySQL hold their
@@ -72,13 +74,21 @@ func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, local
 				// A script can change arbitrary session variables, not just
 				// foreign_key_checks. Never pool a script execution session.
 				defer conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+			// A history SELECT alone can start a transaction with autocommit off.
+			if s.discard || !s.autocommit {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
-				if _, err := conn.ExecContext(cleanup, "ROLLBACK"); err != nil {
+				if _, err := conn.ExecContext(cleanup, "ROLLBACK AND NO CHAIN NO RELEASE"); err != nil {
+					_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 					return fmt.Errorf("rollback MySQL session: %w", err)
 				}
 			}
 			return mysqllock.Release(ctx, conn)
+		}
+		if err := conn.QueryRowContext(ctx, "SELECT @@SESSION.autocommit").Scan(&s.autocommit); err != nil {
+			s.discard = true
+			return nil, errors.Join(fmt.Errorf("read MySQL autocommit: %w", err), s.close())
 		}
 	case "sqlite":
 		release, err := lockSQLiteDeployment(ctx, db)
@@ -94,6 +104,9 @@ func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, local
 }
 
 func (s *migrationSession) finish(err *error) {
+	if s.history != nil {
+		s.history.Close()
+	}
 	if releaseErr := s.close(); releaseErr != nil {
 		*err = errors.Join(*err, fmt.Errorf("unlock migration session: %w", releaseErr))
 	}

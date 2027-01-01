@@ -236,3 +236,83 @@ DO SLEEP(2);`)
 		t.Fatal(res, err)
 	}
 }
+
+func TestMySQLMigrateTransactionModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, params, script, status string
+		rows                         int
+	}{
+		{"rollback", "&autocommit=0", "INSERT INTO probe VALUES(1); ROLLBACK;", "applied", 0},
+		{"commit", "&autocommit=0", "INSERT INTO probe VALUES(1); COMMIT;", "applied", 1},
+		{"duplicate", "&autocommit=0", "INSERT INTO probe VALUES(1); INSERT INTO probe VALUES(1);", "failed", 0},
+		{"unfinished", "&autocommit=0", "INSERT INTO probe VALUES(1);", "failed", 0},
+		{"chain", "", "START TRANSACTION; INSERT INTO probe VALUES(1); COMMIT AND CHAIN;", "applied", 1},
+		{"commented chain", "", "START TRANSACTION; INSERT INTO probe VALUES(1); COMMIT /* end */ AND CHAIN;", "applied", 1},
+		{"default chain", "&completion_type=1", "START TRANSACTION; INSERT INTO probe VALUES(1); COMMIT;", "applied", 1},
+		{"change mode", "", "SET autocommit=0; INSERT INTO probe VALUES(1); COMMIT;", "applied", 1},
+		{"mode left open", "", "SET autocommit=0; INSERT INTO probe VALUES(1);", "failed", 0},
+		{"chained manual", "&autocommit=0&completion_type=1", "INSERT INTO probe VALUES(1); COMMIT;", "applied", 1},
+		{"rollback chain", "", "START TRANSACTION; INSERT INTO probe VALUES(1); ROLLBACK AND CHAIN;", "applied", 0},
+		{"work after chain", "", "START TRANSACTION; INSERT INTO probe VALUES(1); COMMIT AND CHAIN; INSERT INTO probe VALUES(2);", "failed", 1},
+		{"savepoint", "", "START TRANSACTION; INSERT INTO probe VALUES(1); SAVEPOINT sp; ROLLBACK TO SAVEPOINT sp;", "failed", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other, dsn, _ := openTestMySQLMigrationDB(t)
+			if _, err := other.Exec("CREATE TABLE probe(v INT PRIMARY KEY) ENGINE=InnoDB"); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("mysql", dsn+tc.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			dir := singleMigrationDir(t, tc.script)
+			_, err = Deploy(t.Context(), db, "mysql", dir)
+			if (err == nil) != (tc.status == "applied") {
+				t.Fatalf("deploy: %v", err)
+			}
+			check := func(want string) {
+				t.Helper()
+				var status string
+				var rows int
+				err := other.QueryRow("SELECT status, (SELECT COUNT(*) FROM probe) FROM __gco_migrations WHERE id='rebuild'").Scan(&status, &rows)
+				if err != nil || status != want || rows != tc.rows {
+					t.Fatalf("status=%q rows=%d err=%v", status, rows, err)
+				}
+			}
+			check(tc.status)
+			if tc.status == "failed" {
+				for _, action := range []string{"rolled_back", "applied"} {
+					if err := Resolve(t.Context(), db, "mysql", dir, "rebuild", action); err != nil {
+						t.Fatal(err)
+					}
+					check(action)
+				}
+			}
+		})
+	}
+}
+
+func TestMySQLMigrateRestoresAutocommitBetweenScripts(t *testing.T) {
+	other, dsn, _ := openTestMySQLMigrationDB(t)
+	db, err := sql.Open("mysql", dsn+"&autocommit=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	dir := singleMigrationDir(t, "CREATE TABLE probe(v INT); SET autocommit=1; INSERT INTO probe VALUES(1);")
+	next := singleMigrationDir(t, "INSERT INTO probe VALUES(2); ROLLBACK;")
+	if err := os.Rename(filepath.Join(next, "rebuild"), filepath.Join(dir, "second")); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := Deploy(t.Context(), db, "mysql", dir); err != nil || len(result.Applied) != 2 {
+		t.Fatal(result, err)
+	}
+	var rows, applied int
+	err = other.QueryRow("SELECT (SELECT COUNT(*) FROM probe), COUNT(*) FROM __gco_migrations WHERE status='applied'").Scan(&rows, &applied)
+	if err != nil || rows != 1 || applied != 2 {
+		t.Fatal(rows, applied, err)
+	}
+}

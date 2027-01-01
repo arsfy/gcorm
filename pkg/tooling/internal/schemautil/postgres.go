@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
@@ -80,6 +81,38 @@ func EnsurePostgresNamespace(ctx context.Context, db namespaceRunner, name strin
 		return fmt.Errorf("check postgresql schema %q: %w", name, err)
 	case !allowed:
 		return fmt.Errorf("postgresql schema %q requires USAGE", name)
+	}
+	return nil
+}
+
+// ValidateImplicitPostgresNames checks provider-neutral schemas only when
+// the command has selected its PostgreSQL default.
+func ValidateImplicitPostgresNames(schema *ir.Schema) error {
+	if schema == nil || schema.Datasource != nil && schema.Datasource.Provider != "" {
+		return nil
+	}
+	for _, m := range schema.Models {
+		check := func(kind, name string) error {
+			if len(name) > sqlname.MaxIdentifierBytes {
+				return fmt.Errorf("%s %s name %q exceeds the PostgreSQL limit of %d bytes", m.Name, kind, name, sqlname.MaxIdentifierBytes)
+			}
+			return nil
+		}
+		for _, t := range m.Triggers {
+			if err := check("trigger", t.Name); err != nil {
+				return err
+			}
+		}
+		for _, idx := range m.Indexes {
+			if err := check("index", idx.Name); err != nil {
+				return err
+			}
+		}
+		for _, key := range m.UniqueConstraints {
+			if err := check("unique constraint", key.Name); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

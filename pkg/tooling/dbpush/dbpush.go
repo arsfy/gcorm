@@ -725,6 +725,9 @@ func detectProvider(schema *ir.Schema) (string, error) {
 	if schema != nil && schema.Datasource != nil && schema.Datasource.Provider != "" {
 		provider = schema.Datasource.Provider
 	}
+	if err := schemautil.ValidateImplicitPostgresNames(schema); err != nil {
+		return "", err
+	}
 	if !isSupportedProvider(provider) {
 		return "", fmt.Errorf("db push supports postgresql, mysql, and sqlite; got %q", provider)
 	}

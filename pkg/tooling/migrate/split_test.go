@@ -84,6 +84,7 @@ INSERT INTO probe VALUES ('done');`
 
 func FuzzSplitSQLStatements(f *testing.F) {
 	for _, seed := range []string{
+		unicodeEmptyScript,
 		"SELECT 'one;two'; SELECT 2;",
 		"CREATE TEMP TRIGGER t AFTER INSERT ON x BEGIN SELECT CASE WHEN 1 THEN 2 END; END;",
 		"DELIMITER //\nCREATE TRIGGER t BEFORE UPDATE ON x FOR EACH ROW BEGIN SET @x=1; END//\nDELIMITER ;",
@@ -97,11 +98,35 @@ func FuzzSplitSQLStatements(f *testing.F) {
 		} {
 			for len(s.script) > 0 {
 				before := s.script
-				stmt := s.next()
+				stmt, ok := s.next()
+				if !ok && s.script != "" || ok && stmt == "" {
+					t.Fatalf("unexpected end of script %q, remainder %q", before, s.script)
+				}
 				if len(s.script) >= len(before) || !strings.Contains(before[:len(before)-len(s.script)], stmt) {
 					t.Fatalf("splitter failed to consume a statement from %q", before)
 				}
 			}
 		}
 	})
+}
+
+func TestSQLiteUnicodeEmptyStatements(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	if _, err := Deploy(t.Context(), db, "sqlite", singleMigrationDir(t, unicodeEmptyScript)); err != nil {
+		t.Fatal(err)
+	}
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM probe", "2")
+}
+
+const unicodeEmptyScript = "CREATE TABLE probe(v INT); INSERT INTO probe VALUES (1);\u00a0;\u3000; INSERT INTO probe VALUES (2);"
+
+func TestMySQLMigrateUnicodeEmptyStatements(t *testing.T) {
+	db, _, _ := openTestMySQLMigrationDB(t)
+	if _, err := Deploy(t.Context(), db, "mysql", singleMigrationDir(t, unicodeEmptyScript)); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM probe").Scan(&n); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
 }

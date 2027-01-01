@@ -63,17 +63,27 @@ const mysqlUpsertHelpers = mysqlAutoKeyHelper + mysqlUpsertStart + mysqlCheckZer
 
 const mysqlAutoKeyHelper = `
 // checkUpsertTarget has already verified the predicate and non-null values.
-func zeroAutoKey[W predicateType](where W, column string) bool {
+func zeroAutoKey[W predicateType](where W, column string) (bool, error) {
 	w := predicateData(where)
 	if w.Field == "__AND__" {
 		for _, sub := range w.Value.([]W) {
-			if zeroAutoKey(sub, column) {
-				return true
+			if zero, err := zeroAutoKey(sub, column); err != nil || zero {
+				return zero, err
 			}
 		}
-		return false
 	}
-	return w.Field == column && reflect.Indirect(reflect.ValueOf(w.Value)).IsZero()
+	if w.Field != column {
+		return false, nil
+	}
+	// Public clauses can also carry strings or bytes that MySQL coerces to zero.
+	v := reflect.Indirect(reflect.ValueOf(w.Value))
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return v.Int() == 0, nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return v.Uint() == 0, nil
+	}
+	return false, fmt.Errorf("auto-increment conflict key %s requires an integer", column)
 }
 `
 

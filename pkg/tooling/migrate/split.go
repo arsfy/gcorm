@@ -10,7 +10,7 @@ type sqlSplitter struct {
 func splitSQLStatements(script, dialect string) []string {
 	s := sqlSplitter{script: script, mysql: dialect == "mysql"}
 	var stmts []string
-	for stmt := s.next(); stmt != ""; stmt = s.next() {
+	for stmt, ok := s.next(); ok; stmt, ok = s.next() {
 		stmts = append(stmts, stmt)
 	}
 	return stmts
@@ -18,7 +18,7 @@ func splitSQLStatements(script, dialect string) []string {
 
 // Read only one statement at a time. A MySQL SET can change the quoting
 // rules for the very next statement, even inside a DELIMITER block.
-func (s *sqlSplitter) next() string {
+func (s *sqlSplitter) next() (string, bool) {
 	script, mysql := s.script, s.mysql
 	if s.delimiter == "" {
 		s.delimiter = ";"
@@ -66,8 +66,12 @@ func (s *sqlSplitter) next() string {
 			if state == body || state == afterSemi {
 				state = afterSemi
 			} else if start >= 0 {
-				s.script = script[i+len(s.delimiter):]
-				return strings.TrimSpace(script[start:i])
+				// TrimSpace also recognizes non-ASCII spaces tokenized as words.
+				if stmt := strings.TrimSpace(script[start:i]); stmt != "" {
+					s.script = script[i+len(s.delimiter):]
+					return stmt, true
+				}
+				start, state = -1, initial
 			}
 			i += len(s.delimiter)
 			continue
@@ -129,9 +133,10 @@ func (s *sqlSplitter) next() string {
 	}
 	s.script = ""
 	if start < 0 {
-		return ""
+		return "", false
 	}
-	return strings.TrimSpace(script[start:])
+	stmt := strings.TrimSpace(script[start:])
+	return stmt, stmt != ""
 }
 
 func sqlWordByte(c byte) bool {

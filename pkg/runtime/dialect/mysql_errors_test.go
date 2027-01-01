@@ -80,7 +80,7 @@ func TestMySQLCheckDefinitionErrors(t *testing.T) {
 		3822: "Duplicate check constraint name 'positive'.",
 	} {
 		e := &mysql.MySQLError{Number: code, Message: msg}
-		for _, err := range []error{e, errors.New(e.Error())} {
+		for _, err := range []error{e, errors.New(e.Error()), fmt.Errorf("adding constraint failed: %w", e), errors.New("adding constraint failed: " + e.Error())} {
 			if got := (MySQL{}).ClassifyError(err); got != nil {
 				t.Errorf("ClassifyError(%v) = %v, want nil", err, got)
 			}
@@ -95,6 +95,7 @@ func TestMySQLClassifyErrorMessageFallback(t *testing.T) {
 		want gcoerr.ErrorCode
 	}{
 		{"driver timeout", &mysql.MySQLError{Number: 60000, Message: "Lock wait timeout exceeded"}, gcoerr.CodeTimeout},
+		{"named check", errors.New("Check constraint 'positive' violated"), gcoerr.CodeCheckViolation},
 		{"check failure", errors.New("Check constraint 'positive' is violated."), gcoerr.CodeCheckViolation},
 		{"hidden driver message", numberedOrderError{Message: "save failed", cause: &mysql.MySQLError{Number: 60000, Message: "Deadlock detected"}}, gcoerr.CodeDeadlock},
 		{"text with SQLSTATE", errors.New("insert: Error 60000 (23000): Duplicate entry 'a' for key 'users.email'"), gcoerr.CodeUniqueViolation},
