@@ -69,15 +69,30 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 
 	// Prefer structured MySQL driver error numbers (*mysql.MySQLError.Number)
 	// without importing a specific MySQL driver into pkg/runtime/dialect.
-	if code, msg, ok := mysqlErrorFromDriver(err); ok {
-		return classifyMySQLCode(err, code, msg)
+	driverCode, driverMsg, hasDriver := mysqlErrorFromDriver(err)
+	if hasDriver {
+		if classified := classifyMySQLCode(err, driverCode, driverMsg); classified != nil {
+			return classified
+		}
 	}
 
 	msg := err.Error()
-	if code, ok := extractMySQLErrorNumber(msg); ok {
-		return classifyMySQLCode(err, code, msg)
+	if code, ok := extractMySQLErrorNumber(msg); ok && code != driverCode {
+		if classified := classifyMySQLCode(err, code, msg); classified != nil {
+			return classified
+		}
 	}
 
+	// A wrapper can hide the driver's message while still unwrapping to it.
+	if driverMsg != "" && !strings.Contains(msg, driverMsg) {
+		if classified := classifyMySQLMessage(err, driverMsg); classified != nil {
+			return classified
+		}
+	}
+	return classifyMySQLMessage(err, msg)
+}
+
+func classifyMySQLMessage(err error, msg string) *runtime.DBError {
 	switch {
 	case containsAny(msg, "duplicate entry"):
 		e := gcoerr.Wrap(err, gcoerr.CodeUniqueViolation, "unique constraint violated")

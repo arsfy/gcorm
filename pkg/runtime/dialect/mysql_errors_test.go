@@ -61,6 +61,33 @@ func TestMySQLClassifyErrorFindsDriverInChain(t *testing.T) {
 	}
 }
 
+func TestMySQLClassifyErrorMessageFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want gcoerr.ErrorCode
+	}{
+		{"driver timeout", &mysql.MySQLError{Number: 60000, Message: "Lock wait timeout exceeded"}, gcoerr.CodeTimeout},
+		{"hidden driver message", numberedOrderError{Message: "save failed", cause: &mysql.MySQLError{Number: 60000, Message: "Deadlock detected"}}, gcoerr.CodeDeadlock},
+		{"text with SQLSTATE", errors.New("insert: Error 60000 (23000): Duplicate entry 'a' for key 'users.email'"), gcoerr.CodeUniqueViolation},
+		{"mapped driver code wins", &mysql.MySQLError{Number: 1213, Message: "Lock wait timeout exceeded"}, gcoerr.CodeDeadlock},
+		{"mapped text code wins", errors.New("Error 1205: deadlock detected"), gcoerr.CodeTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MySQL{}.ClassifyError(tc.err)
+			if got == nil || got.Code != tc.want || got.Cause != tc.err {
+				t.Fatalf("ClassifyError(%v) = %+v, want %v with original cause", tc.err, got, tc.want)
+			}
+			if tc.want == gcoerr.CodeUniqueViolation && got.Meta["constraint"] != "users.email" {
+				t.Fatalf("lost constraint metadata: %v", got.Meta)
+			}
+		})
+	}
+	if got := (MySQL{}).ClassifyError(&mysql.MySQLError{Number: 60000, Message: "unknown failure"}); got != nil {
+		t.Fatalf("unexpected classification: %+v", got)
+	}
+}
+
 func TestMySQLDriverFieldsAreNotPromoted(t *testing.T) {
 	type wrapper struct{ *mysql.MySQLError }
 	for _, err := range []error{wrapper{}, wrapper{&mysql.MySQLError{Number: 1213}}} {
