@@ -294,6 +294,13 @@ model Post {
 
   @@map("posts")
 }
+
+model Rollup {
+  id    Int @id
+  value Int
+
+  @@map("ExClUdEd")
+}
 `
 	ds, err := parser.ParseMulti(map[string][]byte{"schema.gcorm": []byte(schemaSrc)})
 	if err != nil {
@@ -333,7 +340,7 @@ model Post {
 	if err != nil {
 		t.Fatalf("generated SQLite E2E tests failed: %v\n%s", err, output)
 	}
-	for _, name := range []string{"TestConditionalDefaults", "TestE2ECountsAndExec"} {
+	for _, name := range []string{"TestConditionalDefaults", "TestE2ECountsAndExec", "TestE2EExcludedTable"} {
 		if !bytes.Contains(output, []byte("--- PASS: "+name+" (")) {
 			t.Fatalf("missing SQLite result for %s\n%s", name, output)
 		}
@@ -432,6 +439,34 @@ func TestConditionalDefaults(t *testing.T) {
 		[]query.UserSetClause{f.Score.SetExcluded()}, f.Score.LtExcluded())
 	if err != nil || ok || row != nil {
 		t.Fatal(row, ok, err)
+	}
+}
+
+func TestE2EExcludedTable(t *testing.T) {
+	c := openTestSQLiteClient(t)
+	ctx, f := t.Context(), query.Rollup
+	if _, err := c.DB().ExecContext(ctx, "CREATE TABLE excluded (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	key := f.Id.Equals(1)
+	create := []query.RollupSetClause{f.Id.Set(1), f.Value.Set(10)}
+	update := []query.RollupSetClause{f.Value.SetExcluded()}
+	if n, err := c.Rollup.UpsertOneExec(ctx, key, create, nil); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	create[1] = f.Value.Set(20)
+	if row, err := c.Rollup.UpsertOne(ctx, key, create, update); err != nil || row == nil || row.Value != 20 {
+		t.Error("UpsertOne", row, err)
+	}
+	create[1] = f.Value.Set(30)
+	if n, err := c.Rollup.UpsertOneExec(ctx, key, create, update); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if row, err := c.Rollup.FindUnique(ctx, key); err != nil || row == nil || row.Value != 30 {
+		t.Error("UpsertOneExec", row, err)
+	}
+	if n, err := c.Rollup.UpsertOneExec(ctx, f.Id.Equals(2), create, nil); err == nil || n != 0 {
+		t.Error("accepted mismatched conflict key", n, err)
 	}
 }
 

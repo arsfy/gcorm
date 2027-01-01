@@ -479,7 +479,7 @@ func TestUpdateOneDeleteOneLimitToSingleRow(t *testing.T) {
 	}
 }
 
-func TestConditionalNilKey(t *testing.T) {
+func TestUpsertNilKey(t *testing.T) {
 	for _, dialect := range []string{"postgresql", "sqlite", "mysql"} {
 		c := openFeatureClient(t, dialect)
 		key := query.AccountWhereClause{Field: "code", Operator: "=", Value: []byte(nil)}
@@ -488,6 +488,9 @@ func TestConditionalNilKey(t *testing.T) {
 			[]query.AccountSetClause{query.Account.Note.Set("changed")}, query.Account.Note.IsNull())
 		if err == nil || ok || len(captured()) != 0 {
 			t.Fatalf("%s accepted a typed nil key: %v", dialect, err)
+		}
+		if n, err := c.Account.UpsertOneExec(t.Context(), key, create, nil); err == nil || n != 0 || len(captured()) != 0 {
+			t.Fatalf("%s UpsertOneExec accepted a typed nil key: %v", dialect, err)
 		}
 	}
 }
@@ -566,7 +569,7 @@ func TestUpsertConflictTargets(t *testing.T) {
 			c := openFeatureClient(t, dialect)
 			nick := "nick"
 			for _, field := range []query.AccountWhereClause{query.Account.Nickname.Equals(&nick), query.Account.Email.Equals("a@x")} {
-				create := []query.AccountSetClause{query.Account.Email.Set("a@x")}
+				create := []query.AccountSetClause{query.Account.Email.Set("a@x"), query.Account.Nickname.Set(nick)}
 				_, err := c.Account.UpsertOne(ctx, field, create, nil)
 				if err == nil || !strings.Contains(err.Error(), "global unique key") || len(captured()) != 0 {
 					t.Fatalf("unexpected conflict target: %v, statements: %v", err, captured())

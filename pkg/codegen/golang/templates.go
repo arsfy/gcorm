@@ -2277,8 +2277,8 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 		args = append(args, encode{{$model.Name}}Value(a.client, s.Field, s.Value))
 	}
 	q := "INSERT INTO " + quoted{{$model.Name}}Table(a.client)
-{{- if eq (tableName $model) "excluded"}}
-	if a.client.dialect == "postgresql" || (condition != nil && a.client.dialect != "mysql") {
+{{- if equalFold (tableName $model) "excluded"}}
+	if a.client.dialect != "mysql" {
 {{- else}}
 	if condition != nil && a.client.dialect != "mysql" {
 {{- end}}
@@ -2291,7 +2291,7 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 	}
 	var conflictCols []string
 	if err := appendConflictCols(nil, a.client, where, quote{{$model.Name}}Field, &conflictCols, nil); err != nil { return nil, err }
-	if condition != nil || a.client.dialect == "mysql" {
+	if condition != nil || affected != nil || a.client.dialect == "mysql" {
 		if err := checkUpsertTarget(where, create, update, condition != nil, {{upsertKeys $model}}); err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 		}

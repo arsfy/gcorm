@@ -500,6 +500,7 @@ var (
 		"quote":             func(s string) string { return fmt.Sprintf("%q", s) },
 		"quoteTagValue":     func(s string) string { return strings.ReplaceAll(fmt.Sprintf("%q", s), "`", `\x60`) },
 		"tableName":         func(m *ir.Model) string { return m.TableName() },
+		"equalFold":         strings.EqualFold,
 		"columnCSV":         columnCSV,
 		"scanFields":        scanFieldsStr,
 		"columnName":        columnName,

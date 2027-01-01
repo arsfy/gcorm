@@ -565,6 +565,29 @@ func TestBuilderExecAndCounts(t *testing.T) {
 			t.Fatal(statements)
 		}
 	}
+	create := sampleRow(1, 20, "one")
+	compound := f.AND(f.Code.Equals("one"), f.Tenant.Equals(7))
+	if n, err := observed.Ledger0.UpsertOneExec(ctx, compound, create, nil); err != nil || n != 0 {
+		t.Fatal("matching compound key", n, err)
+	}
+	for _, tc := range []struct {
+		name           string
+		where          query.Ledger0WhereClause
+		create, update []query.Ledger0SetClause
+	}{
+		{"wrong id", f.Id.Equals(2), create, []query.Ledger0SetClause{f.Amount.Set(99)}},
+		{"missing id", key, create[1:], nil},
+		{"duplicate id", key, append(slices.Clone(create), f.Id.Set(1)), nil},
+		{"wrong compound key", compound, sampleRow(1, 20, "two"), nil},
+		{"non-unique key", f.Tenant.Equals(7), create, nil},
+		{"changed key", key, create, []query.Ledger0SetClause{f.Id.Set(2)}},
+	} {
+		statements = nil
+		n, err := observed.Ledger0.UpsertOneExec(ctx, tc.where, tc.create, tc.update)
+		if err == nil || n != 0 || len(statements) != 0 {
+			t.Fatalf("%s: n=%d err=%v SQL=%v", tc.name, n, err, statements)
+		}
+	}
 	if n, err := c.Ledger0.UpsertOneExec(ctx, f.Id.Equals(2), sampleRow(2, 99, "one"), []query.Ledger0SetClause{f.Amount.Set(99)}); err == nil || n != 0 {
 		t.Fatal("wrong unique key", n, err)
 	}
@@ -584,8 +607,9 @@ func TestBuilderExecAndCounts(t *testing.T) {
 		t.Fatal(row, err)
 	}
 	if !mysql {
-		row, err = c.Ledger0.UpsertOne(ctx, key, sampleRow(1, 21, "one"), []query.Ledger0SetClause{f.Amount.SetExcluded()})
-		if err != nil || row == nil || row.Amount != 21 {
+		// Legacy UpsertOne uses where to choose columns and create to supply values.
+		row, err = c.Ledger0.UpsertOne(ctx, f.Id.Equals(2), sampleRow(1, 21, "one"), []query.Ledger0SetClause{f.Amount.SetExcluded()})
+		if err != nil || row == nil || row.Id != 1 || row.Amount != 21 {
 			t.Fatal(row, err)
 		}
 	}

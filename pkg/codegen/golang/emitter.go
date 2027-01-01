@@ -5188,9 +5188,9 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.str("\twritePair(&qb, \"INSERT INTO \", quoted")
 	w.str(name)
 	w.line("Table(a.client))")
-	// PostgreSQL also exposes the proposed row under the name "excluded".
-	if mm.tableName == "excluded" {
-		w.line("\tif a.client.dialect == \"postgresql\" || (condition != nil && a.client.dialect != \"mysql\") {")
+	// SQLite resolves the proposed row name case-insensitively, even when quoted.
+	if strings.EqualFold(mm.tableName, "excluded") {
+		w.line("\tif a.client.dialect != \"mysql\" {")
 	} else {
 		w.line("\tif condition != nil && a.client.dialect != \"mysql\" {")
 	}
@@ -5281,10 +5281,12 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	}
 	w.line("\t\treturn nil, err")
 	w.line("\t}")
-	w.line("\tif condition != nil {")
-	w.line("\t\tif err := checkUpsertTarget(where, create, update, true, " + lower + "UpsertKeys); err != nil {")
+	w.line("\tif condition != nil || affected != nil {")
+	w.line("\t\tif err := checkUpsertTarget(where, create, update, condition != nil, " + lower + "UpsertKeys); err != nil {")
 	w.line("\t\t\treturn nil, fmt.Errorf(\"" + name + ".UpsertOne: %w\", err)")
 	w.line("\t\t}")
+	w.line("\t}")
+	w.line("\tif condition != nil {")
 	w.line("\t\tif err := checkUpsertIf(a.client.dialect, len(update)); err != nil {")
 	w.line("\t\t\treturn nil, err")
 	w.line("\t\t}")
