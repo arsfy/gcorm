@@ -73,6 +73,43 @@ ALTER TABLE new_items RENAME TO items;`)
 	checkSQLiteMigrationString(t, other, "SELECT label FROM items WHERE id = 1", "fixed")
 }
 
+func TestDeploySQLiteUnfinishedTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	applySQLiteMigration(t, db, "PRAGMA foreign_keys=ON")
+	dir := singleMigrationDir(t, "PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE; CREATE TABLE probe(v INT);")
+	if res, err := Deploy(t.Context(), db, "sqlite", dir); err == nil || !strings.Contains(err.Error(), "transaction") || len(res.Applied) != 0 {
+		t.Fatalf("Deploy = %v, %v", res, err)
+	}
+	other, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	for _, pool := range []*sql.DB{db, other} {
+		checkSQLiteMigrationString(t, pool, "SELECT count(*) FROM sqlite_schema WHERE name='probe'", "0")
+		checkSQLiteMigrationString(t, pool, "SELECT status FROM __gco_migrations", "failed")
+	}
+	checkSQLiteMigrationString(t, db, "PRAGMA foreign_keys", "1")
+	applySQLiteMigration(t, other, "BEGIN IMMEDIATE; ROLLBACK")
+}
+
+func TestSQLiteMigrationRestoresSettingsOnSuccess(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	applySQLiteMigration(t, db, "PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON")
+	if _, err := Deploy(t.Context(), db, "sqlite", sqliteRebuildDir(t, "CREATE TABLE probe(v INT);")); err != nil {
+		t.Fatal(err)
+	}
+	checkSQLiteMigrationString(t, db, "PRAGMA foreign_keys", "0")
+	checkSQLiteMigrationString(t, db, "PRAGMA legacy_alter_table", "1")
+	checkSQLiteMigrationString(t, db, "SELECT status FROM __gco_migrations", "applied")
+}
+
 func TestSQLiteMigrationAlreadyRolledBack(t *testing.T) {
 	db := openSQLiteMigrationDB(t)
 	applySQLiteMigration(t, db, "PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; CREATE TABLE items (id INTEGER PRIMARY KEY)")

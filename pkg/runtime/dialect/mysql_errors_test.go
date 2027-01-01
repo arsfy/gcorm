@@ -73,6 +73,21 @@ func TestMySQLSignalIsNotAConstraintError(t *testing.T) {
 	}
 }
 
+func TestMySQLCheckDefinitionErrors(t *testing.T) {
+	for code, msg := range map[uint16]string{
+		3814: "An expression of a check constraint 'positive' contains disallowed function: rand.",
+		3820: "Check constraint 'positive' refers to non-existing column 'price'.",
+		3822: "Duplicate check constraint name 'positive'.",
+	} {
+		e := &mysql.MySQLError{Number: code, Message: msg}
+		for _, err := range []error{e, errors.New(e.Error())} {
+			if got := (MySQL{}).ClassifyError(err); got != nil {
+				t.Errorf("ClassifyError(%v) = %v, want nil", err, got)
+			}
+		}
+	}
+}
+
 func TestMySQLClassifyErrorMessageFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -80,6 +95,7 @@ func TestMySQLClassifyErrorMessageFallback(t *testing.T) {
 		want gcoerr.ErrorCode
 	}{
 		{"driver timeout", &mysql.MySQLError{Number: 60000, Message: "Lock wait timeout exceeded"}, gcoerr.CodeTimeout},
+		{"check failure", errors.New("Check constraint 'positive' is violated."), gcoerr.CodeCheckViolation},
 		{"hidden driver message", numberedOrderError{Message: "save failed", cause: &mysql.MySQLError{Number: 60000, Message: "Deadlock detected"}}, gcoerr.CodeDeadlock},
 		{"text with SQLSTATE", errors.New("insert: Error 60000 (23000): Duplicate entry 'a' for key 'users.email'"), gcoerr.CodeUniqueViolation},
 		{"mapped driver code wins", &mysql.MySQLError{Number: 1213, Message: "Lock wait timeout exceeded"}, gcoerr.CodeDeadlock},

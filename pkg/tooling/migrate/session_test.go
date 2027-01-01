@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -13,6 +15,40 @@ func TestDeploySQLiteConcurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
 	dir := sqliteRebuildDir(t, "CREATE TABLE applied (id INTEGER PRIMARY KEY); INSERT INTO applied VALUES (1);")
 	testConcurrentDeploy(t, "sqlite", path, dir)
+}
+
+func TestDeploySQLiteProcessLock(t *testing.T) {
+	const key = "GCO_CHILD_MIGRATION_LOCK_DIR"
+	if dir := os.Getenv(key); dir != "" {
+		db, err := sql.Open("sqlite", filepath.Join(dir, "app.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		if _, err := Deploy(ctx, db, "sqlite", filepath.Join(dir, "migrations")); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("second process did not wait for deployment lock: %v", err)
+		}
+		return
+	}
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	unlock, err := lockSQLiteDeployment(t.Context(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDeploySQLiteProcessLock$")
+	cmd.Env = append(os.Environ(), key+"="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child deployment: %v\n%s", err, out)
+	}
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='__gco_migrations'", "0")
 }
 
 func TestMySQLMigrateConcurrent(t *testing.T) {

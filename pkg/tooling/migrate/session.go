@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"time"
@@ -20,8 +21,9 @@ type migrationRunner interface {
 
 type migrationSession struct {
 	migrationRunner
-	pg    *sql.Conn
-	close func() error
+	conn    *sql.Conn
+	discard bool
+	close   func() error
 }
 
 // Lock before creating or reading history. PostgreSQL and MySQL hold their
@@ -49,7 +51,7 @@ func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, local
 		if err != nil {
 			return nil, err
 		}
-		s.migrationRunner, s.pg = conn, conn
+		s.migrationRunner, s.conn = conn, conn
 		s.close = func() error {
 			release()
 			return nil
@@ -63,9 +65,19 @@ func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, local
 			conn.Close()
 			return nil, fmt.Errorf("lock MySQL deployment: %w", err)
 		}
-		s.migrationRunner = conn
+		s.migrationRunner, s.conn = conn, conn
 		s.close = func() error {
 			defer conn.Close()
+			if s.discard {
+				// A script can change arbitrary session variables, not just
+				// foreign_key_checks. Never pool a script execution session.
+				defer conn.Raw(func(any) error { return driver.ErrBadConn })
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if _, err := conn.ExecContext(cleanup, "ROLLBACK"); err != nil {
+					return fmt.Errorf("rollback MySQL session: %w", err)
+				}
+			}
 			return mysqllock.Release(ctx, conn)
 		}
 	case "sqlite":

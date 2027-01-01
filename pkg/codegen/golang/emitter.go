@@ -5285,7 +5285,7 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.line("\t\t\treturn nil, err")
 	w.line("\t\t}")
 	w.line("\t\tvar item model." + name)
-	w.str("\t\tapplied, err := a.client.mysqlUpsert(ctx, quoted" + name + "Table(a.client), quoted" + name + "Columns(a.client), qb.String(), ub.String(), wb.String(), args, updateArgs, keyArgs, guard, guardArgs, affected")
+	w.str("\t\tapplied, err := a.client.mysqlUpsert(ctx, quoted" + name + "Table(a.client), quoted" + name + "Columns(a.client), qb.String(), ub.String(), wb.String(), args, updateArgs, keyArgs, guard, guardArgs, " + mysqlZeroAutoKey(mm.model) + ", affected")
 	if mm.scanDestsClient != "" {
 		w.str(", ")
 		w.str(mm.scanDestsClient)

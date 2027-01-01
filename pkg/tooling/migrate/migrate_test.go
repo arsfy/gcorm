@@ -416,6 +416,23 @@ func TestRunDiffNoChanges(t *testing.T) {
 	}
 }
 
+func TestImplicitPostgresNames(t *testing.T) {
+	for _, decl := range []string{
+		`@@trigger(name:"NAME",timing:After,event:Insert,body:"BEGIN RETURN NEW; END;")`,
+		`@@index([id], name:"NAME", expression:"abs(id)")`,
+		`@@unique([id], name:"NAME")`,
+	} {
+		src := "model Item {\n id Int @id\n " + strings.Replace(decl, "NAME", strings.Repeat("x", 64), 1) + "\n}"
+		dir := writeTestSchema(t, src)
+		if err := runInitSQL([]string{"--schema", dir}); err == nil || !strings.Contains(err.Error(), "63 bytes") {
+			t.Errorf("init-sql accepted %s: %v", decl, err)
+		}
+		if err := runDiff([]string{"--schema", dir, "--dir", t.TempDir(), "--name", "init"}); err == nil || !strings.Contains(err.Error(), "63 bytes") {
+			t.Errorf("diff accepted %s: %v", decl, err)
+		}
+	}
+}
+
 func TestRunInitSQLWritesFullInitializationSQL(t *testing.T) {
 	schema := `datasource db {
   provider = "sqlite"

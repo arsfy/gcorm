@@ -59,12 +59,30 @@ func upsertKeyLiterals(m *ir.Model) string {
 }
 
 // Keep the locking protocol identical in the emitter and template paths.
-const mysqlUpsertHelpers = `
+const mysqlUpsertHelpers = mysqlAutoKeyHelper + mysqlUpsertStart + mysqlCheckZero + mysqlUpsertEnd
+
+const mysqlAutoKeyHelper = `
+// checkUpsertTarget has already verified the predicate and non-null values.
+func zeroAutoKey[W predicateType](where W, column string) bool {
+	w := predicateData(where)
+	if w.Field == "__AND__" {
+		for _, sub := range w.Value.([]W) {
+			if zeroAutoKey(sub, column) {
+				return true
+			}
+		}
+		return false
+	}
+	return w.Field == column && reflect.Indirect(reflect.ValueOf(w.Value)).IsZero()
+}
+`
+
+const mysqlUpsertStart = `
 var mysqlReadCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 
 // MySQL's ON DUPLICATE KEY UPDATE can select a different unique key. Lock
 // the requested row and read the result in the same transaction instead.
-func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, affected *int64, dest ...any) (bool, error) {
+func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, zeroAuto bool, affected *int64, dest ...any) (bool, error) {
 	var skipped bool
 	var conflict error
 	where := " WHERE " + predicate + " LIMIT 1"
@@ -121,7 +139,18 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 			if conflict != nil {
 				return c.dbError(conflict)
 			}
-			if result, err = exec.ExecContext(ctx, observe(insert), createArgs...); err != nil {
+`
+const mysqlCheckZero = `			if zeroAuto {
+				var literal bool
+				if err := exec.QueryRowContext(ctx, observe("SELECT FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) > 0")).Scan(&literal); err != nil {
+					return c.dbError(err)
+				}
+				if !literal {
+					return fmt.Errorf("auto-increment conflict key 0 requires NO_AUTO_VALUE_ON_ZERO for insert")
+				}
+			}
+`
+const mysqlUpsertEnd = `			if result, err = exec.ExecContext(ctx, observe(insert), createArgs...); err != nil {
 				if c.tx == nil && mysqlInsertConflict(err) {
 					conflict = err
 					return err

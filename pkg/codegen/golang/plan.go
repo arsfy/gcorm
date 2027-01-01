@@ -144,7 +144,11 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 		w.str(clientCUIDHelpers)
 	}
 	if p.Upsert {
-		w.str(mysqlUpsertHelpers)
+		if slices.ContainsFunc(metas, func(m *modelMeta) bool { return slices.ContainsFunc(m.model.Fields, autoIntKey) }) {
+			w.str(mysqlUpsertHelpers)
+		} else {
+			w.str(mysqlUpsertStart + mysqlUpsertEnd)
+		}
 		w.str(upsertExtensions)
 	}
 	w.str(rowLockType)

@@ -2,12 +2,27 @@ package migrate
 
 import "strings"
 
-// PostgreSQL uses postgresScript. SQLite and MySQL have different quoting
-// rules, especially for a backslash immediately before a closing quote.
+type sqlSplitter struct {
+	script, delimiter              string
+	mysql, noBackslash, ansiQuotes bool
+}
+
 func splitSQLStatements(script, dialect string) []string {
-	mysql := dialect == "mysql"
-	delimiter := ";"
+	s := sqlSplitter{script: script, mysql: dialect == "mysql"}
 	var stmts []string
+	for stmt := s.next(); stmt != ""; stmt = s.next() {
+		stmts = append(stmts, stmt)
+	}
+	return stmts
+}
+
+// Read only one statement at a time. A MySQL SET can change the quoting
+// rules for the very next statement, even inside a DELIMITER block.
+func (s *sqlSplitter) next() string {
+	script, mysql := s.script, s.mysql
+	if s.delimiter == "" {
+		s.delimiter = ";"
+	}
 	start := -1
 	const (
 		initial = iota
@@ -18,12 +33,6 @@ func splitSQLStatements(script, dialect string) []string {
 		ordinary
 	)
 	state := initial
-	finish := func(end int) {
-		if start >= 0 {
-			stmts = append(stmts, strings.TrimSpace(script[start:end]))
-		}
-		start, state = -1, initial
-	}
 	for i := 0; i < len(script); {
 		c := script[i]
 		if c <= ' ' {
@@ -41,6 +50,11 @@ func splitSQLStatements(script, dialect string) []string {
 			continue
 		}
 		if strings.HasPrefix(script[i:], "/*") {
+			// Versioned MySQL comments are executable, including when the
+			// whole statement is inside the comment. Let the server decide.
+			if mysql && start < 0 && strings.HasPrefix(script[i:], "/*!") {
+				start, state = i, ordinary
+			}
 			end := strings.Index(script[i+2:], "*/")
 			if end < 0 {
 				break
@@ -48,13 +62,14 @@ func splitSQLStatements(script, dialect string) []string {
 			i += end + 4
 			continue
 		}
-		if strings.HasPrefix(script[i:], delimiter) {
+		if strings.HasPrefix(script[i:], s.delimiter) {
 			if state == body || state == afterSemi {
 				state = afterSemi
-			} else {
-				finish(i)
+			} else if start >= 0 {
+				s.script = script[i+len(s.delimiter):]
+				return strings.TrimSpace(script[start:i])
 			}
-			i += len(delimiter)
+			i += len(s.delimiter)
 			continue
 		}
 
@@ -63,7 +78,8 @@ func splitSQLStatements(script, dialect string) []string {
 		token := i
 		switch {
 		case c == '\'' || c == '"' || c == '`' || !mysql && c == '[':
-			i = sqlQuoteEnd(script, i, mysql)
+			escaped := mysql && !s.noBackslash && (c == '\'' || c == '"' && !s.ansiQuotes)
+			i = sqlQuoteEnd(script, i, escaped)
 		case sqlWordByte(c):
 			for i < len(script) && sqlWordByte(script[i]) {
 				i++
@@ -78,7 +94,7 @@ func splitSQLStatements(script, dialect string) []string {
 			if mysql && strings.EqualFold(word, "DELIMITER") {
 				line, _, _ := strings.Cut(script[i:], "\n")
 				if d := strings.TrimSpace(line); d != "" {
-					delimiter = d
+					s.delimiter = d
 					i += len(line)
 					continue
 				}
@@ -88,7 +104,7 @@ func splitSQLStatements(script, dialect string) []string {
 		switch state {
 		case initial:
 			state = ordinary
-			if delimiter == ";" && strings.EqualFold(word, "CREATE") {
+			if s.delimiter == ";" && strings.EqualFold(word, "CREATE") {
 				state = create
 			}
 		case create:
@@ -111,21 +127,24 @@ func splitSQLStatements(script, dialect string) []string {
 			}
 		}
 	}
-	finish(len(script))
-	return stmts
+	s.script = ""
+	if start < 0 {
+		return ""
+	}
+	return strings.TrimSpace(script[start:])
 }
 
 func sqlWordByte(c byte) bool {
 	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80
 }
 
-func sqlQuoteEnd(script string, i int, mysql bool) int {
+func sqlQuoteEnd(script string, i int, escaped bool) int {
 	quote := script[i]
 	if quote == '[' {
 		quote = ']'
 	}
 	for i++; i < len(script); i++ {
-		if mysql && quote != '`' && script[i] == '\\' && i+1 < len(script) {
+		if escaped && script[i] == '\\' && i+1 < len(script) {
 			i++
 			continue
 		}

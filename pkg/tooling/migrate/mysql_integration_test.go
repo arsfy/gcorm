@@ -1,10 +1,13 @@
 package migrate
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -144,5 +147,92 @@ model User {
 	// Verify table exists and accepts inserts.
 	if _, err := db.ExecContext(t.Context(), "INSERT INTO `users` (`email`, `name`) VALUES ('a@example.com', 'Ada')"); err != nil {
 		t.Fatalf("insert into migrated users table: %v", err)
+	}
+}
+
+func TestMySQLMigrateIsolatesSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, end, status string
+		rows              int
+	}{
+		{"failed", "INSERT INTO probe VALUES (1); COMMIT;", "failed", 0},
+		{"unfinished", "", "failed", 0},
+		{"committed", "COMMIT;", "applied", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, dsn, _ := openTestMySQLMigrationDB(t)
+			db.SetMaxOpenConns(1)
+			other, err := sql.Open("mysql", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			dir := singleMigrationDir(t, `CREATE TABLE probe(v INT PRIMARY KEY) ENGINE=InnoDB;
+SET FOREIGN_KEY_CHECKS = 0;
+START TRANSACTION;
+INSERT INTO probe VALUES (1);
+`+tc.end)
+			res, err := Deploy(t.Context(), db, "mysql", dir)
+			if (err == nil) != (tc.status == "applied") {
+				t.Fatal(res, err)
+			}
+			for _, pool := range []*sql.DB{other, db} {
+				var status string
+				var count, fk int
+				err := pool.QueryRow("SELECT status, (SELECT COUNT(*) FROM probe), @@foreign_key_checks FROM __gco_migrations WHERE id='rebuild'").Scan(&status, &count, &fk)
+				if err != nil || status != tc.status || count != tc.rows || fk != 1 {
+					t.Fatalf("status=%q rows=%d foreign_key_checks=%d err=%v", status, count, fk, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMySQLMigrateCanceledAfterCommit(t *testing.T) {
+	db, dsn, _ := openTestMySQLMigrationDB(t)
+	db.SetMaxOpenConns(1)
+	other, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	dir := singleMigrationDir(t, `CREATE TABLE probe(v INT);
+INSERT INTO probe VALUES(1);
+DO SLEEP(2);`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := Deploy(ctx, db, "mysql", dir)
+		done <- err
+	}()
+	// Wait until an independent session observes the implicit commit.
+	for {
+		var n int
+		if err := other.QueryRow("SELECT COUNT(*) FROM probe").Scan(&n); err == nil && n == 1 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("deployment ended before cancellation: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	var status string
+	if err := other.QueryRow("SELECT status FROM __gco_migrations WHERE id='rebuild'").Scan(&status); err != nil || status != "failed" {
+		t.Fatal(status, err)
+	}
+	if _, err := Deploy(t.Context(), other, "mysql", dir); err == nil || !strings.Contains(err.Error(), "failed state") {
+		t.Fatalf("replayed interrupted migration: %v", err)
+	}
+	if err := Resolve(t.Context(), other, "mysql", dir, "rebuild", "applied"); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := Deploy(t.Context(), db, "mysql", dir); err != nil || len(res.Skipped) != 1 {
+		t.Fatal(res, err)
 	}
 }

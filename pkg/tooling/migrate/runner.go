@@ -94,10 +94,20 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 		}
 		switch dialect {
 		case "postgresql":
-			err = applyPostgresScript(ctx, session.pg, mig.UpSQL, func(q migrationRunner) error { return record(q, "applied") })
+			err = applyPostgresScript(ctx, session.conn, mig.UpSQL, func(q migrationRunner) error { return record(q, "applied") })
 		case "mysql":
-			// DDL commits implicitly. Keep it on the session holding GET_LOCK.
-			err = execMigrationStatements(ctx, session, splitSQLStatements(mig.UpSQL, dialect))
+			// MySQL DDL commits implicitly and cancellation may destroy the
+			// locked connection. Persist a retry barrier before the first SQL.
+			session.discard = true
+			if _, err := session.ExecContext(ctx, "SET SESSION autocommit = 1"); err != nil {
+				return res, fmt.Errorf("enable MySQL migration history writes: %w", err)
+			}
+			if err := record(session, "failed"); err != nil {
+				return res, fmt.Errorf("mark migration %q incomplete: %w", mig.ID, err)
+			}
+			if err := applyMySQLScript(ctx, session.conn, mig.UpSQL); err != nil {
+				return res, fmt.Errorf("apply migration %q: %w", mig.ID, err)
+			}
 		default:
 			err = applyMigrationSQL(ctx, db, dialect, mig.UpSQL)
 		}
@@ -355,22 +365,28 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 		defer conn.Close()
 		return applyPostgresScript(ctx, conn, script, nil)
 	}
+	if dialect == "mysql" {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		defer conn.Raw(func(any) error { return driver.ErrBadConn })
+		return applyMySQLScript(ctx, conn, script)
+	}
 	stmts := splitSQLStatements(script, dialect)
 	if len(stmts) == 0 {
 		return nil
 	}
 
 	// SQLite table rebuilds control their transaction and PRAGMAs.
-	if scriptManagesOwnTx(stmts) || dialect == "mysql" {
+	if scriptManagesOwnTx(stmts) {
 		conn, err := db.Conn(ctx)
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
-		if dialect == "sqlite" {
-			return applySQLiteScript(ctx, conn, stmts)
-		}
-		return execMigrationStatements(ctx, conn, stmts)
+		return applySQLiteScript(ctx, conn, stmts)
 	}
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -407,12 +423,16 @@ func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string) erro
 		}
 	}
 	err := execMigrationStatements(ctx, conn, stmts)
-	if err == nil {
-		return nil
-	}
-
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if err == nil {
+		// SQLite rejects nested BEGIN. A successful script must have ended
+		// its transaction before we can record it as applied. Roll back
+		// either this empty probe or the unfinished script below.
+		if _, probeErr := conn.ExecContext(cleanup, "BEGIN"); probeErr != nil {
+			err = fmt.Errorf("verify SQLite migration ended its transaction: %w", probeErr)
+		}
+	}
 	if restoreErr := rollbackSQLiteScript(cleanup, conn, settings); restoreErr != nil {
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		return errors.Join(err, fmt.Errorf("clean up SQLite migration: %w", restoreErr))

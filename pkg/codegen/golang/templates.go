@@ -2181,7 +2181,7 @@ func (a {{$model.Name}}Actions) upsertOne(ctx context.Context, where query.{{$mo
 		predicate, keyArgs, err := build{{$model.Name}}Where(a.client, []query.{{$model.Name}}WhereClause{where}, &argIdx)
 		if err != nil { return nil, err }
 		var item model.{{$model.Name}}
-		applied, err := a.client.mysqlUpsert(ctx, quoted{{$model.Name}}Table(a.client), quoted{{$model.Name}}Columns(a.client), q, updateSQL, predicate, args, updateArgs, keyArgs, guard, guardArgs, affected, scan{{$model.Name}}Dest(a.client, &item)...)
+		applied, err := a.client.mysqlUpsert(ctx, quoted{{$model.Name}}Table(a.client), quoted{{$model.Name}}Columns(a.client), q, updateSQL, predicate, args, updateArgs, keyArgs, guard, guardArgs, {{mysqlZeroAutoKey $model}}, affected, scan{{$model.Name}}Dest(a.client, &item)...)
 		if err != nil {
 			return nil, fmt.Errorf("{{$model.Name}}.UpsertOne: %w", err)
 		}

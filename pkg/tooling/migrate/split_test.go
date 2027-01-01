@@ -51,3 +51,57 @@ INSERT INTO ` + table + ` VALUES ('it\'s; ok');`
 		t.Fatalf("unexpected trigger output %q", got)
 	}
 }
+
+func TestMySQLMigrateModesAndComments(t *testing.T) {
+	db, _, _ := openTestMySQLMigrationDB(t)
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'"); err != nil {
+		t.Fatal(err)
+	}
+	const script = `/* ordinary */ /*!50000 CREATE TABLE probe(v VARCHAR(80)) */;
+INSERT INTO probe VALUES ('tail\');
+/*!50000 INSERT INTO probe VALUES ('one;two') */;
+/*!99999 INSERT INTO probe VALUES ('not for this version') */;
+INSERT INTO probe /*!50000 (v) */ VALUES ('inline');
+SET SESSION sql_mode='';
+INSERT INTO probe VALUES ('it\'s; ok');
+/*!50000 SET SESSION sql_mode='ANSI_QUOTES' */;
+CREATE TABLE other ("col\" INT);
+INSERT INTO other VALUES (7);
+SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';
+INSERT INTO probe VALUES ('last\');
+INSERT INTO probe VALUES ('done');`
+	if _, err := Deploy(t.Context(), db, "mysql", singleMigrationDir(t, script)); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	var n int
+	err := db.QueryRow("SELECT GROUP_CONCAT(v ORDER BY v SEPARATOR '|'), (SELECT * FROM other) FROM probe").Scan(&got, &n)
+	if err != nil || got != `done|inline|it's; ok|last\|one;two|tail\` || n != 7 {
+		t.Fatal(got, n, err)
+	}
+}
+
+func FuzzSplitSQLStatements(f *testing.F) {
+	for _, seed := range []string{
+		"SELECT 'one;two'; SELECT 2;",
+		"CREATE TEMP TRIGGER t AFTER INSERT ON x BEGIN SELECT CASE WHEN 1 THEN 2 END; END;",
+		"DELIMITER //\nCREATE TRIGGER t BEFORE UPDATE ON x FOR EACH ROW BEGIN SET @x=1; END//\nDELIMITER ;",
+		"/*!80000 SET @x='a;b' */; /*", "'it\\'s; ok'", "/* + */", "\x00",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, script string) {
+		for _, s := range []sqlSplitter{
+			{script: script}, {script: script, mysql: true}, {script: script, mysql: true, noBackslash: true, ansiQuotes: true},
+		} {
+			for len(s.script) > 0 {
+				before := s.script
+				stmt := s.next()
+				if len(s.script) >= len(before) || !strings.Contains(before[:len(before)-len(s.script)], stmt) {
+					t.Fatalf("splitter failed to consume a statement from %q", before)
+				}
+			}
+		}
+	})
+}

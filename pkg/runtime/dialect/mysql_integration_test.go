@@ -82,6 +82,22 @@ func TestMySQLClassifyErrorAgainstServer(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid CHECK definitions", func(t *testing.T) {
+		for code, definition := range map[uint16]string{
+			3814: "CONSTRAINT positive CHECK (id > RAND())",
+			3820: "CONSTRAINT positive CHECK (id > price)",
+			3822: "CONSTRAINT positive CHECK (id > 0), CONSTRAINT positive CHECK (id < 100)",
+		} {
+			_, err := db.Exec("CREATE TABLE bad_check (id INT, " + definition + ")")
+			if e, ok := err.(*mysql.MySQLError); !ok || e.Number != code {
+				t.Fatalf("expected MySQL error %d, got %v", code, err)
+			}
+			if got := (MySQL{}).ClassifyError(err); got != nil {
+				t.Fatalf("ClassifyError(%v) = %v, want nil", err, got)
+			}
+		}
+	})
+
 	tests := []struct {
 		name string
 		stmt string

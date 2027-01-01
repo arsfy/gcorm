@@ -296,6 +296,31 @@ func requireAuditMessage(t *testing.T, db *sql.DB, table string, id int, want st
 	}
 }
 
+func TestPostgresPushImplicitProviderNames(t *testing.T) {
+	p := openPostgresPushDB(t)
+	push := func(name string) (*Result, error) {
+		src := fmt.Sprintf(`model Item {
+ id Int @id
+ @@map("items")
+ @@trigger(name:%q,timing:After,event:Insert,body:"BEGIN RETURN NEW; END;")
+}`, name)
+		return Push(t.Context(), p.db, Options{DatabaseURL: p.dsn, SchemaFS: triggerFS(src)})
+	}
+	name := strings.Repeat("审", 21)
+	for range 2 {
+		if _, err := push(name + "x"); err == nil || !strings.Contains(err.Error(), "63 bytes") {
+			t.Fatalf("overlong name: %v", err)
+		}
+	}
+	p.check("true", "SELECT to_regclass('items') IS NULL")
+	if _, err := push(name); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := push(name); err != nil || !result.Noop {
+		t.Fatal(result, err)
+	}
+}
+
 func TestPostgresPushPrivateTriggerCollision(t *testing.T) {
 	p := openPostgresPushDB(t)
 	const source = `model Item {

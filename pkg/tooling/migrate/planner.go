@@ -122,6 +122,14 @@ func Diff(old, new *ir.Schema) *Changeset {
 	if new == nil {
 		new = &ir.Schema{}
 	}
+	// Standalone schema validation is provider-neutral. Both db push and
+	// migrate default to PostgreSQL when the target has no datasource.
+	if schemaProvider(new) == "" {
+		if err := validateImplicitPostgresNames(new); err != nil {
+			cs.Err = err
+			return cs
+		}
+	}
 
 	oldModels := indexModels(old.Models)
 	newModels := indexModels(new.Models)
@@ -173,6 +181,33 @@ func Diff(old, new *ir.Schema) *Changeset {
 	}
 
 	return cs
+}
+
+func validateImplicitPostgresNames(schema *ir.Schema) error {
+	for _, m := range schema.Models {
+		check := func(kind, name string) error {
+			if len(name) > sqlname.MaxIdentifierBytes {
+				return fmt.Errorf("%s %s name %q exceeds the PostgreSQL limit of %d bytes", m.Name, kind, name, sqlname.MaxIdentifierBytes)
+			}
+			return nil
+		}
+		for _, t := range m.Triggers {
+			if err := check("trigger", t.Name); err != nil {
+				return err
+			}
+		}
+		for _, idx := range m.Indexes {
+			if err := check("index", idx.Name); err != nil {
+				return err
+			}
+		}
+		for _, key := range m.UniqueConstraints {
+			if err := check("unique constraint", key.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // matchSchemaMoves pairs a target-only model with a source-only model that

@@ -236,6 +236,53 @@ func TestMySQLGeneratedClientExecRowsAffected(t *testing.T) {
 	}
 }
 
+func TestMySQLGeneratedClientUpsertZeroAutoID(t *testing.T) {
+	for _, op := range []string{"one", "exec", "if"} {
+		t.Run(op, func(t *testing.T) {
+			c := openTestMySQLClient(t)
+			c.DB().SetMaxOpenConns(1)
+			ctx, f := t.Context(), query.User
+			setMode := func(mode string) {
+				t.Helper()
+				if _, err := c.DB().ExecContext(ctx, "SET SESSION sql_mode = ?", mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			upsert := func(email string) error {
+				key := f.Id.Equals(0)
+				create := []query.UserSetClause{f.Id.Set(0), f.Email.Set(email)}
+				update := []query.UserSetClause{f.Score.Set(9)}
+				switch op {
+				case "exec":
+					n, err := c.User.UpsertOneExec(ctx, query.User.AND(key), create, update)
+					if err == nil && n != 1 || err != nil && n != 0 { t.Fatal(n, err) }
+					return err
+				case "if":
+					row, ok, err := c.User.UpsertOneIf(ctx, key, create, update, f.Score.Lt(9))
+					if err == nil && (!ok || row.Id != 0) { t.Fatal(row, ok) }
+					return err
+				default:
+					row, err := c.User.UpsertOne(ctx, key, create, update)
+					if err == nil && row.Id != 0 { t.Fatal(row) }
+					return err
+				}
+			}
+			setMode("")
+			for _, email := range []string{"a@x", "b@x"} {
+				if err := upsert(email); err == nil || !strings.Contains(err.Error(), "NO_AUTO_VALUE_ON_ZERO") { t.Fatal(err) }
+			}
+			if n, err := c.User.Count(ctx); err != nil || n != 0 { t.Fatal(n, err) }
+			setMode("NO_AUTO_VALUE_ON_ZERO")
+			if err := upsert("zero@x"); err != nil { t.Fatal(err) }
+			setMode("")
+			if err := upsert("zero@x"); err != nil { t.Fatal(err) }
+			if row, err := c.User.FindUnique(ctx, f.Id.Equals(0)); err != nil || row.Score != 9 { t.Fatal(row, err) }
+			// A zero in create is valid when the conflict target is a different key.
+			if n, err := c.User.UpsertOneExec(ctx, f.Email.Equals("other@x"), []query.UserSetClause{f.Id.Set(0), f.Email.Set("other@x")}, nil); err != nil || n != 1 { t.Fatal(n, err) }
+		})
+	}
+}
+
 func TestMySQLGeneratedClientZeroAutoID(t *testing.T) {
 	c := openTestMySQLClient(t)
 	c.DB().SetMaxOpenConns(1)

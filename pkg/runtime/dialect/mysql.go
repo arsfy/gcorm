@@ -121,7 +121,7 @@ func classifyMySQLMessage(err error, msg string) *runtime.DBError {
 	case containsAny(msg, "cannot be null"):
 		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
 
-	case containsAny(msg, "check constraint"):
+	case containsAny(msg, "check constraint") && containsAny(msg, "is violated", "constraint violated", "constraint violation", "constraint failed"):
 		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
 
 	case containsAny(msg, "deadlock found when trying to get lock", "deadlock detected"):

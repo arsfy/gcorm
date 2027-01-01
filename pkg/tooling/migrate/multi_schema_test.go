@@ -252,9 +252,9 @@ func TestPostgresMigrationNamespaceRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	var current string
-	err = session.pg.QueryRowContext(ctx, "SELECT current_schema()").Scan(&current)
+	err = session.conn.QueryRowContext(ctx, "SELECT current_schema()").Scan(&current)
 	if err == nil {
-		err = applyPostgresScript(ctx, session.pg, "SELECT 1/0", nil)
+		err = applyPostgresScript(ctx, session.conn, "SELECT 1/0", nil)
 	}
 	session.close()
 	if current != name || err == nil || !strings.Contains(err.Error(), "22012") {

@@ -485,6 +485,15 @@ func TestE2EDefaultConflictTarget(t *testing.T) {
 			t.Errorf("ignored %s without a target", constraint)
 		}
 	}
+	if _, err := c.DB().ExecContext(ctx, "DROP TABLE Defaults; CREATE TABLE Defaults (id INTEGER PRIMARY KEY DEFAULT 1, tag TEXT UNIQUE DEFAULT 'entry', RowID INTEGER DEFAULT 7) WITHOUT ROWID"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.Do(ctx); err == nil {
+		t.Fatal("unsupported WITHOUT ROWID insert silently succeeded")
+	}
+	if n, err := one.Do(ctx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
 }
 
 func TestE2EExcludedTable(t *testing.T) {
