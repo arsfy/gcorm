@@ -12,50 +12,6 @@ import (
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 )
 
-type migrationRunner interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
-
-type migrationSession struct {
-	migrationRunner
-	pg    *sql.Conn
-	close func()
-}
-
-// Keep history operations on the same connection and in the same default
-// namespace as the migration DDL, even if the source tree is no longer present.
-func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, locals []localMigration) (*migrationSession, error) {
-	for _, m := range locals {
-		if provider := schemaProvider(m.Manifest.SchemaSnapshot); provider != "" && provider != dialect {
-			return nil, fmt.Errorf("migration %s targets %s, connection uses %s", m.ID, provider, dialect)
-		}
-	}
-	s := &migrationSession{migrationRunner: db, close: func() {}}
-	if dialect == "postgresql" {
-		var ns string
-		for i, m := range locals {
-			name := schemautil.PostgresNamespace(m.Manifest.SchemaSnapshot)
-			// An implicit namespace uses the connection's search_path and
-			// cannot safely be replaced with a later explicit namespace.
-			if i > 0 && ns != name {
-				return nil, fmt.Errorf("migration %s changes the default PostgreSQL schema from %q to %q; move migration history explicitly", m.ID, ns, name)
-			}
-			ns = name
-		}
-		conn, release, err := lockDeployment(ctx, db, ns)
-		if err != nil {
-			return nil, err
-		}
-		s.migrationRunner, s.pg, s.close = conn, conn, release
-	}
-	if _, err := s.ExecContext(ctx, CreateMigrationsTable(dialect)); err != nil {
-		s.close()
-		return nil, fmt.Errorf("ensure __gco_migrations table: %w", err)
-	}
-	return s, nil
-}
-
 // Pin one PostgreSQL session across both enum and final transaction phases.
 // The same lock serializes Push, concurrent Deploy calls and history reads.
 func lockDeployment(ctx context.Context, db *sql.DB, namespace string) (*sql.Conn, func(), error) {

@@ -43,7 +43,7 @@ type localMigration struct {
 
 // Deploy applies all pending migrations in migrationDir to db and records each
 // migration in __gco_migrations.
-func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*DeployResult, error) {
+func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (result *DeployResult, err error) {
 	if db == nil {
 		return nil, fmt.Errorf("migrate deploy: nil database connection")
 	}
@@ -55,7 +55,7 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 	if err != nil {
 		return nil, err
 	}
-	defer session.close()
+	defer session.finish(&err)
 	records, err := loadMigrationRecords(ctx, session)
 	if err != nil {
 		return nil, err
@@ -92,9 +92,13 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 				ID: mig.ID, Checksum: mig.Checksum, ExecutionTimeMs: time.Since(start).Milliseconds(), Status: status, ToolVersion: buildinfo.Version(),
 			})
 		}
-		if dialect == "postgresql" {
+		switch dialect {
+		case "postgresql":
 			err = applyPostgresScript(ctx, session.pg, mig.UpSQL, func(q migrationRunner) error { return record(q, "applied") })
-		} else {
+		case "mysql":
+			// DDL commits implicitly. Keep it on the session holding GET_LOCK.
+			err = execMigrationStatements(ctx, session, splitSQLStatements(mig.UpSQL, dialect))
+		default:
 			err = applyMigrationSQL(ctx, db, dialect, mig.UpSQL)
 		}
 		if err != nil {
@@ -115,7 +119,7 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (*Dep
 }
 
 // Status compares local migration directories against __gco_migrations in db.
-func Status(ctx context.Context, db *sql.DB, dialect, migrationDir string) ([]MigrationStatus, error) {
+func Status(ctx context.Context, db *sql.DB, dialect, migrationDir string) (result []MigrationStatus, err error) {
 	if db == nil {
 		return nil, fmt.Errorf("migrate status: nil database connection")
 	}
@@ -127,7 +131,7 @@ func Status(ctx context.Context, db *sql.DB, dialect, migrationDir string) ([]Mi
 	if err != nil {
 		return nil, err
 	}
-	defer session.close()
+	defer session.finish(&err)
 	records, err := loadMigrationRecords(ctx, session)
 	if err != nil {
 		return nil, err
@@ -182,7 +186,7 @@ func Status(ctx context.Context, db *sql.DB, dialect, migrationDir string) ([]Mi
 }
 
 // Resolve updates __gco_migrations to mark migrationID as "applied" or "rolled_back".
-func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID, action string) error {
+func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID, action string) (err error) {
 	if db == nil {
 		return fmt.Errorf("migrate resolve: nil database connection")
 	}
@@ -191,7 +195,6 @@ func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID
 	}
 	var locals []localMigration
 	if dialect == "postgresql" {
-		var err error
 		locals, err = loadLocalMigrations(migrationDir)
 		if err != nil {
 			return err
@@ -201,7 +204,7 @@ func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID
 	if err != nil {
 		return err
 	}
-	defer session.close()
+	defer session.finish(&err)
 
 	checksum := ""
 	upPath := filepath.Join(migrationDir, migrationID, "up.sql")
@@ -352,7 +355,7 @@ func applyMigrationSQL(ctx context.Context, db *sql.DB, dialect, script string) 
 		defer conn.Close()
 		return applyPostgresScript(ctx, conn, script, nil)
 	}
-	stmts := splitSQLStatements(script)
+	stmts := splitSQLStatements(script, dialect)
 	if len(stmts) == 0 {
 		return nil
 	}
@@ -464,129 +467,6 @@ func truncateSQL(s string) string {
 	return s
 }
 
-// splitSQLStatements splits a SQL migration script on top-level semicolons,
-// respecting single/double quotes, line/block comments, PostgreSQL dollar-quoted
-// bodies ($tag$...$tag$), and SQLite trigger BEGIN ... END blocks.
-func splitSQLStatements(script string) []string {
-	var stmts []string
-	var cur strings.Builder
-	beginDepth := 0
-
-	i := 0
-	n := len(script)
-	for i < n {
-		c := script[i]
-		// Line comment
-		if c == '-' && i+1 < n && script[i+1] == '-' {
-			end := strings.IndexByte(script[i:], '\n')
-			if end < 0 {
-				break
-			}
-			i += end + 1
-			continue
-		}
-		// Block comment
-		if c == '/' && i+1 < n && script[i+1] == '*' {
-			end := strings.Index(script[i+2:], "*/")
-			if end < 0 {
-				break
-			}
-			i += end + 4
-			continue
-		}
-		// Single or double quoted string
-		if c == '\'' || c == '"' {
-			quote := c
-			cur.WriteByte(c)
-			i++
-			for i < n {
-				cur.WriteByte(script[i])
-				if script[i] == quote {
-					if i+1 < n && script[i+1] == quote {
-						cur.WriteByte(script[i+1])
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			continue
-		}
-		// PostgreSQL dollar-quoted string ($tag$...$tag$)
-		if c == '$' {
-			if tag, ok := parseDollarTag(script[i:]); ok {
-				end := strings.Index(script[i+len(tag):], tag)
-				if end >= 0 {
-					chunk := script[i : i+len(tag)+end+len(tag)]
-					cur.WriteString(chunk)
-					i += len(chunk)
-					continue
-				}
-			}
-		}
-		// Track SQLite CREATE TRIGGER ... BEGIN ... END; blocks.
-		if isWordStart(script, i) {
-			j := i
-			for j < n && isWordChar(script[j]) {
-				j++
-			}
-			word := script[i:j]
-			upper := strings.ToUpper(word)
-			if upper == "BEGIN" && strings.Contains(strings.ToUpper(cur.String()), "CREATE TRIGGER") {
-				beginDepth++
-			} else if upper == "END" && beginDepth > 0 {
-				beginDepth--
-			}
-			cur.WriteString(word)
-			i = j
-			continue
-		}
-		if c == ';' && beginDepth == 0 {
-			stmt := strings.TrimSpace(cur.String())
-			if stmt != "" {
-				stmts = append(stmts, stmt)
-			}
-			cur.Reset()
-			i++
-			continue
-		}
-		cur.WriteByte(c)
-		i++
-	}
-	if tail := strings.TrimSpace(cur.String()); tail != "" {
-		stmts = append(stmts, tail)
-	}
-	return stmts
-}
-
-func parseDollarTag(s string) (string, bool) {
-	if len(s) < 2 || s[0] != '$' {
-		return "", false
-	}
-	for i := 1; i < len(s); i++ {
-		if s[i] == '$' {
-			return s[:i+1], true
-		}
-		if !(s[i] == '_' || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (i > 1 && s[i] >= '0' && s[i] <= '9')) {
-			return "", false
-		}
-	}
-	return "", false
-}
-
-func isWordStart(s string, i int) bool {
-	if !isWordChar(s[i]) {
-		return false
-	}
-	return i == 0 || !isWordChar(s[i-1])
-}
-
-func isWordChar(c byte) bool {
-	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-}
-
 func normalizeMySQLMigrateURL(raw string) (string, error) {
 	return schemautil.MySQLDSN(raw)
 }
@@ -635,7 +515,12 @@ func openMigrateDB(provider, connURL string) (*sql.DB, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid %s connection configuration", p)
 	}
-	if err := db.Ping(); err != nil {
+	if p == "sqlite" {
+		_, err = sqliteDatabasePath(context.Background(), db)
+	} else {
+		err = db.Ping()
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, "", err
 	}

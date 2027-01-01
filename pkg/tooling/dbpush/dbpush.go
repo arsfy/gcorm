@@ -3,7 +3,6 @@ package dbpush
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,7 +14,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/arsfy/gcorm/internal/sqlitelex"
@@ -23,6 +21,7 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/buildinfo"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/dbflags"
+	"github.com/arsfy/gcorm/pkg/tooling/internal/mysqllock"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/pkg/tooling/migrate"
 )
@@ -520,6 +519,9 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 	}
 
 	cs := migrate.Diff(currentSchema, targetSchema)
+	if cs.Err != nil {
+		return nil, cs.Err
+	}
 	result = &Result{
 		Provider:    "mysql",
 		SchemaHash:  schemaHash,
@@ -1268,33 +1270,17 @@ func lockPushTransaction(ctx context.Context, tx *sql.Tx, provider string) error
 }
 
 func acquireMySQLPushLock(ctx context.Context, conn *sql.Conn) error {
-	var got int
-	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('gco_dbpush', 60)`).Scan(&got); err != nil {
+	if err := mysqllock.Acquire(ctx, conn); err != nil {
 		return fmt.Errorf("acquire db push lock: %w", err)
-	}
-	if got != 1 {
-		return fmt.Errorf("acquire db push lock: timed out")
 	}
 	return nil
 }
 
 func releaseMySQLPushLock(ctx context.Context, conn *sql.Conn) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-
-	var released sql.NullInt64
-	err := conn.QueryRowContext(cleanup, `SELECT RELEASE_LOCK('gco_dbpush')`).Scan(&released)
-	if err == nil && released.Valid && released.Int64 == 1 {
-		return nil
-	}
-
-	// Named locks belong to the session. Only return it to the pool after
-	// MySQL has confirmed the release.
-	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-	if err != nil {
+	if err := mysqllock.Release(ctx, conn); err != nil {
 		return fmt.Errorf("release db push lock: %w", err)
 	}
-	return fmt.Errorf("release db push lock: session did not own gco_dbpush")
+	return nil
 }
 
 func ensureSchemaPushesTable(ctx context.Context, runner sqlRunner, provider string) error {

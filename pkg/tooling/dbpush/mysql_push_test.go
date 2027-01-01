@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/arsfy/gcorm/pkg/schema/ir"
 )
 
 var mysqlPushSeq atomic.Int64
@@ -125,6 +127,20 @@ func TestPushMySQLDiscardsUnconfirmedUnlock(t *testing.T) {
 				t.Fatalf("session not discarded: %v", err)
 			}
 		})
+	}
+}
+
+func TestPushMySQLRejectsInvalidChangeset(t *testing.T) {
+	db, dsn := openTestMySQLPushDB(t)
+	// An incomplete seed produces a planner error with no structural changes.
+	target := &ir.Schema{Seeds: []*ir.Seed{{Name: "invalid"}}}
+	result, err := pushCompiledMySQL(t.Context(), db, target, "test", dsn, pushOptions{})
+	if err == nil || !strings.Contains(err.Error(), "no executable DML") || result != nil {
+		t.Fatalf("expected planner error before noop, got %+v, %v", result, err)
+	}
+	var tables int
+	if err := db.QueryRow("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()").Scan(&tables); err != nil || tables != 0 {
+		t.Fatalf("unexpected tables after failed planning: %d, %v", tables, err)
 	}
 }
 

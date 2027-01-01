@@ -13,6 +13,11 @@ import (
 
 func sqliteRebuildDir(t *testing.T, body string) string {
 	t.Helper()
+	return singleMigrationDir(t, sqliteRebuildScript(body))
+}
+
+func singleMigrationDir(t *testing.T, script string) string {
+	t.Helper()
 	dir := t.TempDir()
 	mig := filepath.Join(dir, "rebuild")
 	if err := os.Mkdir(mig, 0o755); err != nil {
@@ -21,7 +26,7 @@ func sqliteRebuildDir(t *testing.T, body string) string {
 	if err := os.WriteFile(filepath.Join(mig, "manifest.json"), []byte(`{"id":"rebuild"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(mig, "up.sql"), []byte(sqliteRebuildScript(body)), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(mig, "up.sql"), []byte(script), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return dir
