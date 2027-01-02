@@ -435,6 +435,7 @@ type Client struct {
 {{- if .Models}}
 	executor     querier
 	dialect      string
+	sqliteLimit int
 	errorHandler func(error) error
 {{- if .TypedInt64In}}
 	inArgs *atomic.Pointer[int64Bindings]
@@ -473,7 +474,7 @@ func New(db *sql.DB{{if .Models}}, opts ...Option{{end}}) *Client {
 // Option configures the Client.
 type Option func(*Client)
 
-// WithDialect sets the SQL dialect ("postgresql", "mysql", "sqlite").
+` + sqliteLimitOption + `// WithDialect sets the SQL dialect ("postgresql", "mysql", "sqlite").
 func WithDialect(d string) Option {
 	return func(c *Client) { c.dialect = d }
 }
@@ -536,15 +537,7 @@ func (c *Client) quoteIdentifier(name string) string {
 	return "\"" + strings.ReplaceAll(name, "\"", "\"\"") + "\""
 }
 
-// maxBindParams is the bind-parameter limit of one statement.
-func (c *Client) maxBindParams() int {
-	if c.dialect == "sqlite" {
-		return 32766
-	}
-	return 65535
-}
-
-` + bulkHelpers + sqliteDefaultInsert + clientWideBulkHelpers + bulkSuffix + `
+` + maxBindParamsHelper + bulkHelpers + sqliteDefaultInsert + clientWideBulkHelpers + bulkSuffix + `
 // singleRowWhere returns the WHERE clause (with a leading space) that limits an
 // UPDATE or DELETE to at most one row matching whereSQL.
 func (c *Client) singleRowWhere(table string, pkColumns []string, whereSQL string) string {
@@ -1266,9 +1259,11 @@ func (c *Client) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*client
 }
 
 func (c *Client) withTx(state *clientTx) *Client {
-	txClient := &Client{db: c.db, tx: state{{if .Models}}, executor: c.observe(state.sqlTx), dialect: c.dialect, errorHandler: c.errorHandler{{end}}}
-{{- if .TypedInt64In}}
-	txClient.inArgs = c.inArgs
+	txClient := new(Client)
+	*txClient = *c
+	txClient.tx = state
+{{- if .Models}}
+	txClient.executor = c.observe(state.sqlTx)
 {{- end}}
 {{- range .Models}}
 	txClient.{{.Name}} = {{.Name}}Actions{client: txClient}

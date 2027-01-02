@@ -1631,7 +1631,7 @@ func pgArrayElementText(v any) (string, error) {
 const clientStaticHelpers = `
 type Option func(*Client)
 
-// WithDialect sets the SQL dialect ("postgresql", "mysql", "sqlite").
+` + sqliteLimitOption + `// WithDialect sets the SQL dialect ("postgresql", "mysql", "sqlite").
 func WithDialect(d string) Option {
 	return func(c *Client) { c.dialect = d }
 }
@@ -1916,17 +1916,11 @@ func (c *Client) fixedBulk(n, width, requested int, prefix, row, suffix string, 
 
 const bulkHelpers = `
 func (c *Client) bulkRowsPerStatement(requested, width int) int {
-	limit := c.maxBindParams()
-	if width > 0 {
-		limit /= width
+	limit := max(1, c.maxBindParams()/max(1, width))
+	if requested > 0 {
+		return min(requested, limit)
 	}
-	if limit < 1 {
-		limit = 1
-	}
-	if requested <= 0 || requested > limit {
-		return limit
-	}
-	return requested
+	return limit
 }
 `
 
@@ -3511,6 +3505,9 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		w.padded("dialect", maxClientField)
 		w.line("string")
 		w.byte('\t')
+		w.padded("sqliteLimit", maxClientField)
+		w.line("int")
+		w.byte('\t')
 		w.padded("errorHandler", maxClientField)
 		w.line("func(error) error")
 		if p.typedInt64In() {
@@ -3631,10 +3628,10 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("")
 	w.line("func (c *Client) withTx(state *clientTx) *Client {")
 	if hasModels {
-		w.line("\ttxClient := &Client{db: c.db, tx: state, executor: c.observe(state.sqlTx), dialect: c.dialect, errorHandler: c.errorHandler}")
-		if p.typedInt64In() {
-			w.line("\ttxClient.inArgs = c.inArgs")
-		}
+		w.line("\ttxClient := new(Client)")
+		w.line("\t*txClient = *c")
+		w.line("\ttxClient.tx = state")
+		w.line("\ttxClient.executor = c.observe(state.sqlTx)")
 		for _, mm := range metas {
 			w.str("\ttxClient.")
 			w.str(mm.model.Name)
@@ -5852,22 +5849,25 @@ func bulkRequiredArgExpr(fm *fieldMeta, dialectExpr string) string {
 const bindLimitHelper = `
 func (c *Client) quoteIdentifier(name string) string {
 	if c.dialect == "mysql" {
-		if strings.IndexByte(name, '` + "`" + `') < 0 {
-			return "` + "`" + `" + name + "` + "`" + `"
-		}
-		quote := string(rune(96))
-		return quote + strings.ReplaceAll(name, quote, quote+quote) + quote
-	}
-	if strings.IndexByte(name, '"') < 0 {
-		return "\"" + name + "\""
+		return "\x60" + strings.ReplaceAll(name, "\x60", "\x60\x60") + "\x60"
 	}
 	return "\"" + strings.ReplaceAll(name, "\"", "\"\"") + "\""
 }
 ` + maxBindParamsHelper
 
+const sqliteLimitOption = `// WithSQLiteMaxBindParams lowers the SQLite bulk and relation batch limit.
+func WithSQLiteMaxBindParams(n int) Option {
+	return func(c *Client) { c.sqliteLimit = n }
+}
+
+`
+
 const maxBindParamsHelper = `
 func (c *Client) maxBindParams() int {
 	if c.dialect == "sqlite" {
+		if n := c.sqliteLimit; n > 0 && n < 32766 {
+			return n
+		}
 		return 32766
 	}
 	return 65535

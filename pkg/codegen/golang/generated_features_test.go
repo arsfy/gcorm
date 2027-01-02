@@ -369,6 +369,18 @@ func TestFixedBulkTailAndConflict(t *testing.T) {
 	}
 }
 
+func TestSQLiteBindLimit(t *testing.T) {
+	c := openFeatureClient(t, "sqlite", client.WithSQLiteMaxBindParams(999))
+	err := c.Tx(t.Context(), func(tx *client.Client) error {
+		_,err:=tx.Event.BulkCreate(make([]query.EventCreateInput, 500)).Do(t.Context())
+		return err
+	})
+	got:=captured()
+	if err!=nil || len(got)!=2 || len(got[0].args)!=998 || len(got[1].args)!=2 {
+		t.Fatalf("SQLite batch limit: %d statements, err=%v",len(got),err)
+	}
+}
+
 func TestBulkCreateBatchesRespectBindParameterLimit(t *testing.T) {
 	events := make([]query.EventCreateInput, 40000)
 	for i := range events {

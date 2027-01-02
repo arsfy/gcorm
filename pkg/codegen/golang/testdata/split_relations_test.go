@@ -108,6 +108,17 @@ func TestSQLiteKeyPacking(t *testing.T) {
 			t.Fatal(missing, probe.packed, probe.fallback)
 		}
 	}
+	c := New(db, WithSQLiteMaxBindParams(10))
+	probe := &jsonProbe{querier: c.executor, missing: true}
+	c.executor = probe
+	owners, err := c.Owner.FindMany(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts, err := c.Owner.CountChildren(ctx, owners)
+	if err != nil || len(counts) != 32 || probe.fallback != 4 {
+		t.Fatalf("counts=%v, fallback batches=%d, err=%v", counts, probe.fallback, err)
+	}
 	for _, s := range []string{"a\x00b", "\xff"} {
 		keys[0] = s
 		if sqliteKeys(keys) != nil {
