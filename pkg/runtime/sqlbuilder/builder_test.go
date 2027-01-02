@@ -750,3 +750,16 @@ func TestMySQLConflictColumnParts(t *testing.T) {
 		}
 	}
 }
+
+func TestMySQLUnclosedConflictColumn(t *testing.T) {
+	for _, col := range []string{"`unterminated.col", "users.`id", "`a``", "users.id`"} {
+		for _, b := range []*Builder{
+			New("mysql").Insert("users").Columns(col).Values(1).OnConflictDoNothing("id"),
+			New("mysql").Insert("users").Values(1).OnConflictDoNothing(col),
+		} {
+			if q, _ := b.Build(); b.Err() == nil || strings.Contains(q, "ON DUPLICATE KEY") {
+				t.Errorf("accepted %q: %s", col, q)
+			}
+		}
+	}
+}

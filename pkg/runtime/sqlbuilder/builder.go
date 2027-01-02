@@ -465,6 +465,8 @@ func mysqlAssignmentColumn(col string) string {
 			if quoted || col[i] != '.' {
 				continue
 			}
+		} else if quoted {
+			return ""
 		}
 		part := strings.TrimSpace(col[start:i])
 		if len(part) >= 2 && part[0] == '`' && part[len(part)-1] == '`' {
@@ -493,7 +495,7 @@ func (b *Builder) OnConflictDoNothing(columns ...string) *Builder {
 		col = mysqlAssignmentColumn(col)
 		if col == "" {
 			if b.err == nil {
-				b.err = errors.New("MySQL OnConflictDoNothing requires an insert or conflict column")
+				b.err = errors.New("MySQL OnConflictDoNothing requires a valid insert or conflict column")
 			}
 			return b
 		}
