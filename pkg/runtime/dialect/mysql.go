@@ -212,7 +212,7 @@ func classifyMySQLCode(err error, code uint16, msg string) *runtime.DBError {
 			e = e.WithMeta("constraint", c)
 		}
 		return e
-	case 1048:
+	case 1048, 1364:
 		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
 	case 3819:
 		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")

@@ -105,6 +105,7 @@ func TestMySQLClassifyErrorAgainstServer(t *testing.T) {
 	}{
 		{"unique", `INSERT INTO item (id, email, qty, parent_id, label) VALUES (2, 'a@x', 1, 1, 'x')`, gcoerr.CodeUniqueViolation},
 		{"foreign key", `INSERT INTO item (id, email, qty, parent_id, label) VALUES (3, 'b@x', 1, 99, 'x')`, gcoerr.CodeForeignKeyViolation},
+		{"missing required value", `INSERT INTO item (id,email,qty,parent_id) VALUES (8,'g@x',1,1)`, gcoerr.CodeNotNullViolation},
 		{"not null", `INSERT INTO item (id, email, qty, parent_id, label) VALUES (4, 'c@x', 1, 1, NULL)`, gcoerr.CodeNotNullViolation},
 		{"check", `INSERT INTO item (id, email, qty, parent_id, label) VALUES (5, 'd@x', -1, 1, 'x')`, gcoerr.CodeCheckViolation},
 		{"too long", `INSERT INTO item (id, email, qty, name, parent_id, label) VALUES (6, 'e@x', 1, 'abcdef', 1, 'x')`, gcoerr.CodeDataTruncation},

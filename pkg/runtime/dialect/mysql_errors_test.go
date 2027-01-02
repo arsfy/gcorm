@@ -127,7 +127,7 @@ func TestMySQLDriverFieldsAreNotPromoted(t *testing.T) {
 }
 
 func TestMySQLClassificationIgnoresWrapperAndQuotedText(t *testing.T) {
-	for _, code := range []uint16{1146, 1054, 1364} {
+	for _, code := range []uint16{1146, 1054, 1051} {
 		e := &mysql.MySQLError{Number: code, Message: "Unknown column 'cannot be null'"}
 		for _, prefix := range []string{"Error 1062: conflict", "cannot be null"} {
 			if got := (MySQL{}).ClassifyError(fmt.Errorf("%s: %w", prefix, e)); got != nil {
@@ -141,6 +141,18 @@ func TestMySQLClassificationIgnoresWrapperAndQuotedText(t *testing.T) {
 		}
 		if n, ok := extractMySQLErrorNumber(msg + " Error 1205: timeout"); !ok || n != 1205 {
 			t.Errorf("error after %q = %d, %t", msg, n, ok)
+		}
+	}
+}
+
+func TestMySQLMissingRequiredField(t *testing.T) {
+	const msg = "Field 'name' doesn't have a default value"
+	for _, err := range []error{
+		fmt.Errorf("Error 1062: %w", &mysql.MySQLError{Number: 1364, Message: msg}),
+		errors.New("Error 1364 (HY000): " + msg),
+	} {
+		if got := (MySQL{}).ClassifyError(err); got == nil || got.Code != gcoerr.CodeNotNullViolation || got.Cause != err {
+			t.Fatalf("ClassifyError(%v) = %+v", err, got)
 		}
 	}
 }
