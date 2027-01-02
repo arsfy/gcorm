@@ -2350,7 +2350,7 @@ func postgresDefaultValue(def string, isIdentity bool) *ir.DefaultValue {
 	case !quotedLiteral && strings.Contains(lower, "nextval("):
 		return &ir.DefaultValue{IsFunction: true, FuncName: "autoincrement"}
 	case !quotedLiteral && (containsSQLFunctionCall(lower, "gen_random_uuid") || containsSQLFunctionCall(lower, "uuid_generate")):
-		return &ir.DefaultValue{IsFunction: true, FuncName: "uuid"}
+		return uuidColumnDefault(def)
 	case !quotedLiteral && (strings.Contains(lower, "now()") || strings.Contains(lower, "current_timestamp")):
 		return &ir.DefaultValue{IsFunction: true, FuncName: "now"}
 	case strings.HasPrefix(lower, "'{}'::") && postgresDefaultCastIsArray(lower):
@@ -2543,6 +2543,13 @@ func mysqlScalarType(dataType, columnType string) string {
 	}
 }
 
+func uuidColumnDefault(def string) *ir.DefaultValue {
+	if schemautil.IsUUIDDefault(trimDefaultParens(def)) {
+		return &ir.DefaultValue{IsFunction: true, FuncName: "uuid"}
+	}
+	return &ir.DefaultValue{IsFunction: true, FuncName: "dbgenerated", FuncArgs: []string{def}}
+}
+
 func mysqlDefaultValue(def, extra string) *ir.DefaultValue {
 	def = strings.TrimSpace(def)
 	extra = strings.ToLower(strings.TrimSpace(extra))
@@ -2558,7 +2565,7 @@ func mysqlDefaultValue(def, extra string) *ir.DefaultValue {
 	if strings.Contains(extra, "default_generated") && !isSQLQuotedLiteralDefault(lower) {
 		switch {
 		case containsSQLFunctionCall(lower, "uuid"):
-			return &ir.DefaultValue{IsFunction: true, FuncName: "uuid"}
+			return uuidColumnDefault(def)
 		case containsSQLFunctionCall(lower, "now"), containsSQLFunctionCall(lower, "current_timestamp"), lower == "current_timestamp":
 			return &ir.DefaultValue{IsFunction: true, FuncName: "now"}
 		}

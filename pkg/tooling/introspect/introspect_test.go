@@ -1054,3 +1054,10 @@ func TestIntrospectOutputPath(t *testing.T) {
 		})
 	}
 }
+
+func TestCompositeUUIDDefault(t *testing.T) {
+	const expr = "concat('id_', uuid())"
+	if got := mapDefaultForType(expr, "String"); got != dbGeneratedCall(expr) {
+		t.Fatal(got)
+	}
+}

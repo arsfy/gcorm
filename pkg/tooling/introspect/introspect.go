@@ -740,9 +740,10 @@ func mapDefaultForType(def, fieldType string) string {
 	lower := strings.ToLower(value)
 	quoted := isSQLStringLiteral(value)
 	switch {
-	case !quoted && (strings.Contains(lower, "gen_random_uuid(") || strings.Contains(lower, "uuid_generate") ||
-		strings.Contains(lower, "uuid()")):
+	case !quoted && schemautil.IsUUIDDefault(value):
 		return "uuid()"
+	case !quoted && (strings.Contains(lower, "gen_random_uuid(") || strings.Contains(lower, "uuid_generate") || strings.Contains(lower, "uuid()")):
+		return dbGeneratedCall(value)
 	case !quoted && (strings.Contains(lower, "now()") || strings.HasPrefix(lower, "current_timestamp")):
 		return "now()"
 	case !quoted && (strings.Contains(lower, "nextval") || lower == "autoincrement" || lower == "autoincrement()" ||

@@ -3049,3 +3049,11 @@ func TestInvalidURLsDoNotExposeSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestCompositeUUIDDefaults(t *testing.T) {
+	for _, def := range []*ir.DefaultValue{mysqlDefaultValue("concat('id_', uuid())", "DEFAULT_GENERATED"), postgresDefaultValue("concat('id_', gen_random_uuid())", false)} {
+		if def == nil || def.FuncName != "dbgenerated" || len(def.FuncArgs) != 1 || !strings.HasPrefix(def.FuncArgs[0], "concat") {
+			t.Fatal(def)
+		}
+	}
+}
