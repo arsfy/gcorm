@@ -87,10 +87,11 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 		if classified := classifyMySQLCode(err, driverCode, driverMsg); classified != nil {
 			return classified
 		}
+		return classifyMySQLMessage(err, driverMsg)
 	}
 
 	msg := err.Error()
-	if code, ok := extractMySQLErrorNumber(msg); ok && code != driverCode {
+	if code, ok := extractMySQLErrorNumber(msg); ok {
 		if skipMySQLFallback(code) {
 			return nil
 		}
@@ -99,27 +100,22 @@ func (MySQL) ClassifyError(err error) *runtime.DBError {
 		}
 	}
 
-	// Match the driver's own message before considering wrapper text.
-	if driverMsg != "" {
-		if classified := classifyMySQLMessage(err, driverMsg); classified != nil {
-			return classified
-		}
-	}
 	return classifyMySQLMessage(err, msg)
 }
 
-func classifyMySQLMessage(err error, msg string) *runtime.DBError {
+func classifyMySQLMessage(err error, original string) *runtime.DBError {
+	msg := maskMySQLQuotes(original)
 	switch {
 	case containsAny(msg, "duplicate entry"):
 		e := gcoerr.Wrap(err, gcoerr.CodeUniqueViolation, "unique constraint violated")
-		if k := extractBetweenQuotes(msg, "for key"); k != "" {
+		if k := extractBetweenQuotes(original, "for key"); k != "" {
 			e = e.WithMeta("constraint", k)
 		}
 		return e
 
 	case containsAny(msg, "foreign key constraint fails"):
 		e := gcoerr.Wrap(err, gcoerr.CodeForeignKeyViolation, "foreign key constraint violated")
-		if c := extractBetweenQuotes(msg, "constraint"); c != "" {
+		if c := extractBetweenQuotes(original, "constraint"); c != "" {
 			e = e.WithMeta("constraint", c)
 		}
 		return e
@@ -240,11 +236,45 @@ func classifyMySQLCode(err error, code uint16, msg string) *runtime.DBError {
 	}
 }
 
+// Quoted values and identifiers can themselves contain error messages.
+func maskMySQLQuotes(s string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(s); i++ {
+		q := s[i]
+		if q != '\'' && q != '"' && q != '`' {
+			continue
+		}
+		// Preserve contractions such as "can't connect".
+		if q == '\'' && i > 0 && s[i-1] >= 'a' && s[i-1] <= 'z' {
+			continue
+		}
+		b.WriteString(s[start:i])
+		b.WriteByte(' ')
+		for i++; i < len(s); i++ {
+			if s[i] == '\\' && i+1 < len(s) {
+				i++
+			} else if s[i] == q {
+				if i+1 == len(s) || s[i+1] != q {
+					break
+				}
+				i++
+			}
+		}
+		start = min(i+1, len(s))
+	}
+	if start == 0 {
+		return s
+	}
+	b.WriteString(s[start:])
+	return b.String()
+}
+
 // extractMySQLErrorNumber parses MySQL driver error prefixes such as
 // "Error 1062: ..." or "Error 1062 (23000): ...", avoiding false positives on
 // arbitrary numbers embedded in user data or identifiers.
 func extractMySQLErrorNumber(msg string) (uint16, bool) {
-	lower := asciiLower(msg)
+	lower := asciiLower(maskMySQLQuotes(msg))
 	offset := 0
 	for {
 		idx := strings.Index(lower[offset:], "error ")

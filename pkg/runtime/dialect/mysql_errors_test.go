@@ -125,3 +125,22 @@ func TestMySQLDriverFieldsAreNotPromoted(t *testing.T) {
 		}
 	}
 }
+
+func TestMySQLClassificationIgnoresWrapperAndQuotedText(t *testing.T) {
+	for _, code := range []uint16{1146, 1054, 1364} {
+		e := &mysql.MySQLError{Number: code, Message: "Unknown column 'cannot be null'"}
+		for _, prefix := range []string{"Error 1062: conflict", "cannot be null"} {
+			if got := (MySQL{}).ClassifyError(fmt.Errorf("%s: %w", prefix, e)); got != nil {
+				t.Errorf("code %d, wrapper %q: %+v", code, prefix, got)
+			}
+		}
+	}
+	for _, msg := range []string{"column 'Error 1062: duplicate entry'", "value \"Error 1213: deadlock detected\"", "table `Error 1062: abc`", "value 'it''s Error 1062: x'", "value 'it\\'s Error 1062: x'"} {
+		if got := (MySQL{}).ClassifyError(errors.New(msg)); got != nil {
+			t.Errorf("classified %q as %+v", msg, got)
+		}
+		if n, ok := extractMySQLErrorNumber(msg + " Error 1205: timeout"); !ok || n != 1205 {
+			t.Errorf("error after %q = %d, %t", msg, n, ok)
+		}
+	}
+}
