@@ -985,3 +985,39 @@ func TestE2EIncludesLikeBulkRawAndConcurrency(t *testing.T) {
 	}
 }
 `
+
+func TestQueryMethodFieldCollisions(t *testing.T) {
+	result := compiler.CompileFile("query.gcorm", []byte(`model Item {
+ id Int @id
+ where String?
+ whereField String
+ orderBy Int
+ include Int
+ take Int
+ skip Int
+ aND Int
+ oR Int
+ nOT Int
+ cursor Int @map("position")
+}`))
+	if result.HasErrors() {
+		t.Fatal(result.Errors)
+	}
+	old := queryTmpl
+	defer func() { queryTmpl = old }()
+	for _, tmpl := range []string{old, old + "\n"} {
+		queryTmpl = tmpl
+		testGeneratedClient(t, result.Schema, `package client_test
+import (
+ "testing"
+ "example.com/gentest/gen/query"
+)
+func TestQueryNames(t *testing.T) {
+ q:=query.Item
+ fields:=q.Where(q.WhereFieldField.Equals(nil),q.WhereField.Equals("x"),q.OrderByField.Equals(1),q.IncludeField.Equals(2),q.TakeField.Equals(3),q.SkipField.Equals(4),q.ANDField.Equals(5),q.ORField.Equals(6),q.NOTField.Equals(7),q.CursorField.Equals(8))
+ if fields[0].Field!="where" || fields[1].Field!="where_field" || fields[9].Field!="position" {t.Fatal(fields)}
+ _ = q.Cursor("id",1)
+}
+`)
+	}
+}

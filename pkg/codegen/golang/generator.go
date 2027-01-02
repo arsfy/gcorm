@@ -493,6 +493,7 @@ var (
 		"setGoType":         setGoTypeForField,
 		"lower":             toLowerFirst,
 		"upper":             toUpperFirst,
+		"queryMember":       queryMember,
 		"snakeCase":         toSnakeCase,
 		"pluralize":         simplePluralize,
 		"scalarCols":        scalarColumns,
@@ -859,6 +860,22 @@ func toLowerFirst(s string) string {
 	r := []rune(s)
 	r[0] = unicode.ToLower(r[0])
 	return string(r)
+}
+
+// Only disambiguate the query namespace. Model fields, SQL names and
+// existing non-conflicting query members keep their original spelling.
+func queryMember(m *ir.Model, name string) string {
+	member := toUpperFirst(name)
+	switch member {
+	case "Where", "OrderBy", "Include", "Take", "Skip", "AND", "OR", "NOT", "Cursor":
+		for {
+			member += "Field"
+			if !slices.ContainsFunc(m.Fields, func(f *ir.Field) bool { return toUpperFirst(f.Name) == member }) {
+				return member
+			}
+		}
+	}
+	return member
 }
 
 func toUpperFirst(s string) string {

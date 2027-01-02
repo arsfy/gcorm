@@ -119,10 +119,10 @@ func Apply{{.Model.Name}}Options(opts []{{.Model.Name}}QueryOption) {{.Model.Nam
 type {{.Model.Name}}Query struct {
 {{- range $field := .Model.Fields}}
 {{- if ne $field.Type 2}}
-	{{upper $field.Name}} {{lower $.Model.Name}}{{upper $field.Name}}Field
+	{{queryMember $.Model $field.Name}} {{lower $.Model.Name}}{{upper $field.Name}}Field
 {{- end}}
 {{- if eq $field.Type 2}}
-	{{upper $field.Name}} {{lower $.Model.Name}}{{upper $field.Name}}Relation
+	{{queryMember $.Model $field.Name}} {{lower $.Model.Name}}{{upper $field.Name}}Relation
 {{- end}}
 {{- end}}
 }
@@ -137,7 +137,7 @@ const {{$.Model.Name}}{{upper $field.Name}}Column = {{quote (columnName $field)}
 // {{.Model.Name}}Query provides query building methods for the {{.Model.Name}} model.
 var {{.Model.Name}} = {{.Model.Name}}Query{
 {{- range $field := .Model.Fields}}
-	{{upper $field.Name}}: {{lower $.Model.Name}}{{upper $field.Name}}{{if eq $field.Type 2}}Relation{{else}}Field{{end}}{},
+	{{queryMember $.Model $field.Name}}: {{lower $.Model.Name}}{{upper $field.Name}}{{if eq $field.Type 2}}Relation{{else}}Field{{end}}{},
 {{- end}}
 }
 

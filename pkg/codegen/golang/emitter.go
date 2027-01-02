@@ -682,7 +682,7 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 		if !p.Relations && mm.fields[i].isRelation {
 			continue
 		}
-		maxFieldName = max(maxFieldName, utf8.RuneCountInString(mm.fields[i].goName))
+		maxFieldName = max(maxFieldName, utf8.RuneCountInString(queryMember(mm.model, mm.fields[i].goName)))
 	}
 	for i := range mm.fields {
 		fm := &mm.fields[i]
@@ -690,7 +690,7 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 			continue
 		}
 		w.byte('\t')
-		w.padded(fm.goName, maxFieldName)
+		w.padded(queryMember(mm.model, fm.goName), maxFieldName)
 		w.str(lower)
 		w.str(fm.goName)
 		if fm.isRelation {
