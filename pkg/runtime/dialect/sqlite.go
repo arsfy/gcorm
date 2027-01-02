@@ -70,16 +70,32 @@ func (SQLite) ClassifyError(err error) *runtime.DBError {
 	// driver without pulling SQLite into every runtime user's binary.
 	var classified *runtime.DBError
 	walkErrorChain(err, func(e error) bool {
-		coder, ok := e.(interface{ Code() int })
-		if !ok {
+		v := reflect.Indirect(reflect.ValueOf(e))
+		if !v.IsValid() || v.Kind() != reflect.Struct || v.Type().Name() != "Error" {
 			return false
 		}
-		v := reflect.Indirect(reflect.ValueOf(e))
-		if !v.IsValid() || v.Type().PkgPath() != "modernc.org/sqlite" || v.Type().Name() != "Error" {
+		var code int
+		switch v.Type().PkgPath() {
+		case "modernc.org/sqlite":
+			coder, ok := e.(interface{ Code() int })
+			if !ok {
+				return false
+			}
+			code = coder.Code()
+		case "github.com/mattn/go-sqlite3":
+			base, ext := v.FieldByName("Code"), v.FieldByName("ExtendedCode")
+			if !base.CanInt() || !ext.CanInt() {
+				return false
+			}
+			code = int(ext.Int())
+			if code == 0 {
+				code = int(base.Int())
+			}
+		default:
 			return false
 		}
 		msg = e.Error()
-		classified = classifySQLiteCode(err, coder.Code(), msg)
+		classified = classifySQLiteCode(err, code, msg)
 		return true
 	})
 	if classified != nil {
