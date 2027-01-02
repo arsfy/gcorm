@@ -714,3 +714,18 @@ func TestMySQLOnConflictDoNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatedTopLevelWhere(t *testing.T) {
+	for _, d := range []string{"postgresql", "mysql", "sqlite"} {
+		b := New(d).Select("*").From("t").Where("a = ?", 1).Where("b = ?", 2).
+			WhereGroup(func(g *Builder) { g.Where("c = ?", 3).Or("d = ?", 4) }).WhereIn("e", 5).WhereNotIn("f", 6)
+		q, args := b.Build()
+		want := "SELECT * FROM t WHERE a = ? AND b = ? AND (c = ? OR d = ?) AND e IN (?) AND f NOT IN (?)"
+		if d == "postgresql" {
+			want = "SELECT * FROM t WHERE a = $1 AND b = $2 AND (c = $3 OR d = $4) AND e IN ($5) AND f NOT IN ($6)"
+		}
+		if b.Err() != nil || q != want || !reflect.DeepEqual(args, []any{1, 2, 3, 4, 5, 6}) {
+			t.Fatal(q, args, b.Err())
+		}
+	}
+}

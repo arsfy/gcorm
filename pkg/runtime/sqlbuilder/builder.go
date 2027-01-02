@@ -37,6 +37,7 @@ type Builder struct {
 	insertCol  string
 	inSet      bool
 	inGroup    bool
+	hasWhere   bool
 	err        error
 }
 
@@ -223,7 +224,7 @@ func (b *Builder) From(table string) *Builder {
 	return b
 }
 
-// Where adds a WHERE clause. Occurrences of "?" in condition are rewritten
+// Where starts a WHERE clause or adds another condition with AND. "?" is rewritten
 // to dialect-specific placeholders.
 func (b *Builder) Where(condition string, args ...any) *Builder {
 	return b.appendCondition("WHERE ", condition, args)
@@ -241,13 +242,14 @@ func (b *Builder) Or(condition string, args ...any) *Builder {
 
 func (b *Builder) writeConditionPrefix(prefix string) {
 	b.inSet = false
-	if b.inGroup {
-		if b.bufLen() == 0 {
-			return
-		}
-		if prefix == "WHERE " {
+	if b.inGroup && b.bufLen() == 0 {
+		return
+	}
+	if prefix == "WHERE " {
+		if b.inGroup || b.hasWhere {
 			prefix = "AND "
 		}
+		b.hasWhere = true
 	}
 	b.writeSep()
 	b.writeString(prefix)
