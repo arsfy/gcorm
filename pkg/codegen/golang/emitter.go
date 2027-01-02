@@ -2106,6 +2106,15 @@ func (c *Client) queryBulkMaps(ctx context.Context, op string, n int, retCols, d
 `
 
 const executionHelpers = `
+func finishRows(rows *sql.Rows) error {
+	err := rows.Err()
+	closeErr := rows.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
 func (c *Client) execRowsAffected(ctx context.Context, op, q string, args []any) (int64, error) {
 	result, err := c.executor.ExecContext(ctx, q, args...)
 	if err != nil {
@@ -2603,7 +2612,7 @@ func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fiel
 		}
 		onRow(group, count, avg, sum, minVals, maxVals)
 	}
-	if err := rows.Err(); err != nil {
+	if err := finishRows(rows); err != nil {
 		return fmt.Errorf("%s: %w", op, c.dbError(err))
 	}
 	return nil
@@ -4723,7 +4732,7 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.line("\t\t}")
 	w.line("\t\tresults = append(results, item)")
 	w.line("\t}")
-	w.line("\tif err := rows.Err(); err != nil {")
+	w.line("\tif err := finishRows(rows); err != nil {")
 	w.str("\t\treturn nil, fmt.Errorf(\"")
 	w.str(name)
 	w.line(".FindMany: %w\", a.client.dbError(err))")

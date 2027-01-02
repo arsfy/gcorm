@@ -1896,7 +1896,7 @@ func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, incl
 		}
 		results = append(results, item)
 	}
-	if err := rows.Err(); err != nil {
+	if err := finishRows(rows); err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.FindMany: %w", a.client.dbError(err))
 	}
 	if len(includes) > 0 && len(results) > 0 {
@@ -2409,7 +2409,7 @@ func (a {{$model.Name}}Actions) GroupByWhere(ctx context.Context, fields []strin
 		}
 		results = append(results, r)
 	}
-	if err := rows.Err(); err != nil {
+	if err := finishRows(rows); err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.GroupBy: %w", a.client.dbError(err))
 	}
 	return results, nil

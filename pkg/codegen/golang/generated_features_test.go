@@ -1065,6 +1065,7 @@ func TestErrorHandlerWrapsDatabaseErrors(t *testing.T) {
 const listCodecInternalTestSource = `package client
 
 import (
+	"errors"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -1529,6 +1530,27 @@ func TestPostgresFastPathRegressions(t *testing.T) {
 	if gotRows[0].Note == gotRows[2].Note {
 		t.Fatal("row 0 and row 2 aliased the same *string pointer")
 	}
+}
+
+type closeFailRows struct{
+ stubRows
+ err error
+ closed int
+}
+func(r *closeFailRows) Close()error{r.closed++;return r.err}
+func(*closeFailRows) HasNextResultSet()bool{return true}
+func(*closeFailRows) NextResultSet()error{return io.EOF}
+
+func TestReadCloseErrors(t *testing.T) {
+ for _,group:=range []bool{false,true}{
+  rows:=&closeFailRows{err:errors.New("close failed")}
+  db:=sql.OpenDB(&stubRowsConnector{onQuery:func(string,[]driver.NamedValue)(driver.Rows,error){return rows,nil}})
+  c:=New(db)
+  var err error
+  if group {_,err=c.Account.GroupBy(t.Context(),[]string{"id"})} else {_,err=c.Account.FindMany(t.Context())}
+  db.Close()
+  if rows.closed!=1||!errors.Is(err,rows.err){t.Fatalf("group=%v closed=%d err=%v",group,rows.closed,err)}
+ }
 }
 
 type stubRowsConnector struct {

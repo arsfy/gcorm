@@ -423,13 +423,8 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 				}
 			}
 		}
-		iterErr := rows.Err()
-		closeErr := rows.Close()
-		if iterErr != nil {
-			return q.c.dbError(iterErr)
-		}
-		if closeErr != nil {
-			return q.c.dbError(closeErr)
+		if err := finishRows(rows); err != nil {
+			return q.c.dbError(err)
 		}
 	}
 	if counts != nil {
