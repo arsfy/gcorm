@@ -79,7 +79,8 @@ func includeOptions(enabled bool) string {
 // For indexed PostgreSQL text keys, ANY enables a single index scan over the
 // batch. OFFSET 0 keeps it separate from the ordinal join. The empty typed
 // array also supports clients that send quoted literals via the simple protocol.
-// VALUES avoids compound-SELECT depth limits for tuples. LIMIT 0 anchors
+// MySQL and MariaDB share SELECT ... UNION ALL syntax for tuple keys.
+// SQLite VALUES avoids compound-SELECT depth limits for tuples. LIMIT 0 anchors
 // parameter types to the actual foreign key column (including UUID).
 // Integer keys use IN. For other keys the database matches tuples to ordinal
 // positions, preserving collation and type semantics without Go normalization.
@@ -206,6 +207,19 @@ func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys
 			from.WriteString(" r JOIN (SELECT n-1 AS __gco_ord, k AS __gco_k0 FROM unnest(COALESCE(")
 			c.appendPlaceholder(&from, len(args))
 			from.WriteString(", ARRAY(SELECT " + c.quoteIdentifier(fields[0]) + " FROM " + q.table + " LIMIT 0))) WITH ORDINALITY AS u(k,n)) g ON ")
+		} else if c.dialect == "mysql" {
+			from.WriteString(" r JOIN (SELECT 0 AS __gco_ord")
+			for j := range fields {
+				from.WriteString(", ? AS __gco_k" + strconv.Itoa(j))
+			}
+			params := strings.Repeat(", ?", len(fields))
+			for i, k := range keys {
+				if i > 0 {
+					from.WriteString(" UNION ALL SELECT " + strconv.Itoa(i) + params)
+				}
+				args = parts(args, k)
+			}
+			from.WriteString(") g ON ")
 		} else if packed != nil {
 			args = append(args, string(packed))
 			from.WriteString(" r JOIN (SELECT key AS __gco_ord, value AS __gco_k0 FROM json_each(?)) g ON ")
@@ -231,9 +245,6 @@ func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys
 			for i, k := range keys {
 				if i > 0 {
 					from.WriteString(", ")
-				}
-				if c.dialect == "mysql" {
-					from.WriteString("ROW")
 				}
 				from.WriteByte('(')
 				from.WriteString(strconv.Itoa(i))

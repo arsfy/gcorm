@@ -164,7 +164,15 @@ func checkComposite(t *testing.T, db *sql.DB, c *Client, dialect string) {
 	case "sqlite":
 		typ += " COLLATE NOCASE"
 	case "mysql":
-		typ += " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"
+		var version string
+		if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(version, "MariaDB") {
+			typ += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+		} else {
+			typ += " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"
+		}
 	}
 	for _, s := range []string{
 		"CREATE TEMPORARY TABLE include_buckets(id INT PRIMARY KEY,tenant INT,code " + typ + ", UNIQUE(tenant,code))",
