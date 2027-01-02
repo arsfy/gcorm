@@ -9,9 +9,9 @@ import (
 
 func applyMySQLScript(ctx context.Context, conn *sql.Conn, script string, autocommit bool) error {
 	s := sqlSplitter{script: script, mysql: true}
-	// Only a backslash can change the boundary of a quoted token. Read
-	// the actual session mode, including any changes made by the script.
-	checkMode := strings.Contains(script, "\\")
+	// Track both ANSI_QUOTES and NO_BACKSLASH_ESCAPES, including mode
+	// changes made by the script. Plain DML still avoids the mode query.
+	checkMode := strings.ContainsAny(script, "\\\"")
 	refresh := true
 	var last string
 	plainDML := autocommit

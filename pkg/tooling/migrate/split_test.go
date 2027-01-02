@@ -130,3 +130,23 @@ func TestMySQLMigrateUnicodeEmptyStatements(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+func TestMySQLMigrateANSIQuotesWithoutBackslash(t *testing.T) {
+	db, _, _ := openTestMySQLMigrationDB(t)
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("SET SESSION sql_mode='ANSI_QUOTES'"); err != nil {
+		t.Fatal(err)
+	}
+	const script = `CREATE TABLE probe ("v;-- ""x" VARCHAR(80));
+SET SESSION sql_mode='';
+INSERT INTO probe VALUES ("first;-- ""text""");
+SET SESSION sql_mode='ANSI_QUOTES';
+INSERT INTO probe ("v;-- ""x") VALUES ('second');`
+	if _, err := Deploy(t.Context(), db, "mysql", singleMigrationDir(t, script)); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db.QueryRow("SELECT GROUP_CONCAT(`v;-- \"x` ORDER BY 1) FROM probe").Scan(&got); err != nil || got != `first;-- "text",second` {
+		t.Fatalf("values = %q, err=%v", got, err)
+	}
+}
