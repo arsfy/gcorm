@@ -1223,7 +1223,7 @@ func (c *Client) Tx(ctx context.Context, fn func(tx *Client) error) error {
 
 // TxWithOptions rejects options that conflict with the enclosing transaction.
 func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Client) error) error {
-	if c.tx != nil && opts != nil && (opts.ReadOnly && !c.tx.opts.ReadOnly || opts.Isolation != sql.LevelDefault && opts.Isolation != c.tx.opts.Isolation) {
+	if c.tx != nil && opts != nil && (opts.ReadOnly != c.tx.opts.ReadOnly || opts.Isolation != sql.LevelDefault && opts.Isolation != c.tx.opts.Isolation) {
 		return fmt.Errorf("a savepoint cannot change transaction options")
 	}
 	return c.runTx(ctx, opts, func(state *clientTx) error {

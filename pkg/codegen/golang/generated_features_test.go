@@ -919,6 +919,16 @@ func TestMySQLInsertRetry(t *testing.T) {
 	}
 }
 
+func TestReadOnlySavepoint(t *testing.T) {
+ c:=openFeatureClient(t,"postgresql")
+ ctx:=t.Context()
+ err:=c.TxWithOptions(ctx,&sql.TxOptions{ReadOnly:true},func(tx *client.Client) error{
+  if err:=tx.TxWithOptions(ctx,&sql.TxOptions{ReadOnly:false},func(*client.Client)error{t.Fatal("writable savepoint");return nil});err==nil {t.Fatal("expected read-only conflict")}
+  return tx.Tx(ctx,func(*client.Client)error{return nil})
+ })
+ if err!=nil || len(captured())!=2 {t.Fatal(err,captured())}
+}
+
 func TestNestedTxOptions(t *testing.T) {
 	ctx := t.Context()
 	c := openFeatureClient(t, "postgresql")

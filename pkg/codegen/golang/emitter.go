@@ -3580,7 +3580,7 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("")
 	w.line("// TxWithOptions rejects options that conflict with the enclosing transaction.")
 	w.line("func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Client) error) error {")
-	w.line("\tif c.tx != nil && opts != nil && (opts.ReadOnly && !c.tx.opts.ReadOnly || opts.Isolation != sql.LevelDefault && opts.Isolation != c.tx.opts.Isolation) {")
+	w.line("\tif c.tx != nil && opts != nil && (opts.ReadOnly != c.tx.opts.ReadOnly || opts.Isolation != sql.LevelDefault && opts.Isolation != c.tx.opts.Isolation) {")
 	w.line("\t\treturn fmt.Errorf(\"a savepoint cannot change transaction options\")")
 	w.line("\t}")
 	w.line("\treturn c.runTx(ctx, opts, func(state *clientTx) error {")
