@@ -9,25 +9,32 @@ import (
 	"time"
 )
 
-func Acquire(ctx context.Context, conn *sql.Conn) error {
+// Named locks are server-wide and limited to 64 characters. Match the
+// server's database name case rules and retain the acquired name across USE.
+func Acquire(ctx context.Context, conn *sql.Conn) (string, error) {
+	const query = `SELECT lock_name, GET_LOCK(lock_name, 60) FROM (
+		SELECT CONCAT('gco_dbpush_', LEFT(SHA2(
+			IF(@@lower_case_table_names = 0, DATABASE(), LOWER(DATABASE())), 256), 32)) AS lock_name
+	) AS target`
+	var name string
 	var got int
-	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('gco_dbpush', 60)`).Scan(&got); err != nil {
+	if err := conn.QueryRowContext(ctx, query).Scan(&name, &got); err != nil {
 		// An interrupted query can lose the response after the server took the lock.
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		return err
+		return "", err
 	}
 	if got != 1 {
-		return fmt.Errorf("timed out")
+		return "", fmt.Errorf("timed out")
 	}
-	return nil
+	return name, nil
 }
 
-func Release(ctx context.Context, conn *sql.Conn) error {
+func Release(ctx context.Context, conn *sql.Conn, name string) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
 	var released sql.NullInt64
-	err := conn.QueryRowContext(cleanup, `SELECT RELEASE_LOCK('gco_dbpush')`).Scan(&released)
+	err := conn.QueryRowContext(cleanup, `SELECT RELEASE_LOCK(?)`, name).Scan(&released)
 	if err == nil && released.Valid && released.Int64 == 1 {
 		return nil
 	}
@@ -38,5 +45,5 @@ func Release(ctx context.Context, conn *sql.Conn) error {
 	if err != nil {
 		return fmt.Errorf("RELEASE_LOCK: %w", err)
 	}
-	return fmt.Errorf("session did not own gco_dbpush")
+	return fmt.Errorf("session did not own %s", name)
 }

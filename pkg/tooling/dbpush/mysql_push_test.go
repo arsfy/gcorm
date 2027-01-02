@@ -68,6 +68,35 @@ func mysqlPushConn(t *testing.T, db *sql.DB) *sql.Conn {
 	return conn
 }
 
+func TestPushMySQLLockScope(t *testing.T) {
+	a, _ := openTestMySQLPushDB(t)
+	b, _ := openTestMySQLPushDB(t)
+	first, second := mysqlPushConn(t, a), mysqlPushConn(t, b)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	name, err := acquireMySQLPushLock(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := acquireMySQLPushLock(ctx, second)
+	if err != nil || name == other {
+		t.Fatalf("unrelated databases blocked each other: %q %q %v", name, other, err)
+	}
+	if err := releaseMySQLPushLock(ctx, second, other); err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	if err := second.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", name).Scan(&got); err != nil || got != 0 {
+		t.Fatalf("concurrent lock = %d, err = %v", got, err)
+	}
+	if _, err := first.ExecContext(ctx, "USE information_schema"); err != nil {
+		t.Fatal(err)
+	}
+	if err := releaseMySQLPushLock(ctx, first, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPushMySQLLockCleanup(t *testing.T) {
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -77,10 +106,11 @@ func TestPushMySQLLockCleanup(t *testing.T) {
 		t.Run(ctx.Err().Error(), func(t *testing.T) {
 			db, _ := openTestMySQLPushDB(t)
 			conn, other := mysqlPushConn(t, db), mysqlPushConn(t, db)
-			if err := acquireMySQLPushLock(t.Context(), conn); err != nil {
+			lock, err := acquireMySQLPushLock(t.Context(), conn)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := releaseMySQLPushLock(ctx, conn); err != nil {
+			if err := releaseMySQLPushLock(ctx, conn, lock); err != nil {
 				t.Errorf("release after %v: %v", ctx.Err(), err)
 			}
 			if err := conn.PingContext(t.Context()); err != nil {
@@ -88,10 +118,10 @@ func TestPushMySQLLockCleanup(t *testing.T) {
 			}
 			// MySQL permits recursive acquisition on the same session.
 			var got int
-			if err := other.QueryRowContext(t.Context(), "SELECT GET_LOCK('gco_dbpush', 0)").Scan(&got); err != nil || got != 1 {
+			if err := other.QueryRowContext(t.Context(), "SELECT GET_LOCK(?, 0)", lock).Scan(&got); err != nil || got != 1 {
 				t.Fatalf("second session GET_LOCK = %d, err = %v", got, err)
 			}
-			if err := releaseMySQLPushLock(t.Context(), other); err != nil {
+			if err := releaseMySQLPushLock(t.Context(), other, lock); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -104,22 +134,28 @@ func TestPushMySQLDiscardsUnconfirmedUnlock(t *testing.T) {
 			db, _ := openTestMySQLPushDB(t)
 			ctx := t.Context()
 			conn := mysqlPushConn(t, db)
+			var lock string
+			var err error
 			switch name {
+			case "missing lock":
+				lock = "gco_dbpush_missing"
 			case "different owner":
 				other := mysqlPushConn(t, db)
-				if err := acquireMySQLPushLock(ctx, other); err != nil {
+				lock, err = acquireMySQLPushLock(ctx, other)
+				if err != nil {
 					t.Fatal(err)
 				}
-				defer releaseMySQLPushLock(ctx, other)
+				defer releaseMySQLPushLock(ctx, other, lock)
 			case "no result":
-				if err := acquireMySQLPushLock(ctx, conn); err != nil {
+				lock, err = acquireMySQLPushLock(ctx, conn)
+				if err != nil {
 					t.Fatal(err)
 				}
 				if _, err := conn.ExecContext(ctx, "SET SESSION sql_select_limit = 0"); err != nil {
 					t.Fatal(err)
 				}
 			}
-			err := releaseMySQLPushLock(ctx, conn)
+			err = releaseMySQLPushLock(ctx, conn, lock)
 			if err == nil || name == "no result" && !errors.Is(err, sql.ErrNoRows) {
 				t.Errorf("unexpected unlock result: %v", err)
 			}

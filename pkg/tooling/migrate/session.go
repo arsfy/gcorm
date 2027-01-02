@@ -63,7 +63,8 @@ func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, local
 		if err != nil {
 			return nil, err
 		}
-		if err := mysqllock.Acquire(ctx, conn); err != nil {
+		lockName, err := mysqllock.Acquire(ctx, conn)
+		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("lock MySQL deployment: %w", err)
 		}
@@ -84,7 +85,7 @@ func openMigrationSession(ctx context.Context, db *sql.DB, dialect string, local
 					return fmt.Errorf("rollback MySQL session: %w", err)
 				}
 			}
-			return mysqllock.Release(ctx, conn)
+			return mysqllock.Release(ctx, conn, lockName)
 		}
 		if err := conn.QueryRowContext(ctx, "SELECT @@SESSION.autocommit").Scan(&s.autocommit); err != nil {
 			s.discard = true

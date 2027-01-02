@@ -502,11 +502,12 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 	defer conn.Close()
 
 	if !opts.DisableLock {
-		if err := acquireMySQLPushLock(ctx, conn); err != nil {
-			return nil, err
+		lockName, lockErr := acquireMySQLPushLock(ctx, conn)
+		if lockErr != nil {
+			return nil, lockErr
 		}
 		defer func() {
-			if unlockErr := releaseMySQLPushLock(ctx, conn); unlockErr != nil {
+			if unlockErr := releaseMySQLPushLock(ctx, conn, lockName); unlockErr != nil {
 				err = errors.Join(err, unlockErr)
 			}
 		}()
@@ -1272,15 +1273,16 @@ func lockPushTransaction(ctx context.Context, tx *sql.Tx, provider string) error
 	return nil
 }
 
-func acquireMySQLPushLock(ctx context.Context, conn *sql.Conn) error {
-	if err := mysqllock.Acquire(ctx, conn); err != nil {
-		return fmt.Errorf("acquire db push lock: %w", err)
+func acquireMySQLPushLock(ctx context.Context, conn *sql.Conn) (string, error) {
+	name, err := mysqllock.Acquire(ctx, conn)
+	if err != nil {
+		return "", fmt.Errorf("acquire db push lock: %w", err)
 	}
-	return nil
+	return name, nil
 }
 
-func releaseMySQLPushLock(ctx context.Context, conn *sql.Conn) error {
-	if err := mysqllock.Release(ctx, conn); err != nil {
+func releaseMySQLPushLock(ctx context.Context, conn *sql.Conn, name string) error {
+	if err := mysqllock.Release(ctx, conn, name); err != nil {
 		return fmt.Errorf("release db push lock: %w", err)
 	}
 	return nil
