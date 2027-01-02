@@ -439,7 +439,7 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 	var views []string
 	sqliteTableChange := provider == "sqlite" && sqliteChangesTableShape(cs)
 	if sqliteTableChange {
-		views, err = validSQLiteViews(ctx, tx)
+		views, err = schemautil.ValidSQLiteViews(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
@@ -452,10 +452,8 @@ func pushTransactionalPhase(ctx context.Context, db transactionalRunner, provide
 			return nil, fmt.Errorf("execute SQL %s: %w", statementSummary(stmt), err)
 		}
 	}
-	for _, view := range views {
-		if err := prepareSQLiteView(ctx, tx, view); err != nil {
-			return nil, fmt.Errorf("SQLite schema change would break view %q: %w", view, err)
-		}
+	if err := schemautil.CheckSQLiteViews(ctx, tx, views); err != nil {
+		return nil, err
 	}
 	if provider == "sqlite" {
 		if err := checkSQLiteTriggerActions(ctx, tx, targetSchema); err != nil {

@@ -489,13 +489,10 @@ func sqliteHistoryCommit(stmts []string) int {
 var errSQLiteCommitted = errors.New("SQLite migration committed but session cleanup failed")
 
 func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string, record func(migrationRunner, string) error) error {
-	commit := -1
-	if record != nil {
-		commit = sqliteHistoryCommit(stmts)
-		if commit < 0 {
-			if err := record(conn, "failed"); err != nil {
-				return fmt.Errorf("mark SQLite migration incomplete: %w", err)
-			}
+	commit := sqliteHistoryCommit(stmts)
+	if record != nil && commit < 0 {
+		if err := record(conn, "failed"); err != nil {
+			return fmt.Errorf("mark SQLite migration incomplete: %w", err)
 		}
 	}
 	settings := []sqlitePragma{{name: "foreign_keys"}, {name: "legacy_alter_table"}}
@@ -507,8 +504,12 @@ func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string, reco
 	var err error
 	committed := false
 	if commit >= 0 {
-		err = execMigrationStatements(ctx, conn, stmts[:commit])
-		if err == nil {
+		if stmts[0] == "PRAGMA foreign_keys = OFF" {
+			err = execSQLiteRebuild(ctx, conn, stmts[:commit])
+		} else {
+			err = execMigrationStatements(ctx, conn, stmts[:commit])
+		}
+		if err == nil && record != nil {
 			err = record(conn, "applied")
 		}
 		if err == nil {

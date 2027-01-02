@@ -117,44 +117,6 @@ func sqliteChangesTableShape(cs *migrate.Changeset) bool {
 	return false
 }
 
-func validSQLiteViews(ctx context.Context, tx *sql.Tx) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT name FROM main.sqlite_schema WHERE type = 'view' ORDER BY name")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	var valid []string
-	for _, name := range names {
-		if err := prepareSQLiteView(ctx, tx, name); err == nil {
-			valid = append(valid, name)
-		} else if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-	}
-	return valid, nil
-}
-
-func prepareSQLiteView(ctx context.Context, tx *sql.Tx, name string) error {
-	rows, err := tx.QueryContext(ctx, "SELECT * FROM main."+sqliteQuoteIdent(name)+" LIMIT 0")
-	if err != nil {
-		return err
-	}
-	return rows.Close()
-}
-
 func checkSQLiteTriggerActions(ctx context.Context, tx *sql.Tx, schema *ir.Schema) error {
 	for _, model := range schema.Models {
 		table := "main." + sqliteQuoteIdent(model.TableName())

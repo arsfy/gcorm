@@ -133,3 +133,68 @@ func TestSQLiteForeignKeyDown(t *testing.T) {
 		checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='children'", want)
 	}
 }
+
+func TestSQLiteRebuildRetainsExternalIndexes(t *testing.T) {
+	old := compileSQLiteRebuildSchema(t, "label String?", "old", true)
+	next := compileSQLiteRebuildSchema(t, `label String @default("new")`, "old", true)
+	old.Models[0].Indexes = []*ir.Index{{Name: "remove_me", Fields: []string{"id"}}}
+	db := openSQLiteMigrationDB(t)
+	applySQLiteMigration(t, db, (DDLGenerator{Dialect: "sqlite", Schema: old}).GenerateUp(Diff(nil, old)))
+	const index = `CREATE UNIQUE INDEX "ext;idx" ON parents(lower(label) DESC) WHERE label != 'a;b'`
+	applySQLiteMigration(t, db, index)
+	applySQLiteMigration(t, db, "INSERT INTO parents (label) VALUES ('test'); CREATE VIEW labels AS SELECT label FROM parents")
+	gen := DDLGenerator{Dialect: "sqlite", Schema: next}
+	cs := Diff(old, next)
+	up := gen.GenerateUp(cs)
+	if _, err := db.Exec(up); err == nil || !strings.Contains(err.Error(), "__gco_external_indexes") {
+		t.Fatalf("standalone script did not protect external index: %v", err)
+	}
+	checkSQLiteMigrationString(t, db, "SELECT sql FROM sqlite_schema WHERE name='ext;idx'", index)
+	applySQLiteMigration(t, db, "PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON")
+	if _, err := Deploy(t.Context(), db, "sqlite", singleMigrationDir(t, up)); err != nil {
+		t.Fatal(err)
+	}
+	checkSQLiteMigrationString(t, db, "SELECT sql FROM sqlite_schema WHERE name='ext;idx'", index)
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='remove_me'", "0")
+	checkSQLiteMigrationString(t, db, "SELECT label FROM labels", "test")
+	if _, err := db.Exec("INSERT INTO parents (label) VALUES ('TEST')"); err == nil {
+		t.Fatal("lost external unique index")
+	}
+	if err := applyMigrationSQL(t.Context(), db, "sqlite", gen.GenerateDown(cs)); err != nil {
+		t.Fatal(err)
+	}
+	checkSQLiteMigrationString(t, db, "SELECT sql FROM sqlite_schema WHERE name='ext;idx'", index)
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='remove_me'", "1")
+}
+
+func TestSQLiteRebuildRollsBackBrokenDependencies(t *testing.T) {
+	for _, dep := range []string{"CREATE INDEX external ON parents(label)", "CREATE VIEW external AS SELECT label FROM parents"} {
+		t.Run(dep, func(t *testing.T) {
+			old := compileSQLiteRebuildSchema(t, "label String?", "old", true)
+			next := compileSQLiteRebuildSchema(t, "note String?", "old", true)
+			db := openSQLiteMigrationDB(t)
+			applySQLiteMigration(t, db, (DDLGenerator{Dialect: "sqlite", Schema: old}).GenerateUp(Diff(nil, old)))
+			applySQLiteMigration(t, db, "INSERT INTO parents (label) VALUES ('test'); "+dep)
+			up := (DDLGenerator{Dialect: "sqlite", Schema: next}).GenerateUp(Diff(old, next))
+			if _, err := Deploy(t.Context(), db, "sqlite", singleMigrationDir(t, up)); err == nil || !strings.Contains(err.Error(), "external") {
+				t.Fatalf("expected dependency failure, got %v", err)
+			}
+			checkSQLiteMigrationString(t, db, "SELECT status FROM __gco_migrations", "failed")
+			checkSQLiteMigrationString(t, db, "SELECT label FROM parents", "test")
+			checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='external'", "1")
+			checkSQLiteMigrationString(t, db, "PRAGMA foreign_keys", "1")
+		})
+	}
+}
+
+func TestSQLiteLegacyRebuildRejectsSilentIndexLoss(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	applySQLiteMigration(t, db, "CREATE TABLE t(id INTEGER); CREATE INDEX manual ON t(id)")
+	dir := sqliteRebuildDir(t, `CREATE TABLE "__gco_new_t" (id INTEGER);
+DROP TABLE "t";
+ALTER TABLE "__gco_new_t" RENAME TO "t";`)
+	if _, err := Deploy(t.Context(), db, "sqlite", dir); err == nil || !strings.Contains(err.Error(), "manual") {
+		t.Fatalf("expected index loss warning, got %v", err)
+	}
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='manual'", "1")
+}

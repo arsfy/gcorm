@@ -199,6 +199,7 @@ func (g DDLGenerator) sqliteRebuildTableSQL(table string, cs *Changeset) string 
 		}
 	}
 	var b strings.Builder
+	b.WriteString(sqliteIndexGuard(table, oldModel, newModel))
 	b.WriteString(create)
 	b.WriteString("\n")
 	if len(cols) > 0 {
