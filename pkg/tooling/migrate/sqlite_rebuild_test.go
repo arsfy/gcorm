@@ -198,3 +198,25 @@ ALTER TABLE "__gco_new_t" RENAME TO "t";`)
 	}
 	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='manual'", "1")
 }
+
+func TestSQLiteReplayIndexPrefix(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(t.Context(), "CREATE TEMP TABLE __gco_external_indexes(ddl TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{"create  INDEX i ON t(x)", "CREATE\nUnique\tINDEX i ON t(y)", "CREATE TABLE t(x)", "CREATE INDEX i ON t(x); DROP TABLE t"} {
+		if _, err = conn.ExecContext(t.Context(), "DELETE FROM __gco_external_indexes; INSERT INTO __gco_external_indexes VALUES(?)", stmt); err != nil {
+			t.Fatal(err)
+		}
+		got, err := sqliteExternalIndexes(t.Context(), conn)
+		valid := strings.HasPrefix(stmt, "create") || strings.Contains(stmt, "Unique")
+		if valid && (err != nil || len(got) != 1 || got[0] != stmt) || !valid && err == nil {
+			t.Fatalf("%q: %v %v", stmt, got, err)
+		}
+	}
+}

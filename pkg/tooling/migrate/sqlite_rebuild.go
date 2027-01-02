@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -97,6 +98,8 @@ func execSQLiteRebuild(ctx context.Context, conn *sql.Conn, stmts []string) erro
 	return schemautil.CheckSQLiteViews(ctx, conn, views)
 }
 
+var sqliteIndexPrefix = regexp.MustCompile(`(?i)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+`)
+
 func sqliteExternalIndexes(ctx context.Context, conn *sql.Conn) ([]string, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT ddl FROM temp."__gco_external_indexes"`)
 	if err != nil {
@@ -109,7 +112,7 @@ func sqliteExternalIndexes(ctx context.Context, conn *sql.Conn) ([]string, error
 		if err := rows.Scan(&stmt); err != nil {
 			return nil, err
 		}
-		if !(strings.HasPrefix(stmt, "CREATE INDEX ") || strings.HasPrefix(stmt, "CREATE UNIQUE INDEX ")) ||
+		if !sqliteIndexPrefix.MatchString(stmt) ||
 			len(splitSQLStatements(stmt, "sqlite")) != 1 {
 			return nil, fmt.Errorf("cannot safely replay SQLite index %q", truncateSQL(stmt))
 		}
