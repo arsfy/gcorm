@@ -1455,7 +1455,7 @@ func mapFKRelations(schema *ir.Schema, model *ir.Model, rels []*ir.Relation) map
 	for _, r := range rels {
 		if len(r.Fields) > 0 && len(r.References) > 0 {
 			fk := foreignKey{Relation: normalizedRelation(schema, model, r)}
-			if target := findModel(schema, r.ToModel); target != nil {
+			if target := relationTarget(schema, model, r.ToModel); target != nil {
 				fk.ToSchema = target.Schema
 			}
 			// InnoDB enforces NO ACTION immediately. MariaDB reports the
@@ -1722,13 +1722,27 @@ func normalizedUnique(model *ir.Model, uc *ir.UniqueConstraint) *ir.UniqueConstr
 	return &clone
 }
 
+// A logical model name may intentionally cross namespaces. For physical
+// table references prefer the source namespace, then a unique match.
+func relationTarget(schema *ir.Schema, model *ir.Model, name string) *ir.Model {
+	if schema == nil {
+		return nil
+	}
+	for _, candidate := range schema.Models {
+		if candidate.Name == name {
+			return candidate
+		}
+	}
+	return findTableModel(schema, model.Schema, name)
+}
+
 func normalizedRelation(schema *ir.Schema, model *ir.Model, rel *ir.Relation) *ir.Relation {
 	if rel == nil {
 		return nil
 	}
 	clone := *rel
 	clone.Fields = normalizeFieldNames(model, rel.Fields)
-	targetModel := findModel(schema, rel.ToModel)
+	targetModel := relationTarget(schema, model, rel.ToModel)
 	clone.References = normalizeFieldNames(targetModel, rel.References)
 	if targetModel != nil {
 		clone.ToModel = targetModel.TableName()

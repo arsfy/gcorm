@@ -462,7 +462,7 @@ func (g DDLGenerator) createTableDefinitionSQL(model *ir.Model, schemaName, tabl
 			if len(rel.Fields) == 0 || len(rel.References) == 0 {
 				continue
 			}
-			target := findModel(schema, rel.ToModel)
+			target := relationTarget(schema, model, rel.ToModel)
 			refTable := rel.ToModel
 			if target != nil {
 				refTable = target.TableName()
@@ -1248,7 +1248,7 @@ func topoSortTables(schema *ir.Schema, tables []string) []string {
 				if len(rel.Fields) == 0 || len(rel.References) == 0 {
 					continue
 				}
-				targetModel := findModel(schema, rel.ToModel)
+				targetModel := relationTarget(schema, model, rel.ToModel)
 				if targetModel == nil {
 					continue
 				}

@@ -349,3 +349,22 @@ func TestLockedMigrationRejectsDiscardAll(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRelationPhysicalNameUsesLocalSchema(t *testing.T) {
+	a, b := testModel("PrimaryUser", testField("id", "Int")), testModel("AuxUser", testField("id", "Int"))
+	a.DBName, b.DBName, b.Schema = "users", "users", "aux"
+	b.Fields[0].DBName = "aux_id"
+	child := testModel("Child", testField("owner", "Int"))
+	child.Schema = "aux"
+	rel := testRelation("Child", "users", []string{"owner"}, []string{"id"})
+	child.Relations = []*ir.Relation{rel}
+	s := testSchema(a, b, child)
+	for _, tc := range []struct{ target, ns, col string }{{"users", "aux", "aux_id"}, {"PrimaryUser", "", "id"}} {
+		rel.ToModel = tc.target
+		for _, fk := range mapFKRelations(s, child, child.Relations) {
+			if fk.ToSchema != tc.ns || fk.References[0] != tc.col {
+				t.Fatalf("wrong target: %+v %v", fk, fk.References)
+			}
+		}
+	}
+}
