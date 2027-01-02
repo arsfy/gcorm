@@ -1,8 +1,10 @@
 package schemautil
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -91,28 +93,101 @@ func ValidateImplicitPostgresNames(schema *ir.Schema) error {
 	if schema == nil || schema.Datasource != nil && schema.Datasource.Provider != "" {
 		return nil
 	}
-	for _, m := range schema.Models {
-		check := func(kind, name string) error {
-			if len(name) > sqlname.MaxIdentifierBytes {
-				return fmt.Errorf("%s %s name %q exceeds the PostgreSQL limit of %d bytes", m.Name, kind, name, sqlname.MaxIdentifierBytes)
-			}
-			return nil
+	// PostgreSQL clips identifiers at a UTF-8 boundary. Keep separate name
+	// spaces for relations, types, overloaded routines and table-local objects.
+	type key struct{ scope, namespace, owner, name string }
+	seen := make(map[key]string)
+	var errs []error
+	check := func(kind, scope, ns, owner, name string) {
+		if name == "" {
+			return
 		}
-		for _, t := range m.Triggers {
-			if err := check("trigger", t.Name); err != nil {
-				return err
-			}
+		if len(name) > sqlname.MaxIdentifierBytes {
+			errs = append(errs, fmt.Errorf("%s name %q exceeds the PostgreSQL limit of %d bytes", kind, name, sqlname.MaxIdentifierBytes))
 		}
-		for _, idx := range m.Indexes {
-			if err := check("index", idx.Name); err != nil {
-				return err
-			}
+		k := key{scope, ns, owner, sqlname.ClipUTF8(name, sqlname.MaxIdentifierBytes)}
+		if prev, ok := seen[k]; ok {
+			errs = append(errs, fmt.Errorf("PostgreSQL %s %q and %q collide as %q", kind, prev, name, k.name))
 		}
-		for _, key := range m.UniqueConstraints {
-			if err := check("unique constraint", key.Name); err != nil {
-				return err
-			}
+		seen[k] = name
+	}
+	schemas := make(map[string]bool)
+	namespace := func(name string) string {
+		name = cmp.Or(name, PostgresNamespace(schema))
+		if !schemas[name] {
+			check("schema", "schema", "", "", name)
+			schemas[name] = true
+		}
+		return name
+	}
+	ns := namespace("")
+	if ds := schema.Datasource; ds != nil {
+		namespace(ds.Schema)
+		for _, n := range ds.Schemas {
+			namespace(n)
 		}
 	}
-	return nil
+	for _, e := range schema.Enums {
+		name := cmp.Or(e.DBName, e.Name)
+		check("enum", "type", ns, "", name)
+		for _, v := range e.Values {
+			check("enum label", "label", ns, name, cmp.Or(v.DBName, v.Name))
+		}
+	}
+	for _, f := range schema.Functions {
+		ns, name := namespace(f.Schema), cmp.Or(f.DBName, f.Name)
+		check("function", "function", ns, f.InputTypes(), name)
+		for _, param := range f.Parameters {
+			check("parameter", "parameter", ns, name+"("+f.InputTypes()+")", param.Name)
+		}
+	}
+	for _, m := range schema.Models {
+		ns, table := namespace(m.Schema), m.TableName()
+		check("table", "relation", ns, "", table)
+		check("table row type", "type", ns, "", table)
+		columns := make(map[string]string)
+		for _, f := range m.ScalarFields() {
+			col := cmp.Or(f.DBName, sqlname.SnakeCase(f.Name))
+			check("column", "column", ns, table, col)
+			columns[f.Name] = col
+		}
+		physical := func(fields []string) []string {
+			out := make([]string, len(fields))
+			for i, name := range fields {
+				out[i] = cmp.Or(columns[name], name)
+			}
+			return out
+		}
+		for _, t := range m.Triggers {
+			check("trigger", "trigger", ns, table, t.Name)
+		}
+		for _, idx := range m.Indexes {
+			name := cmp.Or(idx.Name, sqlname.Index("postgresql", table, physical(idx.Fields), idx.IsUnique))
+			check("index", "relation", ns, "", name)
+		}
+		for _, name := range m.UnmanagedIndexes {
+			check("external index", "relation", ns, "", name)
+		}
+		key := func(kind, name string) {
+			check(kind, "constraint", ns, table, name)
+			check(kind+" index", "relation", ns, "", name)
+		}
+		if m.PrimaryKey != nil || m.PrimaryKeyName != "" {
+			key("primary key", cmp.Or(m.PrimaryKeyName, sqlname.PrimaryKey(table)))
+		}
+		for _, u := range m.UniqueConstraints {
+			key("unique constraint", cmp.Or(u.Name, sqlname.Index("postgresql", table, physical(u.Fields), true)))
+		}
+		for _, c := range m.Checks {
+			check("check constraint", "constraint", ns, table, c.Name)
+		}
+		for _, r := range m.Relations {
+			name := r.ConstraintName
+			if name == "" && len(r.Fields) > 0 {
+				name = sqlname.LimitIdentifier("fk_" + table + "_" + strings.Join(physical(r.Fields), "_"))
+			}
+			check("foreign key", "constraint", ns, table, name)
+		}
+	}
+	return errors.Join(errs...)
 }
