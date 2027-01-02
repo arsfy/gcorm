@@ -98,6 +98,52 @@ func postgresScript(src string) ([]string, int, error) {
 	return statements, commit, nil
 }
 
+// PostgreSQL requires concurrent index operations and VACUUM to run
+// outside a transaction. An added enum value also needs a commit before use.
+func postgresStandalone(s string) bool {
+	if sqlKeywordAt(s, 0, "VACUUM") {
+		return true
+	}
+	if !sqlKeywordAt(s, 0, "CREATE") && !sqlKeywordAt(s, 0, "DROP") &&
+		!sqlKeywordAt(s, 0, "REINDEX") && !sqlKeywordAt(s, 0, "ALTER") {
+		return false
+	}
+	var words [9]string
+	n, depth := 0, 0
+	// postgresScript already validated the lexical boundaries.
+	_ = pgsql.Scan(s, func(t pgsql.Token) error {
+		if t.Comment || n == len(words) {
+			return nil
+		}
+		if t.Text == "(" {
+			depth++
+		} else if t.Text == ")" {
+			depth--
+		} else if depth == 0 {
+			words[n] = strings.ToUpper(t.Text)
+			n++
+		}
+		return nil
+	})
+	switch words[0] {
+	case "CREATE", "DROP":
+		i := 1
+		if words[i] == "UNIQUE" {
+			i++
+		}
+		return words[i] == "INDEX" && words[i+1] == "CONCURRENTLY"
+	case "REINDEX":
+		return words[2] == "CONCURRENTLY" || words[1] == "DATABASE" || words[1] == "SYSTEM" || words[1] == "SCHEMA"
+	case "ALTER":
+		i := 3
+		if words[i] == "." {
+			i += 2
+		}
+		return words[1] == "TYPE" && words[i] == "ADD" && words[i+1] == "VALUE"
+	}
+	return false
+}
+
 func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mark func(migrationRunner, string) error) error {
 	statements, commit, err := postgresScript(script)
 	if err != nil {
@@ -162,7 +208,34 @@ func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mar
 			return err
 		}
 	}
-	err = phase(statements[commit:], "applied")
+	// Keep adjacent transactional statements atomic. Before any separate
+	// commit, persist a retry barrier while still holding the session lock.
+	start := commit
+	for i := commit; i < len(statements); i++ {
+		if !postgresStandalone(statements[i]) {
+			continue
+		}
+		if start < i {
+			if err := phase(statements[start:i], "failed"); err != nil {
+				return err
+			}
+		} else if i == 0 && mark != nil {
+			if err := mark(conn, "failed"); err != nil {
+				return err
+			}
+		}
+		if err := exec(conn, statements[i:i+1]); err != nil {
+			return err
+		}
+		start = i + 1
+	}
+	if start > 0 && start == len(statements) {
+		if mark != nil {
+			return mark(conn, "applied")
+		}
+		return nil
+	}
+	err = phase(statements[start:], "applied")
 	if err != nil && commit > 0 {
 		return fmt.Errorf("%w; enum changes were already committed", err)
 	}

@@ -329,3 +329,16 @@ func TestPostgresScriptEnumMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestPostgresStandalone(t *testing.T) {
+	for _, q := range []string{"VACUUM t", "REINDEX (VERBOSE) INDEX CONCURRENTLY i", "DROP INDEX /*note*/ CONCURRENTLY i", "ALTER TYPE public.t ADD VALUE 'x'"} {
+		if !postgresStandalone(q) {
+			t.Error(q)
+		}
+	}
+	for _, q := range []string{"CREATE INDEX i ON t(a)", "CREATE FUNCTION f() RETURNS void AS $$ VACUUM $$ LANGUAGE SQL", "ALTER TYPE t RENAME VALUE 'a' TO 'b'", "SELECT 'VACUUM'"} {
+		if postgresStandalone(q) {
+			t.Error(q)
+		}
+	}
+}

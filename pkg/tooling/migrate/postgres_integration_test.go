@@ -646,3 +646,30 @@ func TestPostgresMigrationRollbackAfterCancellation(t *testing.T) {
 		t.Fatalf("rollback = %t, err=%v", rolledBack, err)
 	}
 }
+
+func TestPostgresMigrationStandaloneDDL(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	dir := singleMigrationDir(t, `CREATE TYPE tier AS ENUM ('a');
+CREATE TABLE items (id integer, level tier);
+ALTER TYPE tier ADD VALUE 'b';
+INSERT INTO items VALUES (1, 'b');
+CREATE UNIQUE /* x */ INDEX CONCURRENTLY by_id ON items(id);
+REINDEX INDEX CONCURRENTLY by_id;
+DROP INDEX CONCURRENTLY by_id;
+VACUUM items;`)
+	if _, err := Deploy(t.Context(), p.db, "postgresql", dir); err != nil {
+		t.Fatal(err)
+	}
+	p.check("applied", "SELECT status FROM __gco_migrations")
+	p.check("b", "SELECT level::text FROM items")
+}
+
+func TestPostgresMigrationStandaloneFailure(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	dir := singleMigrationDir(t, "CREATE TABLE t (x int); VACUUM t; INSERT INTO t VALUES (1); SELECT 1/0;")
+	if _, err := Deploy(t.Context(), p.db, "postgresql", dir); err == nil {
+		t.Fatal("expected failure")
+	}
+	p.check("failed", "SELECT status FROM __gco_migrations")
+	p.check("0", "SELECT count(*)::text FROM t")
+}
