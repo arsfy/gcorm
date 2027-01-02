@@ -3082,3 +3082,17 @@ func TestMySQLTextDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestMySQLTemporalDefaultCase(t *testing.T) {
+	for _, typ := range []string{"DATETIME", "TimeStamp", "datetime", "timestamp", "VarChar"} {
+		scalar := mysqlScalarType(typ, typ)
+		got := mysqlDefaultValue(sql.NullString{String: "CuRrEnT_TiMeStAmP(3)", Valid: true}, "", scalar)
+		if typ == "VarChar" {
+			if got == nil || !got.IsString || got.Value != "CuRrEnT_TiMeStAmP(3)" {
+				t.Errorf("%s: %#v", typ, got)
+			}
+		} else if got == nil || !got.IsFunction || got.FuncName != "now" {
+			t.Errorf("%s: %#v", typ, got)
+		}
+	}
+}
