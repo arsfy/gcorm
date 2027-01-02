@@ -2509,6 +2509,7 @@ func appendGroupFields(qb *strings.Builder, c *Client, fields []string, quote fu
 	if len(fields) == 0 {
 		return "", fmt.Errorf("GroupBy requires at least one field")
 	}
+	qb.Grow(32)
 	qb.WriteString("SELECT ")
 	start := qb.Len()
 	for i, field := range fields {

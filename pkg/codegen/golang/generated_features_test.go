@@ -1097,6 +1097,25 @@ func roundTripList[T any](t *testing.T, dialect string, in []T) []T {
 	return out
 }
 
+func TestGroupProjectionBuffer(t *testing.T) {
+	quote := func(_ *Client, field string) (string, error) { return field, nil }
+	var empty strings.Builder
+	if _, err := appendGroupFields(&empty, nil, nil, quote); err == nil || empty.Cap() != 0 {
+		t.Fatal("empty group fields must fail before allocating SQL")
+	}
+	fields := []string{"email", "score"}
+	allocs := testing.AllocsPerRun(100, func() {
+		var b strings.Builder
+		projection, err := appendGroupFields(&b, nil, fields, quote)
+		if err != nil || projection != "email, score" || b.String() != "SELECT email, score, COUNT(*)" {
+			t.Fatal(projection, b.String(), err)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("short group projection allocated %.0f times, want one buffer", allocs)
+	}
+}
+
 func TestPGArrayQuotedCommasDoNotInflateCapacity(t *testing.T) {
 	// Test both the specialized string decoder and the named-type fallback.
 	type label string
