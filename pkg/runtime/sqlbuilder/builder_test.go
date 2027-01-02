@@ -692,3 +692,25 @@ func TestPostgresLargePlaceholderIndices(t *testing.T) {
 		t.Fatalf("query missing suffix %q: %s", want, q)
 	}
 }
+
+func TestMySQLOnConflictDoNothing(t *testing.T) {
+	for _, tc := range []struct {
+		target []string
+		want   string
+	}{{nil, "id"}, {[]string{"email", "id"}, "email"}} {
+		b := New("mysql").Insert("users").Columns("id", "email").Values(1, "a").OnConflictDoNothing(tc.target...)
+		q, args := b.Build()
+		if b.Err() != nil || q != "INSERT INTO users (id, email) VALUES (?, ?) ON DUPLICATE KEY UPDATE "+tc.want+" = "+tc.want || !reflect.DeepEqual(args, []any{1, "a"}) {
+			t.Fatal(q, args, b.Err())
+		}
+	}
+	if New("mysql").Insert("users").Values(1).OnConflictDoNothing().Err() == nil {
+		t.Fatal("unknown assignment column accepted")
+	}
+	for _, dialect := range []string{"sqlite", "postgresql"} {
+		q, _ := New(dialect).Insert("users").Columns("id").Values(1).OnConflictDoNothing("id").Build()
+		if !strings.HasSuffix(q, " ON CONFLICT (id) DO NOTHING") {
+			t.Fatal(q)
+		}
+	}
+}

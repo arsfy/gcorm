@@ -34,13 +34,14 @@ type Builder struct {
 	hasLimit   bool
 	hasOffset  bool
 	returning  string
+	insertCol  string
 	inSet      bool
 	inGroup    bool
 	err        error
 }
 
-// Err reports the first placeholder/argument mismatch recorded while
-// building, e.g. Where("a = ? AND b = ?", 1). Placeholder numbering always
+// Err reports the first build error, including placeholder mismatches
+// such as Where("a = ? AND b = ?", 1). Placeholder numbering always
 // stays aligned with the collected args, so later clauses are numbered
 // correctly even after a mismatch; callers must still check Err before
 // executing the statement.
@@ -367,6 +368,7 @@ func (b *Builder) Offset(n int) *Builder {
 
 // Insert starts an INSERT INTO statement.
 func (b *Builder) Insert(table string) *Builder {
+	b.insertCol = ""
 	b.inSet = false
 	b.writeSep()
 	b.writeString("INSERT INTO ")
@@ -376,6 +378,9 @@ func (b *Builder) Insert(table string) *Builder {
 
 // Columns adds a parenthesized column list.
 func (b *Builder) Columns(cols ...string) *Builder {
+	if b.dialect == "mysql" && len(cols) != 0 {
+		b.insertCol = cols[0]
+	}
 	b.inSet = false
 	b.writeSep()
 	b.writeByte('(')
@@ -441,10 +446,29 @@ func (b *Builder) Delete(table string) *Builder {
 	return b
 }
 
-// OnConflictDoNothing adds a dialect-appropriate upsert do-nothing clause
-// (PostgreSQL/SQLite: ON CONFLICT (...) DO NOTHING; MySQL: no-op if using INSERT IGNORE).
+// OnConflictDoNothing skips conflicting inserts. MySQL handles any unique
+// key via a self-assignment, which can fire UPDATE triggers. Supply at least
+// one column here or in Columns so the builder can choose a writable column.
 func (b *Builder) OnConflictDoNothing(columns ...string) *Builder {
 	b.inSet = false
+	if b.dialect == "mysql" {
+		col := b.insertCol
+		if len(columns) != 0 {
+			col = columns[0]
+		}
+		if strings.TrimSpace(col) == "" {
+			if b.err == nil {
+				b.err = errors.New("MySQL OnConflictDoNothing requires an insert or conflict column")
+			}
+			return b
+		}
+		b.writeSep()
+		b.writeString("ON DUPLICATE KEY UPDATE ")
+		b.writeString(col)
+		b.writeString(" = ")
+		b.writeString(col)
+		return b
+	}
 	b.writeSep()
 	b.writeString("ON CONFLICT")
 	if len(columns) > 0 {
