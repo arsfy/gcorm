@@ -71,6 +71,9 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 	w.str(observerHelpers)
 	if p.targets != nil {
 		w.str(relationRuntime(metas))
+		if !p.Upsert {
+			w.str(mysqlErrorNumberHelper)
+		}
 	}
 	if p.Bulk || p.targets != nil {
 		w.str(bindLimitHelper)

@@ -162,7 +162,7 @@ const mysqlCheckZero = `			if zeroAuto {
 `
 const mysqlUpsertEnd = `			if result, err = exec.ExecContext(ctx, observe(insert), createArgs...); err != nil {
 				if c.tx == nil && !retry {
-					switch mysqlInsertConflict(err) {
+					switch mysqlErrorNumber(err) {
 					case 1062:
 						conflict = err
 						fallthrough
@@ -197,12 +197,14 @@ const mysqlUpsertEnd = `			if result, err = exec.ExecContext(ctx, observe(insert
 	}
 	return !skipped && err == nil, err
 }
+` + mysqlErrorNumberHelper
 
-func mysqlInsertConflict(err error) uint64 {
+const mysqlErrorNumberHelper = `
+func mysqlErrorNumber(err error) uint64 {
 	for ; err != nil; err = errors.Unwrap(err) {
 		if group, ok := err.(interface{ Unwrap() []error }); ok {
 			for _, e := range group.Unwrap() {
-				if n := mysqlInsertConflict(e); n != 0 {
+				if n := mysqlErrorNumber(e); n != 0 {
 					return n
 				}
 			}

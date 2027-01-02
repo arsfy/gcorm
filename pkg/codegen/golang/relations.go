@@ -80,6 +80,8 @@ func includeOptions(enabled bool) string {
 // batch. OFFSET 0 keeps it separate from the ordinal join. The empty typed
 // array also supports clients that send quoted literals via the simple protocol.
 // MySQL and MariaDB share SELECT ... UNION ALL syntax for tuple keys.
+// After error 1267 keep only ordinals in the UNION and compare parameters
+// directly against columns so each column's collation governs equality.
 // SQLite VALUES avoids compound-SELECT depth limits for tuples. LIMIT 0 anchors
 // parameter types to the actual foreign key column (including UUID).
 // Integer keys use IN. For other keys the database matches tuples to ordinal
@@ -99,17 +101,25 @@ func addRelations[I ~struct{ Relation string }](dst []relationRequest, src []I) 
 	return dst
 }
 
-func (r relationRequest) repeated(prev []relationRequest) (bool, error) {
-	for _, v := range prev {
-		if v.name == r.name {
-			if !slices.Equal(v.columns, r.columns) || !reflect.DeepEqual(v.plan, r.plan) {
-				return false, fmt.Errorf("conflicting requests for relation %q", r.name)
+func eachRelation(includes []relationRequest, fetch func(relationRequest) error) error {
+next:
+	for i, r := range includes {
+		for _, v := range includes[:i] {
+			if v.name == r.name {
+				if !slices.Equal(v.columns, r.columns) || !reflect.DeepEqual(v.plan, r.plan) {
+					return fmt.Errorf("conflicting requests for relation %q", r.name)
+				}
+				continue next
 			}
-			return true, nil
+		}
+		if err := fetch(r); err != nil {
+			return err
 		}
 	}
-	return false, nil
+	return nil
 }
+
+func appendStringKey(dst []any, k string) []any { return append(dst, k) }
 
 type relationQuery[T any] struct {
 	c                          *Client
@@ -144,7 +154,7 @@ func (q *relationQuery[T]) project(all, requested, required []string) error {
 	return nil
 }
 
-func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys []K, parts func([]any, K) []any, count bool, packed []byte) (string, []any) {
+func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys []K, parts func([]any, K) []any, count bool, packed []byte, mysqlDirect bool) (string, []any) {
 	c := q.c
 	capacity := len(keys) * len(fields)
 	pg, ok := any(keys).([]string)
@@ -209,10 +219,13 @@ func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys
 			from.WriteString(", ARRAY(SELECT " + c.quoteIdentifier(fields[0]) + " FROM " + q.table + " LIMIT 0))) WITH ORDINALITY AS u(k,n)) g ON ")
 		} else if c.dialect == "mysql" {
 			from.WriteString(" r JOIN (SELECT 0 AS __gco_ord")
-			for j := range fields {
-				from.WriteString(", ? AS __gco_k" + strconv.Itoa(j))
+			params := ""
+			if !mysqlDirect {
+				for j := range fields {
+					from.WriteString(", ? AS __gco_k" + strconv.Itoa(j))
+				}
+				params = strings.Repeat(", ?", len(fields))
 			}
-			params := strings.Repeat(", ?", len(fields))
 			for i, k := range keys {
 				if i > 0 {
 					from.WriteString(" UNION ALL SELECT " + strconv.Itoa(i) + params)
@@ -262,11 +275,24 @@ func relationSQL[T any, K comparable](q *relationQuery[T], fields []string, keys
 				from.WriteString(") AS g" + names.String() + " ON ")
 			}
 		}
-		for j, f := range fields {
-			if j > 0 {
-				from.WriteString(" AND ")
+		if mysqlDirect {
+			var match string
+			for _, f := range fields {
+				match += " AND r." + c.quoteIdentifier(f) + " = ?"
 			}
-			from.WriteString("r." + c.quoteIdentifier(f) + " = g.__gco_k" + strconv.Itoa(j))
+			for i := range keys {
+				if i > 0 {
+					from.WriteString(" OR ")
+				}
+				from.WriteString("(g.__gco_ord = " + strconv.Itoa(i) + match + ")")
+			}
+		} else {
+			for j, f := range fields {
+				if j > 0 {
+					from.WriteString(" AND ")
+				}
+				from.WriteString("r." + c.quoteIdentifier(f) + " = g.__gco_k" + strconv.Itoa(j))
+			}
 		}
 	}
 	if count {
@@ -324,7 +350,10 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 		return nil
 	}
 	size := (q.c.maxBindParams() - len(q.args)) / len(fields)
-	if parts != nil {
+	mysqlJoin := parts != nil && q.c.dialect == "mysql"
+	if mysqlJoin {
+		size = min(size, 256)
+	} else if parts != nil {
 		size = min(size, 4096)
 	}
 	if size < 1 {
@@ -354,8 +383,9 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 	if parts != nil {
 		dest = append(dest, &ordinal)
 	}
+	mysqlDirect := false
 	pack := q.c.dialect == "sqlite"
-	for start := 0; start < len(keys); start += size {
+	for start := 0; start < len(keys); {
 		batch := keys[start:min(start+size, len(keys))]
 		var packed []byte
 		if pack {
@@ -365,15 +395,18 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 				packed, _ = json.Marshal(batch)
 			}
 		}
-		s, args := relationSQL(q, fields, batch, parts, counts != nil, packed)
+		s, args := relationSQL(q, fields, batch, parts, counts != nil, packed, mysqlDirect)
 		rows, err := q.c.executor.QueryContext(ctx, s, args...)
-		if err != nil && packed != nil && strings.Contains(err.Error(), "no such table: json_each") {
-			pack = false
-			s, args = relationSQL(q, fields, batch, parts, counts != nil, nil)
-			rows, err = q.c.executor.QueryContext(ctx, s, args...)
-		}
 		if err != nil {
-			return q.c.dbError(err)
+			switch {
+			case packed != nil && strings.Contains(err.Error(), "no such table: json_each"):
+				pack = false
+			case mysqlJoin && !mysqlDirect && mysqlErrorNumber(err) == 1267:
+				mysqlDirect = true
+			default:
+				return q.c.dbError(err)
+			}
+			continue
 		}
 		for rows.Next() {
 			if counts != nil {
@@ -437,6 +470,7 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 		if err := finishRows(rows); err != nil {
 			return q.c.dbError(err)
 		}
+		start += len(batch)
 	}
 	if counts != nil {
 		for i := range parents {
@@ -518,25 +552,17 @@ func emitRelationSource(w *codeWriter, mm *modelMeta, inc []includeSpec) {
 func emitIncludes(w *codeWriter, mm *modelMeta, incs []includeSpec) {
 	n := mm.model.Name
 	w.line("\nfunc (a " + n + "Actions) loadIncludes(ctx context.Context, results []model." + n + ", includes []relationRequest) error {")
-	w.line("	for i, inc := range includes {")
-	w.line("		if skip, err := inc.repeated(includes[:i]); err != nil {")
-	w.line("			return err")
-	w.line("		} else if skip {")
-	w.line("			continue")
-	w.line("		}")
+	w.line("	return eachRelation(includes, func(inc relationRequest) error {")
 	w.line("		switch inc.name {")
 	for _, v := range incs {
 		w.line("		case " + strconv.Quote(v.RelationName) + ":")
 		w.line("			child, _ := inc.plan.(" + v.RemoteModel + "QueryBuilder)")
-		w.line("			if err := a.fetch" + v.GoField + "(ctx, results, child, inc.columns, nil); err != nil {")
-		w.line("				return err")
-		w.line("			}")
+		w.line("			return a.fetch" + v.GoField + "(ctx, results, child, inc.columns, nil)")
 	}
 	w.line("		default:")
 	w.line("			return fmt.Errorf(\"unsupported include relation %q on " + n + "\", inc.name)")
 	w.line("		}")
-	w.line("	}")
-	w.line("	return nil")
+	w.line("	})")
 	w.line("}")
 	for _, v := range incs {
 		emitRelation(w, n, v)
@@ -554,8 +580,7 @@ func emitRelation(w *codeWriter, n string, v includeSpec) {
 	w.line("\n// Count" + f + " counts matches in input order, including zeros.")
 	w.line("func (a " + n + "Actions) Count" + f + "(ctx context.Context, rows []model." + n + ", where ...query." + t + "WhereClause) ([]int64, error) {")
 	w.line("	counts := make([]int64, len(rows))")
-	w.line("	err := a.fetch" + f + "(ctx, rows, a.client." + t + ".Query().Where(where...), nil, counts)")
-	w.line("	return counts, err")
+	w.line("	return counts, a.fetch" + f + "(ctx, rows, a.client." + t + ".Query().Where(where...), nil, counts)")
 	w.line("}")
 	w.line("\nfunc (a " + n + "Actions) fetch" + f + "(ctx context.Context, rows []model." + n + ", child " + t + "QueryBuilder, columns []string, counts []int64) error {")
 	var fields, expr, nilChecks []string
@@ -583,19 +608,22 @@ func emitRelation(w *codeWriter, n string, v includeSpec) {
 	if text && v.RemoteIndexed {
 		w.line("	q.indexed = true")
 	}
-	w.line("	key := func(p *model." + n + ") (" + typ + ", bool) {")
-	if len(nilChecks) > 0 {
+	key := expr[0]
+	if !direct && !text {
+		key = typ + "{" + strings.Join(expr, ", ") + "}"
+	}
+	w.str("	key := func(p *model." + n + ") (" + typ + ", bool)")
+	if len(nilChecks) == 0 {
+		w.shortBlock("return "+key+", true", "\t", "")
+	} else {
+		w.line(" {")
 		w.line("		if " + strings.Join(nilChecks, " || ") + " {")
 		w.line("			var zero " + typ)
 		w.line("			return zero, false")
 		w.line("		}")
+		w.line("		return " + key + ", true")
+		w.line("	}")
 	}
-	if direct || text {
-		w.line("		return " + expr[0] + ", true")
-	} else {
-		w.line("		return " + typ + "{" + strings.Join(expr, ", ") + "}, true")
-	}
-	w.line("	}")
 	w.line("	return loadRelation(ctx, rows, q, fields, key,")
 	if direct {
 		rhs := "r." + v.RemoteGoField
@@ -606,7 +634,7 @@ func emitRelation(w *codeWriter, n string, v includeSpec) {
 		w.line("			return " + rhs)
 		w.line("		},")
 	} else if text {
-		w.line("		func(dst []any, k string) []any { return append(dst, k) }, nil,")
+		w.line("		appendStringKey, nil,")
 	} else {
 		w.line("		func(dst []any, k " + typ + ") []any { return append(dst, k[:]...) }, nil,")
 	}
@@ -614,8 +642,7 @@ func emitRelation(w *codeWriter, n string, v includeSpec) {
 	if v.IsList {
 		rhs = "append(p." + f + ", r)"
 	}
-	w.line("		func(p *model." + n + ", r *model." + t + ") {")
-	w.line("			p." + f + " = " + rhs)
-	w.line("		}, counts)")
+	w.str("		func(p *model." + n + ", r *model." + t + ")")
+	w.shortBlock("p."+f+" = "+rhs, "\t\t", ", counts)")
 	w.line("}")
 }

@@ -52,20 +52,28 @@ func (w *codeWriter) line(s string) {
 
 // shortBody keeps small generated forwarding methods on one gofmt-stable line.
 func (w *codeWriter) shortBody(body string) {
+	w.shortBlock(body, "", "")
+}
+
+// shortBlock also handles nested callbacks followed by more arguments.
+func (w *codeWriter) shortBlock(body, indent, suffix string) {
 	start := len(w.buf)
 	for start > 0 && w.buf[start-1] != '\n' {
 		start--
 	}
-	if len(w.buf)-start+len(body)+5 <= 98 {
+	if len(w.buf)-start+len(body)+len(suffix)+5 <= 98 {
 		w.str(" { ")
 		w.str(body)
-		w.line(" }")
-		return
+		w.str(" }")
+	} else {
+		w.line(" {")
+		w.str(indent)
+		w.str("\t")
+		w.line(body)
+		w.str(indent)
+		w.byte('}')
 	}
-	w.line(" {")
-	w.str("\t")
-	w.line(body)
-	w.line("}")
+	w.line(suffix)
 }
 
 func (w *codeWriter) quoted(s string) {
@@ -3452,7 +3460,7 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 		if p.scanLists() || p.targets != nil {
 			w.line("\t\"encoding/json\"")
 		}
-		if !p.split || p.Upsert || p.GroupBy {
+		if !p.split || p.Upsert || p.GroupBy || p.targets != nil {
 			w.line("\t\"errors\"")
 		}
 	}

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"example.com/gentest/gen/model"
 	"example.com/gentest/gen/query"
 )
@@ -142,6 +144,9 @@ func checkRelations(t *testing.T, db *sql.DB, dialect string) {
 		check(3)
 	}
 	checkComposite(t, db, c, dialect)
+	if dialect == "mysql" {
+		checkMySQLRelationBatches(t, db)
+	}
 	// Leave one parameter for the filter and force a second IN batch.
 	many := make([]model.Author, c.maxBindParams())
 	for i := range many {
@@ -164,14 +169,9 @@ func checkComposite(t *testing.T, db *sql.DB, c *Client, dialect string) {
 	case "sqlite":
 		typ += " COLLATE NOCASE"
 	case "mysql":
-		var version string
-		if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+		typ += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+		if _, err := db.ExecContext(ctx, "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci"); err != nil {
 			t.Fatal(err)
-		}
-		if strings.Contains(version, "MariaDB") {
-			typ += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-		} else {
-			typ += " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"
 		}
 	}
 	for _, s := range []string{
@@ -205,6 +205,57 @@ func checkComposite(t *testing.T, db *sql.DB, c *Client, dialect string) {
 	rows, err := b.WithEntries(c.Entry.Query().Where(query.Entry.Id.Gt(1)).OrderBy(query.Entry.Id.Desc()).Take(1), query.EntryIdColumn).Do(ctx)
 	if err != nil || len(rows) != 3 || len(rows[0].Entries) != 1 || rows[0].Entries[0].Id != 2 || rows[0].Entries[0].Label != "" || rows[0].Entries[0].Tenant != 1 || len(rows[1].Entries) != 1 || rows[1].Entries[0].Id != 3 {
 		t.Fatalf("projected composite: %v, %v", rows, err)
+	}
+}
+
+// Simulate a server rejecting comparisons between two implicit collations.
+// The retry still runs against real tables with a different connection collation.
+type mixedCollationLog struct {
+	*readLog
+	fail bool
+}
+
+func (l *mixedCollationLog) QueryContext(ctx context.Context, s string, args ...any) (*sql.Rows, error) {
+	if l.fail {
+		l.fail = false
+		return nil, fmt.Errorf("query: %w", &mysql.MySQLError{Number: 1267})
+	}
+	return l.readLog.QueryContext(ctx, s, args...)
+}
+
+func checkMySQLRelationBatches(t *testing.T, db *sql.DB) {
+	t.Helper()
+	buckets := make([]model.Bucket, 257)
+	for i := range buckets {
+		buckets[i].Tenant, buckets[i].Code = i+3, "None"
+	}
+	buckets[0].Tenant, buckets[0].Code = 1, "ALPHA"
+	buckets[256].Tenant, buckets[256].Code = 2, "alpha"
+	for _, retry := range []bool{false, true} {
+		c := New(db, WithDialect("mysql"))
+		log := &mixedCollationLog{readLog: &readLog{querier: c.executor}, fail: retry}
+		c.executor = log
+		counts, err := c.Bucket.CountEntries(t.Context(), buckets, query.Entry.Id.Gt(0))
+		if err != nil || len(counts) != len(buckets) || counts[0] != 2 || counts[255] != 0 || counts[256] != 1 {
+			t.Fatalf("retry=%v counts=%v err=%v", retry, counts, err)
+		}
+		if log.fail || len(log.args) != 2 || len(log.args[0]) != 2*256+1 || len(log.args[1]) != 2+1 {
+			t.Fatalf("retry=%v: got %d batches, want 256+1 keys with one filter", retry, len(log.args))
+		}
+		if retry && strings.Contains(log.queries[1], ", ? AS ") {
+			t.Fatal("repeated the failing join on the second batch")
+		}
+	}
+
+	// A binary column must still distinguish the two spellings of Alpha.
+	if _, err := db.ExecContext(t.Context(), "ALTER TABLE include_entries MODIFY code VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"); err != nil {
+		t.Fatal(err)
+	}
+	c := New(db, WithDialect("mysql"))
+	buckets[1].Tenant, buckets[1].Code = 1, "Alpha"
+	counts, err := c.Bucket.CountEntries(t.Context(), buckets[:2])
+	if err != nil || !slices.Equal(counts, []int64{0, 1}) {
+		t.Fatalf("binary key counts=%v err=%v", counts, err)
 	}
 }
 
