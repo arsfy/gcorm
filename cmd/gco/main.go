@@ -59,13 +59,13 @@ func main() {
 	case "help", "--help", "-h":
 		printUsage()
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", redactCredentials(os.Args[1]))
 		printUsage()
 		os.Exit(1)
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "error: %s\n", redactCredentials(err.Error()))
 		os.Exit(1)
 	}
 }
@@ -169,6 +169,7 @@ func runValidate(args []string) error {
 			if strings.HasPrefix(name, "-") {
 				return fmt.Errorf("unknown flag: %s", name)
 			}
+			return fmt.Errorf("validate does not accept positional arguments, use --schema <path>")
 		}
 	}
 

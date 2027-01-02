@@ -75,6 +75,13 @@ model User {
 func TestSmokeCLI(t *testing.T) {
 	bin := buildGCO(t)
 
+	t.Run("redact credentials in command errors", func(t *testing.T) {
+		res := runGCO(t, bin, t.TempDir(), "validate", "--schema", "postgresql://user:secret@localhost/db")
+		if res.exitCode != 1 || strings.Contains(res.stderr, "secret") || !strings.Contains(res.stderr, "[redacted]") {
+			t.Fatalf("exit=%d stderr=%q", res.exitCode, res.stderr)
+		}
+	})
+
 	simpleSchema, err := os.ReadFile(filepath.Join("..", "..", "testdata", "simple.gcorm"))
 	if err != nil {
 		t.Fatalf("read testdata/simple.gcorm: %v", err)
@@ -147,6 +154,13 @@ func TestSmokeCLI(t *testing.T) {
 			files:      map[string]string{"schema.gcorm": string(simpleSchema)},
 			wantExit:   0,
 			wantStdout: "Validated 1 schema file(s) successfully.",
+		},
+		{
+			name:       "validate rejects positional paths even when a schema exists",
+			args:       []string{"validate", "nonexistent_typo.gcorm"},
+			files:      map[string]string{"schema.gcorm": string(simpleSchema)},
+			wantExit:   1,
+			wantStderr: "--schema",
 		},
 		{
 			name:       "validate invalid schema fails",
@@ -401,5 +415,27 @@ func TestSmokeInitValidateGenerateWorkflow(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("expected generated file %s: %v", f, err)
 		}
+	}
+}
+
+func TestRedactCredentials(t *testing.T) {
+	for _, dsn := range []string{
+		"postgresql://db:secret@localhost/db?password=secret",
+		"mysql://db:secret@h%zz/db",
+		"user:secret:p@ss@tcp(localhost:3306)/db",
+		"user:secret@unix(/tmp/db.sock)/db",
+		"user:secret@/db",
+		"host=localhost password='with spaces and \\'secret' user=u",
+		"host=localhost PASSWORD=with\\ secret sslpassword=secret",
+		"host=localhost password=\"with spaces secret\"",
+	} {
+		got := redactCredentials("connect: " + dsn + " failed")
+		if !strings.HasPrefix(got, "connect: ") || strings.Contains(got, "secret") || !strings.Contains(got, "[redacted]") || !strings.Contains(got, "failed") {
+			t.Errorf("redacted message = %q", got)
+		}
+	}
+	const plain = "schema.gcorm:10:2: invalid field password"
+	if got := redactCredentials(plain); got != plain {
+		t.Errorf("unexpected rewrite: %q", got)
 	}
 }
