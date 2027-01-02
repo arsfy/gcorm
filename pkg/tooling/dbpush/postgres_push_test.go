@@ -1,7 +1,9 @@
 package dbpush
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -410,4 +412,101 @@ func TestPostgresPushIntegerWidening(t *testing.T) {
 	}
 	_, err := Push(t.Context(), p.db, Options{SchemaFS: triggerFS(p.content(original)), DatabaseURL: p.dsn})
 	requireEmbeddedRefusal(t, err, "AlterType items.value")
+}
+
+func TestPostgresPushWaitsForConcurrentIndex(t *testing.T) {
+	p := openPostgresPushDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	p.exec("CREATE TABLE items(id int)")
+	owner, err := p.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	waiter, err := p.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer waiter.Close()
+	var pid int
+	if err := waiter.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := waiter.ExecContext(ctx, "SET default_transaction_isolation = 'repeatable read'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.ExecContext(ctx, "SELECT pg_advisory_lock(2824262875)"); err != nil {
+		t.Fatal(err)
+	}
+	defer owner.ExecContext(t.Context(), "SELECT pg_advisory_unlock_all()")
+	done := make(chan error, 1)
+	go func() {
+		tx, err := beginPushTx(ctx, waiter, "postgresql", true)
+		if err == nil {
+			err = tx.Rollback()
+		}
+		done <- err
+	}()
+	// Wait for the contender to attempt the lock before starting the index.
+	for {
+		var ready bool
+		if err := owner.QueryRowContext(ctx, `SELECT wait_event_type IS NOT DISTINCT FROM 'Lock'
+OR (state = 'idle' AND upper(query) = 'ROLLBACK') FROM pg_stat_activity WHERE pid=$1`, pid).Scan(&ready); err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("waiter finished with lock still held: %v", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if _, err := owner.ExecContext(ctx, "CREATE INDEX CONCURRENTLY by_id ON items(id)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.ExecContext(ctx, "SELECT pg_advisory_unlock(2824262875)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostgresPushWaitsRespectTimeout(t *testing.T) {
+	p := openPostgresPushDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	owner, err := beginPushTx(ctx, p.db, "postgresql", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Rollback()
+	conn, err := p.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "SET lock_timeout = '50ms'"); err != nil {
+		t.Fatal(err)
+	}
+	if tx, err := beginPushTx(ctx, conn, "postgresql", true); err == nil {
+		tx.Rollback()
+		t.Fatal("acquired a held lock")
+	} else if !strings.Contains(err.Error(), "lock timeout") {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "RESET lock_timeout"); err != nil {
+		t.Fatal(err)
+	}
+	short, stop := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer stop()
+	if tx, err := beginPushTx(short, conn, "postgresql", true); err == nil {
+		tx.Rollback()
+		t.Fatal("acquired a held lock")
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
 }

@@ -1952,20 +1952,17 @@ func TestStripTopLevelSQLCommentsEdgeCases(t *testing.T) {
 	})
 }
 
-func TestLockPushTransactionUnsupportedProvider(t *testing.T) {
+func TestBeginPushTxUnsupportedProvider(t *testing.T) {
 	db, _ := openTestSQLite(t)
-
-	tx, err := db.BeginTx(context.Background(), nil)
+	tx, err := beginPushTx(t.Context(), db, "sqlite", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
-
-	if err := lockPushTransaction(context.Background(), tx, "sqlite"); err != nil {
-		t.Fatalf("lockPushTransaction(sqlite) error = %v, want nil", err)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
-	if err := lockPushTransaction(context.Background(), tx, "mysql"); err == nil || !strings.Contains(err.Error(), "db push lock unsupported") {
-		t.Fatalf("lockPushTransaction(mysql) error = %v, want unsupported provider error", err)
+	if _, err := beginPushTx(t.Context(), db, "mysql", true); err == nil || !strings.Contains(err.Error(), "db push lock unsupported") {
+		t.Fatalf("expected unsupported provider error, got %v", err)
 	}
 }
 

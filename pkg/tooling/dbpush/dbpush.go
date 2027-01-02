@@ -312,17 +312,12 @@ func pushTransactional(ctx context.Context, db transactionalRunner, provider str
 // beginPushTransaction sets the PostgreSQL search path for both previews
 // and writes. Only writes acquire the project lock and create schemas.
 func beginPushTransaction(ctx context.Context, db transactionalRunner, provider string, targetSchema *ir.Schema, dsn string, opts Options) (*sql.Tx, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin transaction: %w", err)
-	}
 	// Serialize creation of the default namespace too. Once planning and
 	// execution must share a lock regardless of the structural lock option.
-	if !opts.DryRun && (!opts.DisableLock || (targetSchema != nil && len(targetSchema.Seeds) > 0)) {
-		if err := lockPushTransaction(ctx, tx, provider); err != nil {
-			tx.Rollback()
-			return nil, err
-		}
+	lock := !opts.DryRun && (!opts.DisableLock || (targetSchema != nil && len(targetSchema.Seeds) > 0))
+	tx, err := beginPushTx(ctx, db, provider, lock)
+	if err != nil {
+		return nil, err
 	}
 	if provider == "postgresql" {
 		defaultSchema := resolveSchemaName(targetSchema, dsn)
@@ -620,17 +615,11 @@ func planWithoutIntrospection(targetSchema *ir.Schema, schemaHash, namespace str
 }
 
 func recordNoopPush(ctx context.Context, db *sql.DB, provider, schemaHash string, modelCount int, opts Options) (*Result, error) {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := beginPushTx(ctx, db, provider, !opts.DisableLock)
 	if err != nil {
-		return nil, fmt.Errorf("begin transaction: %w", err)
+		return nil, err
 	}
 	defer tx.Rollback()
-
-	if !opts.DisableLock {
-		if err := lockPushTransaction(ctx, tx, provider); err != nil {
-			return nil, err
-		}
-	}
 	if err := ensureSchemaPushesTable(ctx, tx, provider); err != nil {
 		return nil, err
 	}
@@ -1268,18 +1257,41 @@ func readDollarQuoteTag(s string) string {
 	return ""
 }
 
-func lockPushTransaction(ctx context.Context, tx *sql.Tx, provider string) error {
-	switch provider {
-	case "postgresql":
-		if _, err := tx.ExecContext(ctx, migrate.PostgresPushLock); err != nil {
-			return fmt.Errorf("acquire db push lock: %w", err)
+func beginPushTx(ctx context.Context, db transactionalRunner, provider string, lock bool) (*sql.Tx, error) {
+	var wait schemautil.PostgresLockWait
+	for {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("begin transaction: %w", err)
 		}
-	case "sqlite":
-		return lockSQLitePush(ctx, tx)
-	default:
-		return fmt.Errorf("db push lock unsupported for provider %q", provider)
+		if !lock {
+			return tx, nil
+		}
+		var locked bool
+		switch provider {
+		case "postgresql":
+			locked, err = wait.Try(ctx, tx, "SELECT pg_catalog.pg_try_advisory_xact_lock(2824262875)")
+		case "sqlite":
+			locked, err = true, lockSQLitePush(ctx, tx)
+		default:
+			err = fmt.Errorf("db push lock unsupported for provider %q", provider)
+		}
+		if err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("acquire db push lock: %w", err)
+		}
+		if locked {
+			return tx, nil
+		}
+		// Release even a REPEATABLE READ snapshot before waiting. No
+		// planning, DDL or user statements have run at this point.
+		if err := tx.Rollback(); err != nil {
+			return nil, err
+		}
+		if err := wait.Wait(ctx); err != nil {
+			return nil, fmt.Errorf("acquire db push lock: %w", err)
+		}
 	}
-	return nil
 }
 
 func acquireMySQLPushLock(ctx context.Context, conn *sql.Conn) (string, error) {

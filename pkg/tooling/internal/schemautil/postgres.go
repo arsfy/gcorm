@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/arsfy/gcorm/internal/sqlname"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
@@ -206,4 +207,47 @@ func postgresSequenceName(table, column string) string {
 		}
 	}
 	return sqlname.ClipUTF8(table, a) + "_" + sqlname.ClipUTF8(column, b) + "_seq"
+}
+
+// A blocking advisory lock holds a snapshot while waiting. If the lock
+// owner builds an index concurrently, it can wait on that very snapshot.
+// Use short try-lock statements and wait outside the transaction instead.
+type PostgresLockWait struct {
+	delay    time.Duration
+	deadline time.Time
+}
+
+// Try expects the first result column to be the boolean lock result.
+func (w *PostgresLockWait) Try(ctx context.Context, db namespaceRunner, query string, extra ...any) (bool, error) {
+	var acquired bool
+	err := db.QueryRowContext(ctx, query).Scan(append([]any{&acquired}, extra...)...)
+	if err != nil || acquired || w.delay != 0 {
+		return acquired, err
+	}
+	// pg_settings reports both limits in ms, including for SET ... = '1s'.
+	var ms int64
+	err = db.QueryRowContext(ctx, `SELECT COALESCE(min(NULLIF(setting::bigint,0)),0)
+FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout','statement_timeout')`).Scan(&ms)
+	if ms > 0 {
+		w.deadline = time.Now().Add(time.Duration(ms) * time.Millisecond)
+	}
+	w.delay = 10 * time.Millisecond
+	return false, err
+}
+
+func (w *PostgresLockWait) Wait(ctx context.Context) error {
+	delay := w.delay
+	if !w.deadline.IsZero() {
+		delay = min(delay, time.Until(w.deadline))
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
+			return errors.New("PostgreSQL advisory lock timeout")
+		}
+		w.delay = min(w.delay*2, 100*time.Millisecond)
+		return nil
+	}
 }

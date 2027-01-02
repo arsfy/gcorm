@@ -22,11 +22,22 @@ func lockDeployment(ctx context.Context, db *sql.DB, namespace string) (*sql.Con
 	}
 	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
 	var pathBefore, roleBefore string
-	if err := conn.QueryRowContext(ctx, `SELECT pg_catalog.current_setting('search_path'), pg_catalog.current_setting('role')
-FROM pg_catalog.pg_advisory_lock(2824262875)`).Scan(&pathBefore, &roleBefore); err != nil {
-		discard()
-		conn.Close()
-		return nil, nil, fmt.Errorf("lock deployment: %w", err)
+	var wait schemautil.PostgresLockWait
+	for {
+		locked, err := wait.Try(ctx, conn, `SELECT pg_catalog.pg_try_advisory_lock(2824262875),
+pg_catalog.current_setting('search_path'), pg_catalog.current_setting('role')`, &pathBefore, &roleBefore)
+		if err != nil {
+			discard()
+			conn.Close()
+			return nil, nil, fmt.Errorf("lock deployment: %w", err)
+		}
+		if locked {
+			break
+		}
+		if err := wait.Wait(ctx); err != nil {
+			conn.Close()
+			return nil, nil, fmt.Errorf("lock deployment: %w", err)
+		}
 	}
 	release := func() {
 		defer conn.Close()
