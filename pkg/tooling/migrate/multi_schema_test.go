@@ -331,14 +331,21 @@ func TestPostgresScriptEnumMarkers(t *testing.T) {
 }
 
 func TestPostgresStandalone(t *testing.T) {
-	for _, q := range []string{"VACUUM t", "REINDEX (VERBOSE) INDEX CONCURRENTLY i", "DROP INDEX /*note*/ CONCURRENTLY i", "ALTER TYPE public.t ADD VALUE 'x'"} {
+	for _, q := range []string{"CREATE DATABASE d", "DROP DATABASE d", "CREATE TABLESPACE t LOCATION '/tmp/a'", "DROP TABLESPACE t", "ALTER /* x */ SYSTEM RESET ALL", "DISCARD ALL", "VACUUM t", "REINDEX (VERBOSE) INDEX CONCURRENTLY i", "DROP INDEX /*note*/ CONCURRENTLY i", "ALTER TYPE public.t ADD VALUE 'x'"} {
 		if !postgresStandalone(q) {
 			t.Error(q)
 		}
 	}
-	for _, q := range []string{"CREATE INDEX i ON t(a)", "CREATE FUNCTION f() RETURNS void AS $$ VACUUM $$ LANGUAGE SQL", "ALTER TYPE t RENAME VALUE 'a' TO 'b'", "SELECT 'VACUUM'"} {
+	for _, q := range []string{"DISCARD TEMP", "ALTER TABLE t ADD i int", "CREATE INDEX i ON t(a)", "CREATE FUNCTION f() RETURNS void AS $$ VACUUM $$ LANGUAGE SQL", "ALTER TYPE t RENAME VALUE 'a' TO 'b'", "SELECT 'VACUUM'"} {
 		if postgresStandalone(q) {
 			t.Error(q)
 		}
+	}
+}
+
+func TestLockedMigrationRejectsDiscardAll(t *testing.T) {
+	err := applyPostgresScript(t.Context(), nil, "SELECT 1; DISCARD /* session */ ALL", func(migrationRunner, string) error { t.Fatal("wrote history"); return nil })
+	if err == nil || !strings.Contains(err.Error(), "migration lock") {
+		t.Fatal(err)
 	}
 }

@@ -105,7 +105,7 @@ func postgresStandalone(s string) bool {
 		return true
 	}
 	if !sqlKeywordAt(s, 0, "CREATE") && !sqlKeywordAt(s, 0, "DROP") &&
-		!sqlKeywordAt(s, 0, "REINDEX") && !sqlKeywordAt(s, 0, "ALTER") {
+		!sqlKeywordAt(s, 0, "REINDEX") && !sqlKeywordAt(s, 0, "ALTER") && !sqlKeywordAt(s, 0, "DISCARD") {
 		return false
 	}
 	var words [9]string
@@ -126,7 +126,12 @@ func postgresStandalone(s string) bool {
 		return nil
 	})
 	switch words[0] {
+	case "DISCARD":
+		return words[1] == "ALL"
 	case "CREATE", "DROP":
+		if words[1] == "DATABASE" || words[1] == "TABLESPACE" {
+			return true
+		}
 		i := 1
 		if words[i] == "UNIQUE" {
 			i++
@@ -135,6 +140,9 @@ func postgresStandalone(s string) bool {
 	case "REINDEX":
 		return words[2] == "CONCURRENTLY" || words[1] == "DATABASE" || words[1] == "SYSTEM" || words[1] == "SCHEMA"
 	case "ALTER":
+		if words[1] == "SYSTEM" {
+			return true
+		}
 		i := 3
 		if words[i] == "." {
 			i += 2
@@ -148,6 +156,15 @@ func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mar
 	statements, commit, err := postgresScript(script)
 	if err != nil {
 		return err
+	}
+	// DISCARD ALL executes pg_advisory_unlock_all() and resets search_path.
+	// Reject it before committing even the first phase of a locked deploy.
+	if mark != nil {
+		for _, stmt := range statements {
+			if sqlKeywordAt(stmt, 0, "DISCARD") && postgresStandalone(stmt) {
+				return fmt.Errorf("DISCARD ALL would release the PostgreSQL migration lock")
+			}
+		}
 	}
 	exec := func(db migrationRunner, stmts []string) error {
 		for i, s := range stmts {
