@@ -61,8 +61,9 @@ func upsertKeyLiterals(m *ir.Model) string {
 // Keep the locking protocol identical in the emitter and template paths.
 const mysqlUpsertHelpers = mysqlAutoKeyHelper + mysqlUpsertStart + mysqlCheckZero + mysqlUpsertEnd
 
-const mysqlAutoKeyHelper = `
 // checkUpsertTarget has already verified the predicate and non-null values.
+// Public clauses can also carry strings or bytes that MySQL coerces to zero.
+const mysqlAutoKeyHelper = `
 func zeroAutoKey[W predicateType](where W, column string) (bool, error) {
 	w := predicateData(where)
 	if w.Field == "__AND__" {
@@ -75,7 +76,6 @@ func zeroAutoKey[W predicateType](where W, column string) (bool, error) {
 	if w.Field != column {
 		return false, nil
 	}
-	// Public clauses can also carry strings or bytes that MySQL coerces to zero.
 	v := reflect.Indirect(reflect.ValueOf(w.Value))
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
@@ -87,11 +87,13 @@ func zeroAutoKey[W predicateType](where W, column string) (bool, error) {
 }
 `
 
+// MySQL's ON DUPLICATE KEY UPDATE can select a different unique key. Lock
+// the requested row and read the result in the same transaction instead.
+// A no-op UPDATE can leave the caller's snapshot stale.
+// Keep the concrete transaction so variadic arguments stay on the stack.
 const mysqlUpsertStart = `
 var mysqlReadCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 
-// MySQL's ON DUPLICATE KEY UPDATE can select a different unique key. Lock
-// the requested row and read the result in the same transaction instead.
 func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, zeroAuto bool, affected *int64, dest ...any) (bool, error) {
 	var skipped, retry bool
 	var conflict error
@@ -109,7 +111,6 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 	} else if update != "" || affected != nil {
 		lockQ = "SELECT 1" + fromWhere + " FOR UPDATE"
 	}
-	// A no-op UPDATE can leave the caller's snapshot stale.
 	if update == "" || c.tx != nil {
 		readQ += " FOR UPDATE"
 	}
@@ -121,7 +122,6 @@ func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update
 	}
 
 	run := func(state *clientTx) error {
-		// Keep the concrete transaction so variadic arguments stay on the stack.
 		exec := state.sqlTx
 		observe := func(s string) string {
 			if o, ok := c.executor.(*observedSQL); ok {

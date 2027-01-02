@@ -1414,8 +1414,10 @@ func formatDelimArray[T any](xs []T, open, close byte, grow int, write func(*str
 }
 `
 
-const integerArrayHelper = `
 // Exactly one of xs and boxed supplies the array elements.
+// Count the leading run of nonnegative IDs with the same decimal width.
+// Check the sign before converting: the 19-digit range extends past MaxInt64.
+const integerArrayHelper = `
 func formatIntArray[T ~int | ~int16 | ~int32 | ~int64](xs []T, boxed []any, open, close byte) string {
 	at := func(i int) int64 {
 		if boxed != nil {
@@ -1431,14 +1433,12 @@ func formatIntArray[T ~int | ~int16 | ~int32 | ~int64](xs []T, boxed []any, open
 		return "{}"
 	}
 	size := 2*n + 1 // Delimiters, commas and one digit per value.
-	// Count the leading run of nonnegative IDs with the same decimal width.
 	i := 0
 	if len(xs) > 0 && xs[0] >= 0 {
 		lo, hi, extra := uint64(0), uint64(10), 0
 		for uint64(xs[0]) >= hi {
 			lo, hi, extra = hi, hi*10, extra+1
 		}
-		// Check the sign before converting: the 19-digit range extends past MaxInt64.
 		for i < len(xs) && xs[i] >= 0 && uint64(xs[i])-lo < hi-lo {
 			i++
 		}
@@ -1668,7 +1668,6 @@ var pgPlaceholders = [33]string{
 	"$17", "$18", "$19", "$20", "$21", "$22", "$23", "$24", "$25", "$26", "$27", "$28", "$29", "$30", "$31", "$32",
 }
 
-// appendPlaceholder writes a SQL placeholder.
 func (c *Client) appendPlaceholder(b *strings.Builder, n int) {
 	if c.dialect == "postgresql" {
 		if n > 0 && n < len(pgPlaceholders) {
@@ -3206,23 +3205,32 @@ func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 		return nil, err
 	}
 	results := []map[string]any{}
+	var types []*sql.ColumnType
 	values := make([]any, len(cols))
 	dest := make([]any, len(cols))
 	for i := range values {
 		dest[i] = &values[i]
 	}
 	for rows.Next() {
-		clear(values)
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		row := make(map[string]any, len(cols))
 		for i, col := range cols {
-			if b, ok := values[i].([]byte); ok {
-				row[col] = string(b)
-				continue
-			}
 			row[col] = values[i]
+			if b, ok := values[i].([]byte); ok {
+				if types == nil {
+					types, err = rows.ColumnTypes()
+					if err != nil {
+						return nil, err
+					}
+				}
+				switch strings.ToUpper(types[i].DatabaseTypeName()) {
+				case "", "BYTEA", "BINARY", "VARBINARY", "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB":
+				default:
+					row[col] = string(b)
+				}
+			}
 		}
 		results = append(results, row)
 	}

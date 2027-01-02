@@ -310,6 +310,9 @@ const initInt64Bindings = `	if c.dialect == "mysql" || c.dialect == "sqlite" {
 
 // Keep two immutable bindings per client so alternating IN lists can be reused.
 // Compare every ID because callers can modify Value between executions.
+// On first use, box directly into the statement's arguments. A weak reference
+// lets us recognize reuse without keeping a one-off input slice alive.
+// Identity only controls admission, never which values are bound.
 const int64BindingHelpers = `
 type int64Bindings [2]struct {
 	values  []any
@@ -328,8 +331,6 @@ func matchesInt64s(values []any, ids []int64) bool {
 	return true
 }
 
-// On first use, box directly into the statement's arguments. A weak reference
-// lets us recognize reuse without keeping a one-off input slice alive.
 func (c *Client) cachedInt64In(ids []int64) []any {
 	if c.inArgs == nil || len(ids) > c.maxBindParams() {
 		return nil
@@ -343,7 +344,6 @@ func (c *Client) cachedInt64In(ids []int64) []any {
 				return entry.values
 			}
 			if entry.pending.Value() == &ids[0] {
-				// Identity only controls admission, never which values are bound.
 				repeated = true
 				keep = 1 - i
 			}

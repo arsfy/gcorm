@@ -1070,37 +1070,7 @@ func setPGArrayElement(dst reflect.Value, text string) error {
 	return nil
 }
 
-func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	results := []map[string]any{}
-	for rows.Next() {
-		values := make([]any, len(cols))
-		dest := make([]any, len(cols))
-		for i := range values {
-			dest[i] = &values[i]
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		row := make(map[string]any, len(cols))
-		for i, col := range cols {
-			if b, ok := values[i].([]byte); ok {
-				row[col] = string(b)
-				continue
-			}
-			row[col] = values[i]
-		}
-		results = append(results, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return results, nil
-}
-
+` + mapScanHelper + `
 var (
 	sqlScannerType = reflect.TypeFor[sql.Scanner]()
 	timeType       = reflect.TypeFor[time.Time]()

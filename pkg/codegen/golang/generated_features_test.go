@@ -1693,6 +1693,13 @@ func TestSQLiteRejectsInvalidStoredList(t *testing.T) {
 	}
 }
 
+func TestSQLiteRawRowsBinary(t *testing.T) {
+ c:=openSQLite(t)
+ if _,err:=c.RawExec(t.Context(),"CREATE TABLE files(id INT, body BLOB, label TEXT); INSERT INTO files VALUES (1,x'00ff','text'),(2,x'03','two')");err!=nil{t.Fatal(err)}
+ rows,err:=c.RawRows(t.Context(),"SELECT body,label FROM files ORDER BY id")
+ if err!=nil || len(rows)!=2 || !reflect.DeepEqual(rows[0]["body"],[]byte{0,255}) || !reflect.DeepEqual(rows[1]["body"],[]byte{3})||rows[0]["label"]!="text"{t.Fatalf("%#v %v",rows,err)}
+}
+
 func TestSQLiteRawKeepsCustomSliceTypes(t *testing.T) {
 	ctx := context.Background()
 	c := openSQLite(t)
