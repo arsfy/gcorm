@@ -21,8 +21,9 @@ func lockDeployment(ctx context.Context, db *sql.DB, namespace string) (*sql.Con
 		return nil, nil, err
 	}
 	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
-	var previous string
-	if err := conn.QueryRowContext(ctx, `SELECT pg_catalog.current_setting('search_path') FROM pg_catalog.pg_advisory_lock(2824262875)`).Scan(&previous); err != nil {
+	var pathBefore, roleBefore string
+	if err := conn.QueryRowContext(ctx, `SELECT pg_catalog.current_setting('search_path'), pg_catalog.current_setting('role')
+FROM pg_catalog.pg_advisory_lock(2824262875)`).Scan(&pathBefore, &roleBefore); err != nil {
 		discard()
 		conn.Close()
 		return nil, nil, fmt.Errorf("lock deployment: %w", err)
@@ -31,11 +32,12 @@ func lockDeployment(ctx context.Context, db *sql.DB, namespace string) (*sql.Con
 		defer conn.Close()
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if namespace != "" {
-			if _, err := conn.ExecContext(cleanup, `SELECT pg_catalog.set_config('search_path',$1,false)`, previous); err != nil {
-				discard()
-				return
-			}
+		// Restore the caller's session even if no migration namespace was
+		// specified. RESET ROLE alone would lose an existing role override.
+		if _, err := conn.ExecContext(cleanup, `SELECT pg_catalog.set_config('role',$1,false),
+pg_catalog.set_config('search_path',$2,false)`, roleBefore, pathBefore); err != nil {
+			discard()
+			return
 		}
 		var ok bool
 		if err := conn.QueryRowContext(cleanup, "SELECT pg_catalog.pg_advisory_unlock(2824262875)").Scan(&ok); err != nil || !ok {
@@ -59,6 +61,13 @@ func lockDeployment(ctx context.Context, db *sql.DB, namespace string) (*sql.Con
 // postgresScript recognizes the generated phase boundary only as a top-level
 // comment, never in a quoted function body or seed.
 func postgresScript(src string) ([]string, int, error) {
+	return splitPostgresScript(src, false)
+}
+
+// Check session commands in the same lexical pass as statement splitting,
+// before even a nontransactional prefix can run.
+func splitPostgresScript(src string, locked bool) ([]string, int, error) {
+	var guard postgresSessionGuard
 	var statements []string
 	start, commit := -1, 0
 	first, second, _ := strings.Cut(requiresCommitStartComment, "\n")
@@ -86,8 +95,14 @@ func postgresScript(src string) ([]string, int, error) {
 		}
 		if t.Text == ";" {
 			finish(t.Start)
-		} else if start < 0 {
+			guard = postgresSessionGuard{}
+			return nil
+		}
+		if start < 0 {
 			start = t.Start
+		}
+		if locked {
+			return guard.check(t.Text)
 		}
 		return nil
 	})
@@ -96,6 +111,42 @@ func postgresScript(src string) ([]string, int, error) {
 	}
 	finish(len(src))
 	return statements, commit, nil
+}
+
+// Only command prefixes and direct function calls in executable SQL matter.
+// pgsql.Scan keeps string literals and function bodies as individual tokens.
+type postgresSessionGuard struct {
+	prev string
+	head [3]string
+	n    int
+}
+
+func (g *postgresSessionGuard) check(token string) error {
+	if token == "(" && (strings.EqualFold(g.prev, "pg_advisory_unlock_all") || strings.EqualFold(g.prev, "pg_advisory_unlock") ||
+		g.prev == `"pg_advisory_unlock_all"` || g.prev == `"pg_advisory_unlock"`) {
+		return fmt.Errorf("%s would compromise the PostgreSQL migration lock", g.prev)
+	}
+	g.prev = token
+	if g.n == len(g.head) {
+		return nil
+	}
+	if len(token) <= len("AUTHORIZATION") {
+		g.head[g.n] = strings.ToUpper(token)
+	}
+	g.n++
+	cmd, arg, sub := g.head[0], g.head[1], g.head[2]
+	switch cmd {
+	case "DISCARD":
+		if arg == "ALL" {
+			return fmt.Errorf("DISCARD ALL would release the PostgreSQL migration lock")
+		}
+	case "SET", "RESET":
+		if arg == "ROLE" || cmd == "RESET" && arg == "ALL" ||
+			(arg == "SESSION" || arg == "LOCAL") && (sub == "ROLE" || sub == "AUTHORIZATION") {
+			return fmt.Errorf("%s changes the PostgreSQL migration session", strings.Join(g.head[:g.n], " "))
+		}
+	}
+	return nil
 }
 
 // PostgreSQL requires concurrent index operations and VACUUM to run
@@ -153,18 +204,9 @@ func postgresStandalone(s string) bool {
 }
 
 func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mark func(migrationRunner, string) error) error {
-	statements, commit, err := postgresScript(script)
+	statements, commit, err := splitPostgresScript(script, mark != nil)
 	if err != nil {
 		return err
-	}
-	// DISCARD ALL executes pg_advisory_unlock_all() and resets search_path.
-	// Reject it before committing even the first phase of a locked deploy.
-	if mark != nil {
-		for _, stmt := range statements {
-			if sqlKeywordAt(stmt, 0, "DISCARD") && postgresStandalone(stmt) {
-				return fmt.Errorf("DISCARD ALL would release the PostgreSQL migration lock")
-			}
-		}
 	}
 	exec := func(db migrationRunner, stmts []string) error {
 		for i, s := range stmts {

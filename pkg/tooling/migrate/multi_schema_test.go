@@ -368,3 +368,50 @@ func TestRelationPhysicalNameUsesLocalSchema(t *testing.T) {
 		}
 	}
 }
+
+func TestPostgresLockedScriptSessionCommands(t *testing.T) {
+	for _, stmt := range []string{
+		"SELECT pg_advisory_unlock_all()", "select pg_catalog.PG_ADVISORY_UNLOCK_ALL /* x */ ()",
+		`WITH x AS (SELECT "pg_catalog"."pg_advisory_unlock_all"()) SELECT * FROM x`,
+		"SELECT pg_advisory_unlock(2824262875)", "RESET /* settings */ ALL",
+		"SET ROLE other", "SET LOCAL ROLE other", "SET SESSION ROLE other", "RESET ROLE",
+		"SET SESSION AUTHORIZATION other",
+	} {
+		if _, _, err := splitPostgresScript("VACUUM; "+stmt, true); err == nil {
+			t.Errorf("accepted %s", stmt)
+		}
+	}
+	for _, stmt := range []string{
+		"SELECT 'pg_advisory_unlock_all()'", "SELECT $$RESET ALL; SET ROLE other$$",
+		"SELECT 1 /* pg_advisory_unlock_all() */", "SET LOCAL lock_timeout = '1s'",
+		"ALTER SYSTEM RESET ALL", "SELECT pg_advisory_unlock_all FROM logs",
+		"CREATE FUNCTION f() RETURNS text AS $$SELECT 'SET ROLE'$$ LANGUAGE sql",
+	} {
+		if _, _, err := splitPostgresScript(stmt, true); err != nil {
+			t.Errorf("%s: %v", stmt, err)
+		}
+	}
+}
+
+func TestPostgresRestoreDeploymentSession(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	p.db.SetMaxOpenConns(1)
+	path := p.query("SHOW search_path")
+	for _, role := range []string{"none", p.query("SELECT session_user")} {
+		p.exec("SELECT pg_catalog.set_config('role', $1, false)", role)
+		pid := p.query("SELECT pg_backend_pid()")
+		conn, release, err := lockDeployment(t.Context(), p.db, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conn.ExecContext(t.Context(), "SELECT set_config('search_path','public',false), set_config('role',CASE WHEN current_setting('role')='none' THEN session_user::text ELSE 'none' END,false)")
+		release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.check(pid, "SELECT pg_backend_pid()")
+		p.check(role, "SHOW role")
+		p.check(path, "SHOW search_path")
+		p.check("0", "SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'")
+	}
+}
