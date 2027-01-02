@@ -1249,6 +1249,9 @@ func (c *Client) buildBulkInsert(table, rowID string, columns []string, rows [][
 		}
 		prefix := "INSERT INTO " + table + " (" + strings.Join(quotedCols, ", ") + ") VALUES "
 		perStatement := c.bulkRowsPerStatement(batchSize, len(g.cols))
+		if perStatement == 0 {
+			return nil, errBulkWidth
+		}
 		for start := 0; start < len(g.rows); start += perStatement {
 			end := min(start+perStatement, len(g.rows))
 			rowCount := end - start
@@ -1867,6 +1870,9 @@ func (c *Client) fixedBulk(n, width, requested int, prefix, row, suffix string, 
 		return nil
 	}
 	size := min(n, c.bulkRowsPerStatement(requested, width))
+	if size == 0 {
+		return errBulkWidth
+	}
 	var b strings.Builder
 	rowBytes := len(row) + 2
 	if c.dialect == "postgresql" {
@@ -1917,8 +1923,10 @@ func (c *Client) fixedBulk(n, width, requested int, prefix, row, suffix string, 
 `
 
 const bulkHelpers = `
+var errBulkWidth = fmt.Errorf("bulk row exceeds bind parameter limit")
+
 func (c *Client) bulkRowsPerStatement(requested, width int) int {
-	limit := max(1, c.maxBindParams()/max(1, width))
+	limit := c.maxBindParams() / max(1, width)
 	if requested > 0 {
 		return min(requested, limit)
 	}
@@ -1928,6 +1936,13 @@ func (c *Client) bulkRowsPerStatement(requested, width int) int {
 
 const variableBulkBatches = `
 func (c *Client) sqliteBulkBatches(n int, table, rowID string, cols []string, batchSize int, conflictDoNothing bool, conflictCols, returningCols []string, maskAt func(int) uint64, writeRow func(*strings.Builder, []any, int, uint64) []any, fn func(string, []any) error) error {
+	if limit := c.maxBindParams(); limit < len(cols) {
+		for i := range n {
+			if bits.OnesCount64(maskAt(i)) > limit {
+				return errBulkWidth
+			}
+		}
+	}
 	suffix := c.bulkInsertSuffix("", conflictDoNothing, conflictCols, returningCols)
 	var qb strings.Builder
 	var args []any
@@ -1983,6 +1998,9 @@ func (c *Client) sqliteBulkBatches(n int, table, rowID string, cols []string, ba
 
 func (c *Client) standardBulkBatches(n, wCount int, prefix, suffix string, batchSize int, writeRow func(*strings.Builder, int, []any, int) (int, []any), fn func(string, []any) error) error {
 	perStatement := c.bulkRowsPerStatement(batchSize, wCount)
+	if perStatement == 0 {
+		return errBulkWidth
+	}
 	var qb strings.Builder
 	args := make([]any, 0, min(n, perStatement)*wCount)
 	perCol := 7
@@ -2020,16 +2038,11 @@ func (c *Client) execBulk(ctx context.Context, op string, n int, each func(conte
 	}
 	var total int64
 	err := each(ctx, nil, func(q string, args []any) error {
-		result, err := c.executor.ExecContext(ctx, q, args...)
-		if err != nil {
-			return fmt.Errorf("%s: %w", op, c.dbError(err))
+		affected, err := c.execRowsAffected(ctx, op, q, args)
+		if err == nil {
+			total += affected
 		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("%s rows affected: %w", op, c.dbError(err))
-		}
-		total += affected
-		return nil
+		return err
 	})
 	return total, err
 }
@@ -2071,36 +2084,14 @@ func queryBulkReturning[T any](ctx context.Context, c *Client, op string, n int,
 }
 
 func (c *Client) queryBulkMaps(ctx context.Context, op string, n int, retCols, defaultCols []string, each func(context.Context, []string, func(string, []any) error) error) ([]map[string]any, error) {
-	if c.dialect != "postgresql" && c.dialect != "sqlite" {
-		return nil, fmt.Errorf("%s: RETURNING is only supported for postgresql and sqlite", op)
-	}
-	if n == 0 {
-		return []map[string]any{}, nil
-	}
 	if len(retCols) == 0 {
 		retCols = defaultCols
 	}
-	results := make([]map[string]any, 0, n)
-	err := each(ctx, retCols, func(q string, args []any) error {
-		rows, err := c.executor.QueryContext(ctx, q, args...)
-		if err != nil {
-			return fmt.Errorf("%s: %w", op, c.dbError(err))
-		}
+	return queryBulkReturning(ctx, c, op, n, nil, retCols, each, func(rows *sql.Rows, results *[]map[string]any) error {
 		batch, err := scanRowsToMaps(rows)
-		closeErr := rows.Close()
-		if err != nil {
-			return fmt.Errorf("%s scan: %w", op, c.dbError(err))
-		}
-		if closeErr != nil {
-			return fmt.Errorf("%s close: %w", op, c.dbError(closeErr))
-		}
-		results = append(results, batch...)
-		return nil
+		*results = append(*results, batch...)
+		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	return results, nil
 }
 `
 
@@ -3453,6 +3444,9 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	}
 	w.line("\t\"fmt\"")
 	if hasModels {
+		if p.variableBulk {
+			w.line("\t\"math/bits\"")
+		}
 		if p.cuid {
 			w.line("\t\"os\"")
 		}

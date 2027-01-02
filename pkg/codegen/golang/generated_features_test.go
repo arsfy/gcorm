@@ -372,6 +372,8 @@ func TestFixedBulkTailAndConflict(t *testing.T) {
 }
 
 func TestSQLiteBindLimit(t *testing.T) {
+	small:=openFeatureClient(t,"sqlite",client.WithSQLiteMaxBindParams(1))
+	if _,err:=small.Event.BulkCreate(make([]query.EventCreateInput,1)).Do(t.Context());err==nil||!strings.Contains(err.Error(),"bind parameter")||len(captured())!=0{t.Fatal(err,captured())}
 	c := openFeatureClient(t, "sqlite", client.WithSQLiteMaxBindParams(999))
 	err := c.Tx(t.Context(), func(tx *client.Client) error {
 		_,err:=tx.Event.BulkCreate(make([]query.EventCreateInput, 500)).Do(t.Context())
@@ -1612,7 +1614,7 @@ func TestBulkRowsPerStatement(t *testing.T) {
 	if got := sqlite.bulkRowsPerStatement(1 << 30, 2); got != 32766/2 {
 		t.Errorf("sqlite clamp = %d", got)
 	}
-	if got := sqlite.bulkRowsPerStatement(0, 40000); got != 1 {
+	if got := sqlite.bulkRowsPerStatement(0, 40000); got != 0 {
 		t.Errorf("wide rows = %d", got)
 	}
 }

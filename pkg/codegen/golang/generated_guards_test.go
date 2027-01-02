@@ -107,6 +107,14 @@ func TestWriteGuards(t *testing.T) {
 			}
 			if tc.dialect == "sqlite" {
 				checkTextKey(t, c)
+				limited:=client.New(db,client.WithDialect("sqlite"),client.WithSQLiteMaxBindParams(2))
+				v:=12
+				for _,run:=range []func() (int64,error){
+					func()(int64,error){return limited.Wide64.BulkCreate([]query.Wide64CreateInput{{Id:10},{Id:11,V63:&v}}).Do(t.Context())},
+					func()(int64,error){return limited.Wide65.BulkCreate([]query.Wide65CreateInput{{Id:10},{Id:11,V64:&v}}).Do(t.Context())},
+				}{
+					if n,err:=run();n!=0||err==nil||!strings.Contains(err.Error(),"bind parameter"){t.Fatalf("width: n=%d err=%v",n,err)}
+				}
 				checkWide(t, c)
 				checkOptionalInclude(t, c)
 			}
