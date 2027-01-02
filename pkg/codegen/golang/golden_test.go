@@ -203,6 +203,7 @@ func TestGoldenQueryOutput(t *testing.T) {
 		"func (UserQuery) OR(",
 		"func (UserQuery) NOT(",
 		"func (UserQuery) Cursor(",
+		"func (UserQuery) CursorAfter(",
 		"UserAggregateOption",
 		"UserAggregateResult",
 		"UserGroupByResult",
@@ -235,7 +236,7 @@ func TestGoldenQueryOutput(t *testing.T) {
 	}
 
 	// In method should convert to []any for type-safe SQL building.
-	if !strings.Contains(userQuery, "Value: inValues(vals)") ||
+	if !strings.Contains(userQuery, `"IN", inValues(vals)`) ||
 		!strings.Contains(fileContent(t, files, "query/post.go")+userQuery, "out := make([]any, len(values))") {
 		t.Error("query/user.go In() should convert to []any")
 	}
@@ -294,13 +295,13 @@ func TestGoldenColumnNamesUseResolvedDBName(t *testing.T) {
 	}
 
 	query := fileContent(t, files, "query/thing.go")
-	if !strings.Contains(query, `Field: "abc_abc"`) {
+	if !strings.Contains(query, `ThingWhereClause{"abc_abc", "=", v}`) {
 		t.Fatalf("query should use snake_case column for abcAbc:\n%s", query)
 	}
-	if !strings.Contains(query, `Field: "custom_column"`) {
+	if !strings.Contains(query, `ThingWhereClause{"custom_column", "=", v}`) {
 		t.Fatalf("query should respect explicit DBName:\n%s", query)
 	}
-	if strings.Contains(query, `Field: "abcAbc"`) {
+	if strings.Contains(query, `ThingWhereClause{"abcAbc", "=", v}`) {
 		t.Fatalf("query should not use raw camelCase field name:\n%s", query)
 	}
 }

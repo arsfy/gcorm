@@ -29,6 +29,20 @@ users, err := c.User.Query().
 - Always specify deterministic `OrderBy` when paginating (prefer keyset
   pagination for deep offsets; see [Performance](Performance.md#runtime-guidance)).
 
+Use `CursorAfter` with the same non-null columns and directions as `OrderBy`.
+End with a unique key to break ties. `Cursor(field, value)` still supports
+single-column ascending pagination.
+
+```go
+order := []query.UserOrderByClause{query.User.CreatedAt.Desc(), query.User.Id.Asc()}
+after, err := query.User.CursorAfter(order, last.CreatedAt, last.Id)
+if err != nil {
+	return err
+}
+users, err := c.User.Query().Where(after).
+	OrderBy(order[0]).OrderBy(order[1]).Take(20).Do(ctx)
+```
+
 ### Read First & Count
 
 ```go

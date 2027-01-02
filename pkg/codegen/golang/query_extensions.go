@@ -2,7 +2,43 @@ package golang
 
 // Emit shared types and helpers once in the query package, without adding a
 // file for every schema or an extra dependency on the generator at runtime.
+// Build the lexicographic predicate from the last key toward the first.
+// Each equality gates the remaining suffix, keeping the predicate linear.
 const sharedQueryTypes = `
+func cursorAfter[W ~struct {
+	Field, Operator string
+	Value           any
+}, O ~struct{ Field, Direction string }](order []O, values []any) (W, error) {
+	var tail W
+	if len(order) == 0 || len(order) != len(values) {
+		return tail, fmt.Errorf("CursorAfter requires one value per order column")
+	}
+	for i := len(order) - 1; i >= 0; i-- {
+		key := struct{ Field, Direction string }(order[i])
+		v := reflect.ValueOf(values[i])
+		if key.Field == "" || !v.IsValid() || (v.Kind() == reflect.Pointer || v.Kind() == reflect.Slice) && v.IsNil() {
+			return W{}, fmt.Errorf("CursorAfter requires a field and non-null value at index %d", i)
+		}
+		op := ">"
+		switch strings.ToUpper(key.Direction) {
+		case "ASC":
+		case "DESC":
+			op = "<"
+		default:
+			return W{}, fmt.Errorf("invalid cursor direction %q", key.Direction)
+		}
+		cmp := W{key.Field, op, values[i]}
+		if i == len(order)-1 {
+			tail = cmp
+		} else {
+			eq := W{key.Field, "=", values[i]}
+			next := W{"__AND__", "", []W{eq, tail}}
+			tail = W{"__OR__", "", []W{cmp, next}}
+		}
+	}
+	return tail, nil
+}
+
 func inValues[T any](values []T) []any {
 	out := make([]any, len(values))
 	for i, v := range values {
@@ -197,16 +233,21 @@ func execMany[W predicateType](ctx context.Context, c *Client, op string, b *str
 	if len(wheres) == 1 && predicateData(wheres[0]) == (predicateData{}) || constantWhere(wheres, false) == 1 {
 		return 0, fmt.Errorf("%s: missing WHERE clause, use AllowAll() to write all rows", op)
 	}
-	b.WriteString(" WHERE ")
-	for i, w := range wheres {
-		if i > 0 {
-			b.WriteString(" AND ")
-		}
-		if err := appendPredicate(b, c, w, &idx, &args, quote, encode, false); err != nil {
-			return 0, fmt.Errorf("%s: %w", op, err)
-		}
+	if err := appendWheres(b, c, " WHERE ", wheres, &idx, &args, quote, encode); err != nil {
+		return 0, fmt.Errorf("%s: %w", op, err)
 	}
 	return c.execRowsAffected(ctx, op, b.String(), args)
+}
+
+func appendWheres[W predicateType](b *strings.Builder, c *Client, prefix string, wheres []W, idx *int, args *[]any, quote func(*Client, string) (string, error), encode func(*Client, string, any) any) error {
+	for _, w := range wheres {
+		b.WriteString(prefix)
+		prefix = " AND "
+		if err := appendPredicate(b, c, w, idx, args, quote, encode, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, argIdx *int, args *[]any, quote func(*Client, string) (string, error), encode func(*Client, string, any) any, guard bool) error {

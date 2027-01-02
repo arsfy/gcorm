@@ -353,7 +353,7 @@ model Defaults {
 	if err != nil {
 		t.Fatalf("generated SQLite E2E tests failed: %v\n%s", err, output)
 	}
-	for _, name := range []string{"TestE2EBinaryAggregates", "TestConditionalDefaults", "TestE2ECountsAndExec", "TestE2EExcludedTable", "TestE2EDefaultConflictTarget"} {
+	for _, name := range []string{"TestE2ECursorAfter", "TestE2EBinaryAggregates", "TestConditionalDefaults", "TestE2ECountsAndExec", "TestE2EExcludedTable", "TestE2EDefaultConflictTarget"} {
 		if !bytes.Contains(output, []byte("--- PASS: "+name+" (")) {
 			t.Fatalf("missing SQLite result for %s\n%s", name, output)
 		}
@@ -427,6 +427,34 @@ func openTestSQLiteClient(t *testing.T) *client.Client {
 	c := client.New(db, client.WithDialect("sqlite"))
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+func TestE2ECursorAfter(t *testing.T) {
+	ctx := t.Context()
+	c := openTestSQLiteClient(t)
+	_, err := c.RawExec(ctx, "INSERT INTO users (id,email,score) VALUES ('a','a',3),('b','b',3),('c','c',2),('d','d',1)")
+	if err != nil {t.Fatal(err)}
+	q := query.User
+	order := []query.UserOrderByClause{q.Score.Desc(), q.Id.Asc()}
+	after, err := q.CursorAfter(order, 3, "a")
+	if err != nil {t.Fatal(err)}
+	rows, err := c.User.Query().OrderBy(order[0]).OrderBy(order[1]).Where(after).Do(ctx)
+	if err != nil || len(rows)!=3 || rows[0].Id!="b" || rows[1].Id!="c" || rows[2].Id!="d" {t.Fatal(rows,err)}
+	three := []query.UserOrderByClause{q.Role.Asc(), q.Score.Desc(), q.Id.Asc()}
+	after, err = q.CursorAfter(three, "USER", 3, "a")
+	if err != nil {t.Fatal(err)}
+	rows, err = c.User.Query().Where(after).OrderBy(three[0]).OrderBy(three[1]).OrderBy(three[2]).Do(ctx)
+	if err != nil || len(rows)!=3 || rows[0].Id!="b" || rows[1].Id!="c" || rows[2].Id!="d" {t.Fatal(rows,err)}
+	desc, err := q.CursorAfter(order[:1], 2)
+	if err != nil {t.Fatal(err)}
+	rows, err = c.User.FindMany(ctx, desc, order[0])
+	if err != nil || len(rows)!=1 || rows[0].Id!="d" {t.Fatal(rows,err)}
+	for _, values := range [][]any{nil,{1},{1,nil},{1,(*string)(nil)},{1,"b",2}} {
+		if _,err:=q.CursorAfter(order,values...);err==nil {t.Fatal(values)}
+	}
+	if _,err:=q.CursorAfter(nil);err==nil {t.Fatal("empty cursor")}
+	order[0].Direction = "bad"
+	if _,err:=q.CursorAfter(order,1,"a");err==nil {t.Fatal("direction")}
 }
 
 func TestE2EBinaryAggregates(t *testing.T) {
@@ -1039,6 +1067,7 @@ func TestQueryMethodFieldCollisions(t *testing.T) {
  oR Int
  nOT Int
  cursor Int @map("position")
+ cursorAfter Int @map("after_position")
 }`))
 	if result.HasErrors() {
 		t.Fatal(result.Errors)
@@ -1056,7 +1085,10 @@ func TestQueryNames(t *testing.T) {
  q:=query.Item
  fields:=q.Where(q.WhereFieldField.Equals(nil),q.WhereField.Equals("x"),q.OrderByField.Equals(1),q.IncludeField.Equals(2),q.TakeField.Equals(3),q.SkipField.Equals(4),q.ANDField.Equals(5),q.ORField.Equals(6),q.NOTField.Equals(7),q.CursorField.Equals(8))
  if fields[0].Field!="where" || fields[1].Field!="where_field" || fields[9].Field!="position" {t.Fatal(fields)}
- _ = q.Cursor("id",1)
+ var legacy func(string,any) query.ItemWhereClause = q.Cursor
+ _ = legacy("id",1)
+ if q.CursorAfterField.Equals(2).Field!="after_position" {t.Fatal("cursorAfter map")}
+ if _,err:=q.CursorAfter([]query.ItemOrderByClause{q.CursorAfterField.Desc()},2);err!=nil{t.Fatal(err)}
 }
 `)
 	}

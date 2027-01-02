@@ -182,3 +182,18 @@ func TestCore(t *testing.T) {
 	}
 }
 `
+
+func TestFixedBulkOmitsVariableHelpers(t *testing.T) {
+	var src strings.Builder
+	for _, f := range sizeFixture(t, 1, 12, nil) {
+		src.Write(f.Content)
+	}
+	if !strings.Contains(src.String(), "func (c *Client) fixedBulk(") {
+		t.Fatal("missing fixed-width bulk helper")
+	}
+	for _, unused := range []string{"func sqliteDefaultInsert(", "func (c *Client) sqliteInsertPrefix(", "func (c *Client) appendBulkVal("} {
+		if strings.Contains(src.String(), unused) {
+			t.Errorf("unexpected helper %s", unused)
+		}
+	}
+}

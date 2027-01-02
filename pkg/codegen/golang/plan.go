@@ -90,7 +90,11 @@ func (p generationPlan) emitHelpers(w *codeWriter, metas []*modelMeta) {
 			w.str(variableBulkBatches)
 		}
 		w.str(bulkExecHelpers)
-		w.str(bulkValues)
+		if p.variableBulk {
+			w.str(bulkValues)
+		} else if slices.ContainsFunc(metas, func(m *modelMeta) bool { return len(m.writableFields) == 0 }) {
+			w.str(sqliteDefaultInsert)
+		}
 		if p.updatedTime {
 			w.str(bulkUpdatedTime)
 		}

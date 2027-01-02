@@ -78,8 +78,13 @@ package query
 {{- if and (eq .Type 0) (eq .ScalarType "Json")}}{{$needsJSON = true}}{{end}}
 {{- end}}
 
-{{if or $needsTime $needsJSON (hasEnumFields .Model)}}
+{{if or .First $needsTime $needsJSON (hasEnumFields .Model)}}
 import (
+{{- if .First}}
+	"fmt"
+	"reflect"
+	"strings"
+{{- end}}
 {{- if $needsTime}}
 	"time"
 {{- end}}
@@ -230,9 +235,13 @@ func ({{.Model.Name}}Query) NOT(clause {{.Model.Name}}WhereClause) {{.Model.Name
 	return {{.Model.Name}}WhereClause{Field: "__NOT__", Value: clause}
 }
 
-// Cursor creates a cursor-based pagination condition.
+// Cursor selects values greater than an ascending cursor.
 func ({{.Model.Name}}Query) Cursor(field string, value any) {{.Model.Name}}WhereClause {
 	return {{.Model.Name}}WhereClause{Field: field, Operator: ">", Value: value}
+}
+
+func ({{.Model.Name}}Query) CursorAfter(order []{{.Model.Name}}OrderByClause, values ...any) ({{.Model.Name}}WhereClause, error) {
+	return cursorAfter[{{.Model.Name}}WhereClause](order, values)
 }
 
 {{range $field := .Model.Fields}}

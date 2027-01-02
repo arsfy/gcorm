@@ -222,7 +222,7 @@ func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, base
 		var content []byte
 		var err error
 		if useFast {
-			content = emitQuery(metas[i], modelImport, plan)
+			content = emitQuery(metas[i], modelImport, plan, i == 0)
 		} else {
 			content, err = g.renderTemplate("query_"+model.Name, queryTmpl, map[string]any{
 				"Package":     g.pkg,
@@ -231,6 +231,7 @@ func (g *Generator) generateQueries(models []*ir.Model, metas []*modelMeta, base
 				"SetGoType":   setGoTypeForField,
 				"Lower":       toLowerFirst,
 				"ModelImport": modelImport,
+				"First":       i == 0,
 				"BoxInt64In":  plan.boxInt64In,
 			})
 			if err != nil {
@@ -868,7 +869,7 @@ func toLowerFirst(s string) string {
 func queryMember(m *ir.Model, name string) string {
 	member := toUpperFirst(name)
 	switch member {
-	case "Where", "OrderBy", "Include", "Take", "Skip", "AND", "OR", "NOT", "Cursor", "AllowAll":
+	case "Where", "OrderBy", "Include", "Take", "Skip", "AND", "OR", "NOT", "Cursor", "CursorAfter", "AllowAll":
 		for {
 			member += "Field"
 			if !slices.ContainsFunc(m.Fields, func(f *ir.Field) bool { return toUpperFirst(f.Name) == member }) {

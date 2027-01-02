@@ -731,7 +731,7 @@ func TestGenerateMappedNamesAreQuoted(t *testing.T) {
 	if !strings.Contains(query, `const MappedOddColColumn = "odd\"col"`) {
 		t.Errorf("query/mapped.go should escape @map column constants:\n%s", query)
 	}
-	if !strings.Contains(query, `Field: "odd\"col"`) {
+	if !strings.Contains(query, `MappedWhereClause{"odd\"col", "=", v}`) {
 		t.Errorf("query/mapped.go should escape column names in where clauses:\n%s", query)
 	}
 
