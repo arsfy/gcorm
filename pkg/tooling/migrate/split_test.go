@@ -150,3 +150,16 @@ INSERT INTO probe ("v;-- ""x") VALUES ('second');`
 		t.Fatalf("values = %q, err=%v", got, err)
 	}
 }
+
+func TestMySQLRollbackComments(t *testing.T) {
+	for _, s := range []string{"ROLLBACK -- done", "ROLLBACK # done", "ROLLBACK/*x*/WORK AND CHAIN /* end */"} {
+		if !mysqlEndsTransaction(s) {
+			t.Error(s)
+		}
+	}
+	for _, s := range []string{"ROLLBACK -- done\nTO s", "ROLLBACK /*! TO s */", "ROLLBACK /*x*/ TO SAVEPOINT s"} {
+		if mysqlEndsTransaction(s) {
+			t.Error(s)
+		}
+	}
+}

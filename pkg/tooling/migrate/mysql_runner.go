@@ -88,7 +88,34 @@ func mysqlEndsTransaction(stmt string) bool {
 	if !sqlKeywordAt(stmt, 0, "ROLLBACK") {
 		return false
 	}
-	words := strings.Fields(strings.ToUpper(stmt[len("ROLLBACK"):]))
+	// A successful ROLLBACK TO is not a transaction boundary. Ignore
+	// ordinary comments, but never assume executable comments are inert.
+	var words []string
+	for rest := stmt[len("ROLLBACK"):]; len(rest) > 0; {
+		rest = strings.TrimLeft(rest, " \t\r\n\f\v")
+		switch {
+		case rest == "":
+			break
+		case rest[0] == '#' || strings.HasPrefix(rest, "--") && (len(rest) == 2 || rest[2] <= ' '):
+			_, rest, _ = strings.Cut(rest, "\n")
+		case strings.HasPrefix(rest, "/*") && !strings.HasPrefix(rest, "/*!"):
+			var ok bool
+			_, rest, ok = strings.Cut(rest[2:], "*/")
+			if !ok {
+				return false
+			}
+		default:
+			n := 0
+			for n < len(rest) && sqlWordByte(rest[n]) {
+				n++
+			}
+			if n == 0 {
+				return false
+			}
+			words = append(words, strings.ToUpper(rest[:n]))
+			rest = rest[n:]
+		}
+	}
 	if len(words) > 0 && words[0] == "WORK" {
 		words = words[1:]
 	}
