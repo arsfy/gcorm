@@ -494,8 +494,11 @@ func runResolve(args []string) error {
 		return fmt.Errorf("usage: gco migrate resolve --applied|--rolled-back <migration_id> [--dir <path>] [--url <url>]")
 	}
 
+	if err := validateMigrationID(migrationId); err != nil {
+		return err
+	}
 	migPath := filepath.Join(migrationDir, migrationId)
-	if _, err := os.Stat(migPath); err != nil {
+	if info, err := os.Lstat(migPath); err != nil || !info.IsDir() {
 		return fmt.Errorf("migration %q not found in %s", migrationId, migrationDir)
 	}
 

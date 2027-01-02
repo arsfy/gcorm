@@ -458,3 +458,20 @@ func TestIncompleteMigrationRequiresManifest(t *testing.T) {
 	}
 	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='__gco_migrations'", "0")
 }
+
+func TestResolveSingleDirectory(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	dir := singleMigrationDir(t, "SELECT 1;")
+	for _, id := range []string{"", ".", "..", "../rebuild", "a/../rebuild", "a\\b", "/tmp", "C:other", "a\x00b"} {
+		if err := Resolve(t.Context(), db, "sqlite", dir, id, "applied"); err == nil {
+			t.Fatalf("accepted %q", id)
+		}
+		if err := runResolve([]string{"--applied", id, "--dir", dir}); err == nil {
+			t.Fatalf("CLI accepted %q", id)
+		}
+	}
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='__gco_migrations'", "0")
+	if err := Resolve(t.Context(), db, "sqlite", dir, "v1.2-fix", "rolled_back"); err != nil {
+		t.Fatal(err)
+	}
+}

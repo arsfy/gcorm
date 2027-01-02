@@ -204,13 +204,39 @@ func Status(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 	return statuses, nil
 }
 
+func validateMigrationID(id string) error {
+	if id == "." || !filepath.IsLocal(id) || strings.ContainsAny(id, "/\\:\x00") {
+		return fmt.Errorf("invalid migration ID %q: expected a single directory name", id)
+	}
+	return nil
+}
+
+func readMigrationSQL(dir, id string) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(filepath.Join(id, "up.sql"))
+}
+
 // Resolve updates __gco_migrations to mark migrationID as "applied" or "rolled_back".
 func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID, action string) (err error) {
 	if db == nil {
 		return fmt.Errorf("migrate resolve: nil database connection")
 	}
+	if err := validateMigrationID(migrationID); err != nil {
+		return err
+	}
 	if action != "applied" && action != "rolled_back" {
 		return fmt.Errorf("unsupported resolve action %q", action)
+	}
+	checksum := ""
+	data, err := readMigrationSQL(migrationDir, migrationID)
+	if err == nil {
+		checksum = checksumString(string(data))
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read up.sql for %q: %w", migrationID, err)
 	}
 	var locals []localMigration
 	if dialect == "postgresql" {
@@ -224,12 +250,6 @@ func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID
 		return err
 	}
 	defer session.finish(&err)
-
-	checksum := ""
-	upPath := filepath.Join(migrationDir, migrationID, "up.sql")
-	if data, err := os.ReadFile(upPath); err == nil {
-		checksum = checksumString(string(data))
-	}
 
 	return session.record(ctx, session, dialect, MigrationRecord{
 		ID:              migrationID,
