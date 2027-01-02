@@ -156,3 +156,11 @@ func TestMySQLMissingRequiredField(t *testing.T) {
 		}
 	}
 }
+
+func TestMySQLUppercaseContractions(t *testing.T) {
+	for _, prefix := range []string{"CAN'T", "DOESN'T", "Can't"} {
+		if n, ok := extractMySQLErrorNumber(prefix + " run 'Error 1062: text' Error 1213: deadlock"); !ok || n != 1213 {
+			t.Fatal(prefix, n, ok)
+		}
+	}
+}

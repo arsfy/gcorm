@@ -243,7 +243,7 @@ func maskMySQLQuotes(s string) string {
 			continue
 		}
 		// Preserve contractions such as "can't connect".
-		if q == '\'' && i > 0 && s[i-1] >= 'a' && s[i-1] <= 'z' {
+		if q == '\'' && i > 0 && (s[i-1] >= 'a' && s[i-1] <= 'z' || s[i-1] >= 'A' && s[i-1] <= 'Z') {
 			continue
 		}
 		b.WriteString(s[start:i])
