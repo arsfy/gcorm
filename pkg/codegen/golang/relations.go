@@ -457,8 +457,8 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 func emitRelationSource(w *codeWriter, mm *modelMeta, inc []includeSpec) {
 	n := mm.model.Name
 	w.line("\nfunc (b " + n + "QueryBuilder) relation(a " + n + "Actions, fields, columns []string) (*relationQuery[model." + n + "], error) {")
-	w.line("	if b.lock != 0 || b.take < 0 || b.skip < 0 {")
-	w.line("		return nil, fmt.Errorf(\"invalid relation lock or pagination\")")
+	w.line("	if b.lock != 0 {")
+	w.line("		return nil, fmt.Errorf(\"invalid relation lock\")")
 	w.line("	}")
 	w.line("	c := a.client")
 	w.line("	q := &relationQuery[model." + n + "]{c: c, table: quoted" + n + "Table(c), cols: quoted" + n + "Columns(c), take: b.take, limited: b.hasTake, skip: b.skip}")
@@ -467,7 +467,7 @@ func emitRelationSource(w *codeWriter, mm *modelMeta, inc []includeSpec) {
 	w.line("	if err := append" + n + "Where(&filter, c, \"\", b.wheres, &idx, &q.args); err != nil {")
 	w.line("		return nil, err")
 	w.line("	}")
-	w.line("	if err := appendOrderBy(&order, c, b.orderBys, quote" + n + "Field); err != nil {")
+	w.line("	if err := appendOrderBy(&order, c, b.orderBys, quote" + n + "Field, b.take, b.skip); err != nil {")
 	w.line("		return nil, err")
 	w.line("	}")
 	w.line("	q.filter, q.order = filter.String(), order.String()")

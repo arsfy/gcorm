@@ -1840,6 +1840,9 @@ func (a {{$model.Name}}Actions) FindMany(ctx context.Context, opts ...query.{{$m
 
 func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, includes []relationRequest, opts ...query.{{$model.Name}}QueryOption) ([]model.{{$model.Name}}, error) {
 	cfg := query.Apply{{$model.Name}}Options(opts)
+	if cfg.Take != nil && *cfg.Take < 0 || cfg.Skip != nil && *cfg.Skip < 0 {
+		return nil, fmt.Errorf("negative Take or Skip")
+	}
 	includes = addRelations(includes, cfg.Includes)
 	q := "SELECT "+quoted{{$model.Name}}Columns(a.client)+" FROM "+quoted{{$model.Name}}Table(a.client)
 	argIdx := 0
@@ -1912,15 +1915,15 @@ func (b {{$model.Name}}QueryBuilder) relation(a {{$model.Name}}Actions, fields, 
 	q := &relationQuery[model.{{$model.Name}}]{c: c, table: quoted{{$model.Name}}Table(c), cols: quoted{{$model.Name}}Columns(c)}
 	if cfg.Take != nil { q.limited, q.take = true, *cfg.Take }
 	if cfg.Skip != nil { q.skip = *cfg.Skip }
-	if b.lock != 0 || q.take < 0 || q.skip < 0 {
-		return nil, fmt.Errorf("invalid relation lock or pagination")
+	if b.lock != 0 {
+		return nil, fmt.Errorf("invalid relation lock")
 	}
 	var idx int
 	var err error
 	q.filter, q.args, err = build{{$model.Name}}Where(c, cfg.Wheres, &idx)
 	if err != nil { return nil, err }
 	var order strings.Builder
-	if err := appendOrderBy(&order, c, cfg.OrderBys, quote{{$model.Name}}Field); err != nil { return nil, err }
+	if err := appendOrderBy(&order, c, cfg.OrderBys, quote{{$model.Name}}Field, q.take, q.skip); err != nil { return nil, err }
 	q.order = order.String()
 	q.dest = scan{{$model.Name}}Dest(c, &q.item)
 	if len(b.includes) > 0 {

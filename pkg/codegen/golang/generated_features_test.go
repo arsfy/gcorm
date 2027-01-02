@@ -711,6 +711,9 @@ func TestWhereRejectsUnknownFieldsAndOperators(t *testing.T) {
 
 	checks := map[string]func() error{
 		"DeleteMany NOT unknown": func() error { _, err := c.Account.DeleteMany(ctx, query.Account.NOT(unknown)); return err },
+		"FindMany negative take": func() error { _, err := c.Account.FindMany(ctx, query.Account.Take(-1)); return err },
+		"FindMany negative skip": func() error { _, err := c.Account.FindMany(ctx, query.Account.Skip(-1)); return err },
+		"Query negative skip": func() error { _,err:=c.Account.Query().Skip(-1).Do(ctx);return err },
 		"FindMany bad operator":  func() error { _, err := c.Account.FindMany(ctx, badOp); return err },
 		"Count OR unknown": func() error {
 			_, err := c.Account.Count(ctx, query.Account.OR(query.Account.Tenant.Equals("t"), unknown))

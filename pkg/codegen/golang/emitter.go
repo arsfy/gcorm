@@ -1781,7 +1781,10 @@ func appendAggExpr(b *strings.Builder, fn, field string) {
 `
 
 const orderingHelpers = `
-func appendOrderBy[T ~struct{ Field, Direction string }](qb *strings.Builder, c *Client, orderBys []T, quote func(*Client, string) (string, error)) error {
+func appendOrderBy[T ~struct{ Field, Direction string }](qb *strings.Builder, c *Client, orderBys []T, quote func(*Client, string) (string, error), take, skip int) error {
+	if take < 0 || skip < 0 {
+		return fmt.Errorf("negative Take or Skip")
+	}
 	if len(orderBys) == 0 {
 		return nil
 	}
@@ -4656,7 +4659,7 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
 	w.line("\t\treturn \"\", nil, err")
 	w.line("\t}")
-	w.line("\tif err := appendOrderBy(&qb, a.client, orderBys, quote" + name + "Field); err != nil {")
+	w.line("\tif err := appendOrderBy(&qb, a.client, orderBys, quote" + name + "Field, take, skip); err != nil {")
 	w.line("\t\treturn \"\", nil, err")
 	w.line("\t}")
 	w.line("\tappendLimitOffset(&qb, a.client.dialect, take, hasTake, skip, hasSkip)")

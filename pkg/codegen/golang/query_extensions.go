@@ -113,9 +113,9 @@ func (c *Client) RawScan(ctx context.Context, statement string, scan func(*sql.R
 
 // All predicate layouts match. constantWhere returns 1 for true, -1
 // for false and 0 for row-dependent predicates.
-const predicateExtensions = `
 // Keep a single clause inline. Longer chains own a fresh slice so a builder
 // can be reused after deriving another update from it.
+const predicateExtensions = `
 type updateList[T any] struct {
 	one    [1]T
 	many   []T
@@ -308,9 +308,9 @@ const initInt64Bindings = `	if c.dialect == "mysql" || c.dialect == "sqlite" {
 	}
 `
 
-const int64BindingHelpers = `
 // Keep two immutable bindings per client so alternating IN lists can be reused.
 // Compare every ID because callers can modify Value between executions.
+const int64BindingHelpers = `
 type int64Bindings [2]struct {
 	values  []any
 	pending weak.Pointer[int64]
@@ -430,8 +430,8 @@ const predicateEnd = `	return c.appendLeafCondition(b, field, w.Field, w.Operato
 }
 `
 
-const upsertExtensions = `
 // MySQL handles the write in mysqlUpsert under a locking read.
+const upsertExtensions = `
 func (c *Client) execUpsert(ctx context.Context, op, statement string, args []any, affected *int64) error {
 	if c.dialect != "postgresql" && c.dialect != "sqlite" {
 		return fmt.Errorf("%s unsupported on %s", op, c.dialect)
