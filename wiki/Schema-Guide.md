@@ -36,7 +36,6 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
   schema   = "public"           // optional PostgreSQL default schema
-  schemas  = ["public", "aux"] // optional PostgreSQL multi-schema allowlist
 }
 
 generator client {
@@ -49,9 +48,9 @@ generator client {
 - **`provider`** *(required)*: `postgresql`, `mysql`, or `sqlite`.
 - **`url`**: literal string or `env("NAME")`. Prefer `env()` so credentials are
   never committed.
-- **`schema` / `schemas`** *(PostgreSQL only)*: default namespace and managed
-  schema allowlist. When `schemas` is set, every model `@@schema` and function
-  `schema` must appear in the list.
+- **`schema` / `schemas`** *(PostgreSQL only)*: choose either a default namespace
+  or a managed schema allowlist such as `schemas = ["public", "aux"]`. When
+  `schemas` is set, every model `@@schema` and function `schema` must appear in the list.
 
 ## Models & Scalar Types
 
@@ -74,11 +73,11 @@ model Post {
 | Schema Type | Go Type | Default SQL Mapping (PG / MySQL / SQLite) |
 | --- | --- | --- |
 | `String` | `string` | `TEXT` / `VARCHAR` / `TEXT` |
-| `Int` | `int32` | `INTEGER` |
+| `Int` | `int` | `INTEGER` |
 | `SmallInt` | `int16` | `SMALLINT` / `SMALLINT` / `INTEGER` |
 | `BigInt` | `int64` | `BIGINT` / `BIGINT` / `INTEGER` |
 | `Float` | `float64` | `DOUBLE PRECISION` / `DOUBLE` / `REAL` |
-| `Decimal` | `float64` | `DECIMAL` |
+| `Decimal` | `string` | `DECIMAL` |
 | `Boolean` | `bool` | `BOOLEAN` / `TINYINT(1)` / `INTEGER` |
 | `DateTime` | `time.Time` | `TIMESTAMP` / `DATETIME` / `DATETIME` |
 | `Bytes` | `[]byte` | `BYTEA` / `BLOB` / `BLOB` |
