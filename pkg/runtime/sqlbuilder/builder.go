@@ -450,12 +450,13 @@ func (b *Builder) Delete(table string) *Builder {
 
 // OnConflictDoNothing skips conflicting inserts. MySQL handles any unique
 // key via a self-assignment, which can fire UPDATE triggers. Supply at least
-// one column here or in Columns so the builder can choose a writable column.
+// one writable insert column. A conflict target may be a generated column,
+// so only use it as a fallback if no insert columns were specified.
 func (b *Builder) OnConflictDoNothing(columns ...string) *Builder {
 	b.inSet = false
 	if b.dialect == "mysql" {
 		col := b.insertCol
-		if len(columns) != 0 {
+		if col == "" && len(columns) != 0 {
 			col = columns[0]
 		}
 		if strings.TrimSpace(col) == "" {
@@ -464,6 +465,11 @@ func (b *Builder) OnConflictDoNothing(columns ...string) *Builder {
 			}
 			return b
 		}
+		col = strings.TrimSpace(col)
+		if len(col) >= 2 && col[0] == '`' && col[len(col)-1] == '`' {
+			col = strings.ReplaceAll(col[1:len(col)-1], "``", "`")
+		}
+		col = QuoteIdent("mysql", col)
 		b.writeSep()
 		b.writeString("ON DUPLICATE KEY UPDATE ")
 		b.writeString(col)
