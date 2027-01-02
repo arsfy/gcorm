@@ -411,3 +411,23 @@ func TestRunDefaultCommandContext(t *testing.T) {
 		t.Fatalf("output = %q", out.String())
 	}
 }
+
+func TestUpgradeRequiresSemverTag(t *testing.T) {
+	for _, tag := range []string{"v0.0.0", "v1.2.3-rc.1", "v12.2.3-0.beta+build.001"} {
+		if !releaseTag.MatchString(tag) {
+			t.Fatal(tag)
+		}
+	}
+	info := &debug.BuildInfo{Path: commandPath, Main: debug.Module{Path: modulePath, Version: "v1.0.0"}}
+	for _, tag := range []string{"latest", "v1.2", "1.2.3", "refs/tags/v1.0.0", "v1.2.3@main", "v01.1.2", "v1.0.0-01", "v1.0.0+a..b", "v1.0.0 rc", "v1.0.0\nx"} {
+		err := runWithBuildInfo(t.Context(), Options{
+			CheckLatest: func(context.Context, string, string, string) (versioncheck.Result, error) {
+				return versioncheck.Result{Latest: tag, UpdateAvailable: true}, nil
+			},
+			CommandContext: func(context.Context, string, ...string) *exec.Cmd { t.Fatal("unexpected install"); return nil },
+		}, info, true)
+		if err == nil || !strings.Contains(err.Error(), "invalid release tag") {
+			t.Fatalf("%q: %v", tag, err)
+		}
+	}
+}

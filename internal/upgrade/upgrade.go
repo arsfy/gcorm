@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime/debug"
 	"strings"
 
@@ -17,6 +18,14 @@ const (
 	commandPath = "github.com/arsfy/gcorm/cmd/gco"
 	releasesURL = "https://github.com/arsfy/gcorm/releases"
 )
+
+// Go release tags require a leading v. Numeric prerelease identifiers
+// follow the same no-leading-zero rule as the three core components.
+const number = `(0|[1-9][0-9]*)`
+const prerelease = `(` + number + `|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)`
+
+var releaseTag = regexp.MustCompile(`^v` + number + `\.` + number + `\.` + number +
+	`(-` + prerelease + `(\.` + prerelease + `)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 
 type Options struct {
 	InjectedVersion string
@@ -59,15 +68,16 @@ func runWithBuildInfo(ctx context.Context, opts Options, info *debug.BuildInfo, 
 	if latest == "" {
 		return fmt.Errorf("no GitHub release was found; upgrade manually from %s", releasesURL)
 	}
+	if !releaseTag.MatchString(latest) {
+		return fmt.Errorf("invalid release tag %q: expected vMAJOR.MINOR.PATCH", latest)
+	}
 	if !result.UpdateAvailable {
 		fmt.Fprintf(out, "gco is already up to date (%s)\n", current)
 		return nil
 	}
 
 	installSpec := installSpecForVersion(latest)
-	if latest != "" {
-		fmt.Fprintf(out, "upgrading gco %s -> %s\n", current, latest)
-	}
+	fmt.Fprintf(out, "upgrading gco %s -> %s\n", current, latest)
 
 	commandContext := opts.CommandContext
 	if commandContext == nil {
