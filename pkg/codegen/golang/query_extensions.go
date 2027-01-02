@@ -111,6 +111,8 @@ func (c *Client) RawScan(ctx context.Context, statement string, scan func(*sql.R
 }
 `
 
+// All predicate layouts match. constantWhere returns 1 for true, -1
+// for false and 0 for row-dependent predicates.
 const predicateExtensions = `
 // Keep a single clause inline. Longer chains own a fresh slice so a builder
 // can be reused after deriving another update from it.
@@ -142,7 +144,6 @@ func (l *updateList[T]) add(v []T) {
 	l.single = false
 }
 
-// All generated predicates have the same layout but retain distinct model types.
 type predicateData struct {
 	Field    string
 	Operator string
@@ -157,7 +158,6 @@ type predicateType interface {
 	}
 }
 
-// constantWhere returns 1 for true, -1 for false and 0 for row-dependent predicates.
 func constantWhere[W predicateType](clauses []W, or bool) int {
 	result := 1
 	if or {
@@ -194,7 +194,7 @@ func execMany[W predicateType](ctx context.Context, c *Client, op string, b *str
 	if len(wheres) == 1 && predicateData(wheres[0]) == (predicateData{Operator: "ALL"}) {
 		return c.execRowsAffected(ctx, op, b.String(), args)
 	}
-	if constantWhere(wheres, false) == 1 {
+	if len(wheres) == 1 && predicateData(wheres[0]) == (predicateData{}) || constantWhere(wheres, false) == 1 {
 		return 0, fmt.Errorf("%s: missing WHERE clause, use AllowAll() to write all rows", op)
 	}
 	b.WriteString(" WHERE ")

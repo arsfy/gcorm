@@ -167,6 +167,7 @@ func checkSingleWrite(t *testing.T, c *client.Client, dialect string) {
 	}
 	rejected(c.Entry.UpdateMany(ctx, nil, f.Value.Set(9)))
 	rejected(c.Entry.DeleteMany(ctx))
+	if n,err:=c.Entry.DeleteMany(ctx,query.EntryWhereClause{}); n!=0||err==nil||!strings.Contains(err.Error(),"AllowAll()"){t.Fatalf("zero predicate: %d, %v",n,err)}
 	rejected(c.Entry.Update().Set(f.Value.Set(9)).DoMany(ctx))
 	rejected(c.Entry.Delete().Where([]query.EntryWhereClause{}...).DoMany(ctx))
 	rejected(c.Entry.DeleteMany(ctx, f.OR(f.Id.Equals(1), f.AND())))
