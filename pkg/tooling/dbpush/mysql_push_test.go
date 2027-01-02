@@ -332,3 +332,26 @@ func TestPushMySQLNoDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPushMySQLNullDefaults(t *testing.T) {
+	db, dsn := openTestMySQLPushDB(t)
+	const schema = `datasource db {provider="mysql" url="unused"}
+model Item {
+ id Int @id
+ optional String?
+ literal String? @default("NULL")
+}`
+	pushTriggerSchema(t, db, dsn, schema, false)
+	requireTriggerNoop(t, db, dsn, schema)
+	live, err := IntrospectDatabase(t.Context(), db, "mysql", nil, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := findSQLiteTargetModel(live, "Item")
+	if item == nil || findFieldByColumn(item, "optional").Default != nil {
+		t.Fatal(item)
+	}
+	if def := findFieldByColumn(item, "literal").Default; def == nil || def.Value != "NULL" || !def.IsString {
+		t.Fatalf("%+v", def)
+	}
+}

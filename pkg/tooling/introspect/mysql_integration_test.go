@@ -55,6 +55,7 @@ func TestIntrospectMySQLSchemaCompiles(t *testing.T) {
 			id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			email VARCHAR(191) NOT NULL UNIQUE,
 			name VARCHAR(100),
+			literal VARCHAR(100) DEFAULT 'NULL',
 			active TINYINT(1) NOT NULL DEFAULT 1,
 			created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
 		) ENGINE=InnoDB`,
@@ -81,6 +82,9 @@ func TestIntrospectMySQLSchemaCompiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := string(data)
+	if strings.Count(content, `@default("NULL")`) != 1 {
+		t.Fatalf("expected only the literal NULL default:\n%s", content)
+	}
 	result := compiler.CompileFile("schema.gcorm", data)
 	if result.HasErrors() {
 		t.Fatalf("generated MySQL schema does not compile: %v\n%s", result.Errors, content)

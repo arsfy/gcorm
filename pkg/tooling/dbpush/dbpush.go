@@ -1535,7 +1535,9 @@ ORDER BY table_name`)
 
 func loadMySQLColumns(ctx context.Context, db sqlRunner, models map[string]*ir.Model, schema, targetSchema *ir.Schema, reviews mysqlColumnReviews) error {
 	rows, err := db.QueryContext(ctx, `
-SELECT c.table_name, c.column_name, c.is_nullable, c.data_type, c.column_type, c.column_default, c.extra,
+SELECT c.table_name, c.column_name, c.is_nullable, c.data_type, c.column_type,
+       CASE WHEN VERSION() LIKE '%MariaDB%' AND BINARY c.column_default = 'NULL'
+            THEN NULL ELSE c.column_default END, c.extra,
        c.column_comment <> '' OR (c.collation_name IS NOT NULL AND c.collation_name <> t.table_collation)
 FROM information_schema.columns c
 JOIN information_schema.tables t USING (table_schema, table_name)
