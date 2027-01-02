@@ -2480,7 +2480,9 @@ func (c *Client) scanAggregate(ctx context.Context, op, q string, args []any, fn
 // Reuse the exact quoted projection in GROUP BY without a slice or join.
 const groupCountHelpers = `
 func appendGroupFields(qb *strings.Builder, c *Client, fields []string, quote func(*Client, string) (string, error)) (string, error) {
-	qb.Grow(32)
+	if len(fields) == 0 {
+		return "", fmt.Errorf("GroupBy requires at least one field")
+	}
 	qb.WriteString("SELECT ")
 	start := qb.Len()
 	for i, field := range fields {
@@ -2494,10 +2496,7 @@ func appendGroupFields(qb *strings.Builder, c *Client, fields []string, quote fu
 		qb.WriteString(quoted)
 	}
 	projection := qb.String()[start:]
-	if len(fields) > 0 {
-		qb.WriteString(", ")
-	}
-	qb.WriteString("COUNT(*)")
+	qb.WriteString(", COUNT(*)")
 	return projection, nil
 }
 

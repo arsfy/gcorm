@@ -724,6 +724,8 @@ func TestWhereRejectsUnknownFieldsAndOperators(t *testing.T) {
 		"DeleteOne unknown":    func() error { _, err := c.Account.DeleteOne(ctx, unknown); return err },
 		"FindUnique unknown":   func() error { _, err := c.Account.FindUnique(ctx, unknown); return err },
 		"AggregateWhere bad":   func() error { _, err := c.Account.AggregateWhere(ctx, []query.AccountWhereClause{badOp}); return err },
+		"GroupByWhere empty": func() error { _, err := c.Account.GroupByWhere(ctx, nil, nil); return err },
+		"GroupBy empty": func() error { _, err := c.Account.GroupBy(ctx, []string{}); return err },
 		"GroupByWhere unknown": func() error { _, err := c.Account.GroupByWhere(ctx, []string{"tenant"}, []query.AccountWhereClause{unknown}); return err },
 		"NOT malformed": func() error {
 			_, err := c.Account.DeleteMany(ctx, query.AccountWhereClause{Field: "__NOT__", Value: "oops"})

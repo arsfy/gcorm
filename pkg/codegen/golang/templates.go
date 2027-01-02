@@ -2335,6 +2335,9 @@ func (a {{$model.Name}}Actions) GroupBy(ctx context.Context, fields []string, op
 // GroupByWhere performs a GROUP BY query over {{$model.Name}} records matching the
 // where clauses.
 func (a {{$model.Name}}Actions) GroupByWhere(ctx context.Context, fields []string, wheres []query.{{$model.Name}}WhereClause, opts ...query.{{$model.Name}}AggregateOption) ([]query.{{$model.Name}}GroupByResult, error) {
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("GroupBy requires at least one field")
+	}
 	selParts := make([]string, 0, len(fields)+1+len(opts))
 	groupFields := make([]string, len(fields))
 	for i, field := range fields {
