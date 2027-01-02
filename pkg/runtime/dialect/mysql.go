@@ -214,6 +214,14 @@ func classifyMySQLCode(err error, code uint16, msg string) *runtime.DBError {
 		return e
 	case 1048, 1364:
 		return gcoerr.Wrap(err, gcoerr.CodeNotNullViolation, "not-null constraint violated")
+	case 4025:
+		// MariaDB uses a different number from MySQL. Require its
+		// constraint diagnostic too, since server error numbers overlap.
+		text := strings.ToLower(maskMySQLQuotes(msg))
+		if !strings.Contains(text, "constraint ") || !strings.Contains(text, " failed for ") {
+			return nil
+		}
+		fallthrough
 	case 3819:
 		return gcoerr.Wrap(err, gcoerr.CodeCheckViolation, "check constraint violated")
 	case 1213:

@@ -164,3 +164,14 @@ func TestMySQLUppercaseContractions(t *testing.T) {
 		}
 	}
 }
+
+func TestMariaDBCheckViolation(t *testing.T) {
+	e := &mysql.MySQLError{Number: 4025, Message: "CONSTRAINT `qty` failed for `db`.`items`"}
+	if got := (MySQL{}).ClassifyError(e); got == nil || got.Code != gcoerr.CodeCheckViolation {
+		t.Fatal(got)
+	}
+	e.Message = "unrelated server error"
+	if got := (MySQL{}).ClassifyError(e); got != nil {
+		t.Fatal(got)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,11 +84,18 @@ func TestMySQLClassifyErrorAgainstServer(t *testing.T) {
 	})
 
 	t.Run("invalid CHECK definitions", func(t *testing.T) {
+		var version string
+		if err := db.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
 		for code, definition := range map[uint16]string{
 			3814: "CONSTRAINT positive CHECK (id > RAND())",
 			3820: "CONSTRAINT positive CHECK (id > price)",
 			3822: "CONSTRAINT positive CHECK (id > 0), CONSTRAINT positive CHECK (id < 100)",
 		} {
+			if strings.Contains(version, "MariaDB") {
+				code = map[uint16]uint16{3814: 1901, 3820: 1054, 3822: 1826}[code]
+			}
 			_, err := db.Exec("CREATE TABLE bad_check (id INT, " + definition + ")")
 			if e, ok := err.(*mysql.MySQLError); !ok || e.Number != code {
 				t.Fatalf("expected MySQL error %d, got %v", code, err)
