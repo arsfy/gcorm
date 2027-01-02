@@ -5,6 +5,7 @@ package migrate
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -552,6 +553,25 @@ func fieldTypeSignature(f *ir.Field) string {
 // Indexes
 // ---------------------------------------------------------------------------
 
+// InnoDB creates a non-unique index named after the constraint if no
+// suitable key exists. Leave that exact index to InnoDB while still needed.
+func implicitFKIndex(old, next *ir.Model, idx *ir.Index) bool {
+	if idx.IsUnique || len(idx.Fields) == 0 {
+		return false
+	}
+	for _, fk := range old.Relations {
+		if fk.ConstraintName != idx.Name || !slices.Equal(normalizeFieldNames(old, fk.Fields), idx.Fields) {
+			continue
+		}
+		for _, rel := range next.Relations {
+			if slices.Equal(normalizeFieldNames(next, rel.Fields), idx.Fields) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func compareIndexes(cs *Changeset, model string, oldSchema, newSchema *ir.Schema, oldM, newM *ir.Model) {
 	if len(oldM.Indexes)+len(newM.Indexes) == 0 {
 		return
@@ -591,6 +611,9 @@ func compareIndexes(cs *Changeset, model string, oldSchema, newSchema *ir.Schema
 				Details: indexDetails(ni),
 			})
 		case inOld && !inNew:
+			if provider == "mysql" && implicitFKIndex(oldM, newM, oi) {
+				continue
+			}
 			cs.add(Change{
 				Type: DropIndex, Model: model, OldValue: oi.Name,
 				Details: indexDetails(oi),
@@ -1427,6 +1450,16 @@ func mapFKRelations(schema *ir.Schema, model *ir.Model, rels []*ir.Relation) map
 			fk := foreignKey{Relation: normalizedRelation(schema, model, r)}
 			if target := findModel(schema, r.ToModel); target != nil {
 				fk.ToSchema = target.Schema
+			}
+			// InnoDB enforces NO ACTION immediately. MariaDB reports the
+			// same default as RESTRICT, even when no action was specified.
+			if schemaProvider(schema) == "mysql" {
+				if fk.OnDelete == "RESTRICT" {
+					fk.OnDelete = "NO ACTION"
+				}
+				if fk.OnUpdate == "RESTRICT" {
+					fk.OnUpdate = "NO ACTION"
+				}
 			}
 			m[fkKey(fk)] = fk
 		}

@@ -295,3 +295,22 @@ model Item {
 		t.Fatal(got, err)
 	}
 }
+
+func TestPushMySQLImplicitForeignKeyIndex(t *testing.T) {
+	db, dsn := openTestMySQLPushDB(t)
+	const schema = `datasource db {provider="mysql" url="unused"}
+model User {
+ id Int @id
+ orders Order[]
+}
+model Order {
+ id Int @id
+ userId Int @map("user_id")
+ user User @relation(fields:[userId],references:[id])
+}`
+	pushTriggerSchema(t, db, dsn, schema, false)
+	requireTriggerNoop(t, db, dsn, schema)
+	execTriggerSQL(t, db, "CREATE INDEX manual ON `Order`(id,user_id)")
+	_, err := Push(t.Context(), db, Options{SchemaFS: triggerFS(schema), DatabaseURL: dsn})
+	requireEmbeddedRefusal(t, err, "DropIndex Order.manual")
+}
