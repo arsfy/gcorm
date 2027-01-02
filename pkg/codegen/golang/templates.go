@@ -148,9 +148,8 @@ var {{.Model.Name}} = {{.Model.Name}}Query{
 
 // {{.Model.Name}}WhereClause represents a WHERE condition for {{.Model.Name}}.
 type {{.Model.Name}}WhereClause struct {
-	Field    string
-	Operator string
-	Value    any
+	Field, Operator string
+	Value           any
 }
 
 func (w {{.Model.Name}}WhereClause) apply{{.Model.Name}}Query(c *{{.Model.Name}}QueryConfig) {
@@ -158,10 +157,7 @@ func (w {{.Model.Name}}WhereClause) apply{{.Model.Name}}Query(c *{{.Model.Name}}
 }
 
 // {{.Model.Name}}OrderByClause represents an ORDER BY clause for {{.Model.Name}}.
-type {{.Model.Name}}OrderByClause struct {
-	Field     string
-	Direction string // "ASC" or "DESC"
-}
+type {{.Model.Name}}OrderByClause struct{ Field, Direction string }
 
 func (o {{.Model.Name}}OrderByClause) apply{{.Model.Name}}Query(c *{{.Model.Name}}QueryConfig) {
 	c.OrderBys = append(c.OrderBys, o)

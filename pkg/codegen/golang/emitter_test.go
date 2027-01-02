@@ -449,9 +449,19 @@ func TestE2ECursorAfter(t *testing.T) {
 	if err != nil {t.Fatal(err)}
 	rows, err = c.User.FindMany(ctx, desc, order[0])
 	if err != nil || len(rows)!=1 || rows[0].Id!="d" {t.Fatal(rows,err)}
-	for _, values := range [][]any{nil,{1},{1,nil},{1,(*string)(nil)},{1,"b",2}} {
-		if _,err:=q.CursorAfter(order,values...);err==nil {t.Fatal(values)}
+	for _, values := range [][]any{
+		nil, {1}, {1, nil}, {1, (*string)(nil)}, {1, []byte(nil)}, {1, "b", 2},
+		{sql.NullInt64{Int64: 1}, "a"}, {1, sql.NullString{}}, {1, &sql.NullString{}},
+		{sql.Null[int]{}, "a"}, {1, &sql.Null[string]{}}, {sql.NullTime{}, "a"},
+	} {
+		if _, err := q.CursorAfter(order, values...); err == nil {t.Errorf("accepted cursor %#v", values)}
 	}
+	after, err = q.CursorAfter(order, sql.Null[int]{V: 3, Valid: true}, &sql.NullString{String: "a", Valid: true})
+	if err != nil {t.Fatal(err)}
+	rows, err = c.User.FindMany(ctx, after, order[0], order[1])
+	if err != nil || len(rows) != 3 || rows[0].Id != "b" {t.Fatal(rows, err)}
+	type businessValue struct{ Valid bool }
+	if _, err := q.CursorAfter(order, 0, businessValue{}); err != nil {t.Fatal(err)}
 	if _,err:=q.CursorAfter(nil);err==nil {t.Fatal("empty cursor")}
 	order[0].Direction = "bad"
 	if _,err:=q.CursorAfter(order,1,"a");err==nil {t.Fatal("direction")}

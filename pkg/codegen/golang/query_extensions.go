@@ -15,8 +15,13 @@ func cursorAfter[W ~struct {
 	}
 	for i := len(order) - 1; i >= 0; i-- {
 		key := struct{ Field, Direction string }(order[i])
-		v := reflect.ValueOf(values[i])
-		if key.Field == "" || !v.IsValid() || (v.Kind() == reflect.Pointer || v.Kind() == reflect.Slice) && v.IsNil() {
+		v := reflect.Indirect(reflect.ValueOf(values[i]))
+		null := !v.IsValid() || v.Kind() == reflect.Slice && v.IsNil()
+		if v.Kind() == reflect.Struct && v.Type().PkgPath() == "database/sql" {
+			valid := v.FieldByName("Valid")
+			null = valid.Kind() == reflect.Bool && !valid.Bool()
+		}
+		if key.Field == "" || null {
 			return W{}, fmt.Errorf("CursorAfter requires a field and non-null value at index %d", i)
 		}
 		op := ">"
@@ -28,13 +33,12 @@ func cursorAfter[W ~struct {
 			return W{}, fmt.Errorf("invalid cursor direction %q", key.Direction)
 		}
 		cmp := W{key.Field, op, values[i]}
-		if i == len(order)-1 {
-			tail = cmp
-		} else {
+		if i < len(order)-1 {
 			eq := W{key.Field, "=", values[i]}
 			next := W{"__AND__", "", []W{eq, tail}}
-			tail = W{"__OR__", "", []W{cmp, next}}
+			cmp = W{"__OR__", "", []W{cmp, next}}
 		}
+		tail = cmp
 	}
 	return tail, nil
 }
