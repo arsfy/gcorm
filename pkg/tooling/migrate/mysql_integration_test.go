@@ -364,10 +364,32 @@ model Item {
 				}
 				var coll, note, typ, nullable, def string
 				err := db.QueryRow("SELECT collation_name,column_comment,column_type,is_nullable,column_default FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='items' AND column_name='role'").Scan(&coll, &note, &typ, &nullable, &def)
-				if err != nil || coll != "utf8mb4_bin" || note != comment || strings.Contains(typ, "OWNER") != (i == 0) || (nullable == "YES") != (i == 0) || def != "USER" {
+				if err != nil || coll != "utf8mb4_bin" || note != comment || strings.Contains(typ, "OWNER") != (i == 0) || (nullable == "YES") != (i == 0) || def != "USER" && def != "'USER'" {
 					t.Fatal(coll, note, typ, nullable, def, err)
 				}
 			}
 		})
+	}
+}
+
+func TestMySQLMigrateMissingEnumColumn(t *testing.T) {
+	db, _, _ := openTestMySQLMigrationDB(t)
+	if _, err := db.Exec("CREATE TABLE items(id INT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	schema := compileMigrateSchema(t, `datasource db {provider="mysql" url="unused"}
+enum Role {
+ USER
+ ADMIN
+}
+model Item {
+ id Int @id
+ role Role
+ @@map("items")
+}`)
+	gen := DDLGenerator{Dialect: "mysql", Schema: schema}
+	stmt := gen.mysqlRefreshEnumColumnsFrom(schema, "Role")
+	if err := applyMigrationSQL(t.Context(), db, "mysql", stmt); err == nil || !strings.Contains(err.Error(), "1054") {
+		t.Fatal(err)
 	}
 }

@@ -19,7 +19,9 @@ func (g DDLGenerator) mysqlModifyColumn(table string, f *ir.Field) string {
 	column := columnName(f)
 	head := g.quoteID(column) + " " + g.columnSQLType(f)
 	tail := strings.TrimPrefix(def, head)
-	return fmt.Sprintf(`SET @gco_enum_ddl = (
+	// Missing metadata falls back to the static MODIFY so the server names
+	// the missing table or column instead of trying to PREPARE NULL.
+	return fmt.Sprintf(`SET @gco_enum_ddl = COALESCE((
   SELECT CONCAT(%s,
     IFNULL(CONCAT(' CHARACTER SET ', CHARACTER_SET_NAME, ' COLLATE ', COLLATION_NAME), ''),
     %s, ' COMMENT ',
@@ -28,11 +30,11 @@ func (g DDLGenerator) mysqlModifyColumn(table string, f *ir.Field) string {
       QUOTE(COLUMN_COMMENT)))
   FROM information_schema.COLUMNS
   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s
-);
+), %s);
 PREPARE gco_enum_modify FROM @gco_enum_ddl;
 EXECUTE gco_enum_modify;
 DEALLOCATE PREPARE gco_enum_modify;
-SET @gco_enum_ddl = NULL;`, mysqlDDLText(prefix+head), mysqlDDLText(tail), mysqlDDLText(table), mysqlDDLText(column))
+SET @gco_enum_ddl = NULL;`, mysqlDDLText(prefix+head), mysqlDDLText(tail), mysqlDDLText(table), mysqlDDLText(column), mysqlDDLText(prefix+def))
 }
 
 // Avoid introducing a second layer of backslash escapes in PREPARE input.
