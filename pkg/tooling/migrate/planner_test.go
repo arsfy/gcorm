@@ -1980,3 +1980,28 @@ func TestDiffWithoutTargetDatasource(t *testing.T) {
 		}
 	}
 }
+
+func TestExplicitForeignKeyRename(t *testing.T) {
+	schema := func(name string) *ir.Schema {
+		child := testModel("Post", testField("authorId", "Int"))
+		fk := testRelation("Post", "User", []string{"authorId"}, []string{"id"})
+		fk.ConstraintName = name
+		child.Relations = []*ir.Relation{fk}
+		return testSchema(child, testModel("User", testField("id", "Int")))
+	}
+	old, next := schema("old_fk"), schema("new_fk")
+	if cs := Diff(old, schema("")); len(cs.Changes) != 0 {
+		t.Fatal(cs.Changes)
+	}
+	cs := Diff(old, next)
+	if len(cs.Changes) != 2 || cs.Changes[0].Type != DropFK || cs.Changes[1].Type != AddFK {
+		t.Fatal(cs.Changes)
+	}
+	for _, dialect := range []string{"postgresql", "mysql", "sqlite"} {
+		gen := DDLGenerator{Dialect: dialect, Schema: next}
+		up, down := gen.GenerateUp(cs), gen.GenerateDown(cs)
+		if !strings.Contains(up, "new_fk") || !strings.Contains(down, "old_fk") {
+			t.Error(dialect, up, down)
+		}
+	}
+}

@@ -1401,6 +1401,13 @@ func compareForeignKeys(cs *Changeset, model string, oldSchema, newSchema *ir.Sc
 		nr, inNew := newMap[k]
 
 		switch {
+		case inOld && inNew:
+			// An unnamed target does not claim the database's constraint name.
+			if nr.ConstraintName == "" || nr.ConstraintName == coalesce(or.ConstraintName, DefaultForeignKeyNameFor(schemaProvider(newSchema, oldSchema), model, or.Fields)) {
+				continue
+			}
+			cs.add(Change{Type: DropFK, Model: model, OldValue: or.ToModel, Details: fkDetails(or), Rollback: SafeRollback})
+			cs.add(Change{Type: AddFK, Model: model, NewValue: nr.ToModel, Details: fkDetails(nr)})
 		case inNew && !inOld:
 			cs.add(Change{
 				Type: AddFK, Model: model, NewValue: nr.ToModel,

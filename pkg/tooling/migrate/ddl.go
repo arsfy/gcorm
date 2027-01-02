@@ -469,7 +469,11 @@ func (g DDLGenerator) createTableDefinitionSQL(model *ir.Model, schemaName, tabl
 			}
 			localFields := g.quoteIDs(normalizeFieldNames(model, rel.Fields))
 			refFields := g.quoteIDs(normalizeFieldNames(target, rel.References))
-			fk := fmt.Sprintf("  FOREIGN KEY (%s) REFERENCES %s (%s)",
+			key := "FOREIGN KEY"
+			if rel.ConstraintName != "" {
+				key = "CONSTRAINT " + g.quoteID(rel.ConstraintName) + " " + key
+			}
+			fk := fmt.Sprintf("  %s (%s) REFERENCES %s (%s)", key,
 				strings.Join(localFields, ", "), g.quoteID(refTable), strings.Join(refFields, ", "))
 			fk += foreignKeyActions(rel.OnDelete, rel.OnUpdate)
 			cols = append(cols, fk)
