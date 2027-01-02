@@ -314,3 +314,21 @@ model Order {
 	_, err := Push(t.Context(), db, Options{SchemaFS: triggerFS(schema), DatabaseURL: dsn})
 	requireEmbeddedRefusal(t, err, "DropIndex Order.manual")
 }
+
+func TestPushMySQLNoDatabase(t *testing.T) {
+	_, dsn := openTestMySQLPushDB(t)
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DBName = ""
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn := mysqlPushConn(t, db)
+	if _, err := acquireMySQLPushLock(t.Context(), conn); err == nil || !strings.Contains(err.Error(), "no default MySQL database selected") {
+		t.Fatal(err)
+	}
+}
