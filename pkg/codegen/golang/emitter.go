@@ -2418,7 +2418,9 @@ func appendAggregates[T ~struct{ Fn, Field string }](qb *strings.Builder, c *Cli
 	}
 	return fns, fields, nil
 }
+` + aggregateScans
 
+const aggregateScans = `
 func validAggregateFn(fn string) (string, error) {
 	upper := strings.ToUpper(fn)
 	switch upper {
@@ -2435,7 +2437,14 @@ func newAggregateDest(fn string) any {
 	return new(any)
 }
 
-func storeAggregate(fn, field string, dest any, avg, sum map[string]*float64, minVals, maxVals map[string]any) {
+func aggregateValue(v any, field string, binary []string) any {
+	if b, ok := v.([]byte); ok && !slices.Contains(binary, field) {
+		return string(b)
+	}
+	return v
+}
+
+func storeAggregate(fn, field string, dest any, binary []string, avg, sum map[string]*float64, minVals, maxVals map[string]any) {
 	switch fn {
 	case "AVG", "SUM":
 		v := dest.(*sql.NullFloat64)
@@ -2453,9 +2462,7 @@ func storeAggregate(fn, field string, dest any, avg, sum map[string]*float64, mi
 		if v == nil {
 			return
 		}
-		if b, ok := v.([]byte); ok {
-			v = string(b)
-		}
+		v = aggregateValue(v, field, binary)
 		if fn == "MIN" {
 			minVals[field] = v
 		} else {
@@ -2466,7 +2473,7 @@ func storeAggregate(fn, field string, dest any, avg, sum map[string]*float64, mi
 `
 
 const scanAggregateHelper = `
-func (c *Client) scanAggregate(ctx context.Context, op, q string, args []any, fns, aggFields []string) (int64, map[string]*float64, map[string]*float64, map[string]any, map[string]any, error) {
+func (c *Client) scanAggregate(ctx context.Context, op, q string, args []any, fns, aggFields, binary []string) (int64, map[string]*float64, map[string]*float64, map[string]any, map[string]any, error) {
 	var count int64
 	avg := make(map[string]*float64)
 	sum := make(map[string]*float64)
@@ -2481,7 +2488,7 @@ func (c *Client) scanAggregate(ctx context.Context, op, q string, args []any, fn
 		return 0, nil, nil, nil, nil, fmt.Errorf("%s: %w", op, c.dbError(err))
 	}
 	for i, field := range aggFields {
-		storeAggregate(fns[i], field, scanDest[i+1], avg, sum, minVals, maxVals)
+		storeAggregate(fns[i], field, scanDest[i+1], binary, avg, sum, minVals, maxVals)
 	}
 	return count, avg, sum, minVals, maxVals, nil
 }
@@ -2561,8 +2568,10 @@ func scanGroupCounts[W predicateType](ctx context.Context, c *Client, table stri
 }
 `
 
+// Each destination is *any, *int64 or *sql.NullFloat64. A successful Scan
+// replaces all values, including NULLs, before the group is consumed.
 const groupHelpers = groupCountHelpers + `
-func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fields, fns, aggFields []string, onRow func(map[string]any, int64, map[string]*float64, map[string]*float64, map[string]any, map[string]any)) error {
+func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fields, fns, aggFields, binary []string, onRow func(map[string]any, int64, map[string]*float64, map[string]*float64, map[string]any, map[string]any)) error {
 	rows, err := c.executor.QueryContext(ctx, q, args...)
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, c.dbError(err))
@@ -2581,15 +2590,6 @@ func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fiel
 		scanDest = append(scanDest, aggDest[i])
 	}
 	for rows.Next() {
-		clear(groupVals)
-		count = 0
-		for i, fn := range fns {
-			if fn == "AVG" || fn == "SUM" {
-				*aggDest[i].(*sql.NullFloat64) = sql.NullFloat64{}
-			} else {
-				*aggDest[i].(*any) = nil
-			}
-		}
 		if err := rows.Scan(scanDest...); err != nil {
 			return fmt.Errorf("%s scan: %w", op, c.dbError(err))
 		}
@@ -2599,14 +2599,10 @@ func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fiel
 		minVals := make(map[string]any)
 		maxVals := make(map[string]any)
 		for i, f := range fields {
-			v := groupVals[i]
-			if b, ok := v.([]byte); ok {
-				v = string(b)
-			}
-			group[f] = v
+			group[f] = aggregateValue(groupVals[i], f, binary)
 		}
 		for i, field := range aggFields {
-			storeAggregate(fns[i], field, aggDest[i], avg, sum, minVals, maxVals)
+			storeAggregate(fns[i], field, aggDest[i], binary, avg, sum, minVals, maxVals)
 		}
 		onRow(group, count, avg, sum, minVals, maxVals)
 	}
@@ -5516,7 +5512,7 @@ func emitAggregate(w *codeWriter, mm *modelMeta) {
 	w.line("\t}")
 	w.str("\tcount, avg, sum, minVals, maxVals, err := a.client.scanAggregate(ctx, \"")
 	w.str(name)
-	w.line(".Aggregate\", qb.String(), args, fns, aggFields)")
+	w.line(".Aggregate\", qb.String(), args, fns, aggFields, " + binaryColumns(mm.model) + ")")
 	w.line("\tif err != nil {")
 	w.line("\t\treturn nil, err")
 	w.line("\t}")
@@ -5581,7 +5577,7 @@ func emitGroupBy(w *codeWriter, mm *modelMeta, encodeFn string) {
 	w.line("GroupByResult{}")
 	w.str("\tif err := a.client.scanGroupBy(ctx, \"")
 	w.str(name)
-	w.line(".GroupBy\", qb.String(), args, fields, fns, aggFields, func(group map[string]any, count int64, avg, sum map[string]*float64, minVals, maxVals map[string]any) {")
+	w.line(".GroupBy\", qb.String(), args, fields, fns, aggFields, " + binaryColumns(mm.model) + ", func(group map[string]any, count int64, avg, sum map[string]*float64, minVals, maxVals map[string]any) {")
 	w.str("\t\tresults = append(results, query.")
 	w.str(name)
 	w.line("GroupByResult{Group: group, Count: count, Avg: avg, Sum: sum, Min: minVals, Max: maxVals})")

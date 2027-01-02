@@ -505,6 +505,7 @@ var (
 		"columnCSV":         columnCSV,
 		"scanFields":        scanFieldsStr,
 		"columnName":        columnName,
+		"binaryColumns":     binaryColumns,
 		"isNumeric":         isNumericField,
 		"uniqueFields":      uniqueFields,
 		"sqliteRowID":       sqliteRowID,
@@ -1295,4 +1296,19 @@ func quotedGoStrings(values []string) string {
 		quoted[i] = fmt.Sprintf("%q", v)
 	}
 	return strings.Join(quoted, ", ")
+}
+
+// Aggregate scans use *any, so only the schema can distinguish a binary
+// field from text or a decimal returned as []byte by the driver.
+func binaryColumns(m *ir.Model) string {
+	var names []string
+	for _, f := range m.Fields {
+		if f.ScalarType == "Bytes" && !f.IsList {
+			names = append(names, columnName(f))
+		}
+	}
+	if len(names) == 0 {
+		return "nil"
+	}
+	return "[]string{" + quotedGoStrings(names) + "}"
 }

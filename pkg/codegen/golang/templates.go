@@ -650,53 +650,7 @@ func (c *Client) buildLeafCondition(field, operator string, value any, encode fu
 	}
 }
 
-func validAggregateFn(fn string) (string, error) {
-	upper := strings.ToUpper(fn)
-	switch upper {
-	case "AVG", "SUM", "MIN", "MAX":
-		return upper, nil
-	}
-	return "", fmt.Errorf("invalid aggregate function %q", fn)
-}
-
-// newAggregateDest returns the scan destination for an aggregate: AVG/SUM scan
-// as numbers, MIN/MAX keep the column's own type (time, string, decimal, ...).
-func newAggregateDest(fn string) any {
-	if fn == "AVG" || fn == "SUM" {
-		return new(sql.NullFloat64)
-	}
-	return new(any)
-}
-
-func storeAggregate(fn, field string, dest any, avg, sum map[string]*float64, minVals, maxVals map[string]any) {
-	switch fn {
-	case "AVG", "SUM":
-		v := dest.(*sql.NullFloat64)
-		if !v.Valid {
-			return
-		}
-		f := v.Float64
-		if fn == "AVG" {
-			avg[field] = &f
-		} else {
-			sum[field] = &f
-		}
-	default:
-		v := *dest.(*any)
-		if v == nil {
-			return
-		}
-		if b, ok := v.([]byte); ok {
-			v = string(b)
-		}
-		if fn == "MIN" {
-			minVals[field] = v
-		} else {
-			maxVals[field] = v
-		}
-	}
-}
-
+` + aggregateScans + `
 var (
 	cuidCounter     atomic.Uint32
 	cuidFingerprint = newCUIDFingerprint()
@@ -2267,7 +2221,7 @@ func (a {{$model.Name}}Actions) AggregateWhere(ctx context.Context, wheres []que
 		return nil, fmt.Errorf("{{$model.Name}}.Aggregate: %w", a.client.dbError(err))
 	}
 	for i, opt := range opts {
-		storeAggregate(fns[i], opt.Field, scanDest[i+1], result.Avg, result.Sum, result.Min, result.Max)
+		storeAggregate(fns[i], opt.Field, scanDest[i+1], {{binaryColumns $model}}, result.Avg, result.Sum, result.Min, result.Max)
 	}
 	return result, nil
 }
@@ -2345,14 +2299,10 @@ func (a {{$model.Name}}Actions) GroupByWhere(ctx context.Context, fields []strin
 			return nil, fmt.Errorf("{{$model.Name}}.GroupBy scan: %w", a.client.dbError(err))
 		}
 		for i, f := range fields {
-			v := groupVals[i]
-			if b, ok := v.([]byte); ok {
-				v = string(b)
-			}
-			r.Group[f] = v
+			r.Group[f] = aggregateValue(groupVals[i], f, {{binaryColumns $model}})
 		}
 		for i, opt := range opts {
-			storeAggregate(fns[i], opt.Field, aggDest[i], r.Avg, r.Sum, r.Min, r.Max)
+			storeAggregate(fns[i], opt.Field, aggDest[i], {{binaryColumns $model}}, r.Avg, r.Sum, r.Min, r.Max)
 		}
 		results = append(results, r)
 	}

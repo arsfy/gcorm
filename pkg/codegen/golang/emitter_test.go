@@ -302,6 +302,13 @@ model Rollup {
   @@map("ExClUdEd")
 }
 
+model Payload {
+  id Int @id
+  body Bytes @map("body_bytes")
+  label String
+  @@map("payloads")
+}
+
 model Defaults {
   id    Int @id @default(autoincrement())
   tag   String @unique @default("entry")
@@ -346,7 +353,7 @@ model Defaults {
 	if err != nil {
 		t.Fatalf("generated SQLite E2E tests failed: %v\n%s", err, output)
 	}
-	for _, name := range []string{"TestConditionalDefaults", "TestE2ECountsAndExec", "TestE2EExcludedTable", "TestE2EDefaultConflictTarget"} {
+	for _, name := range []string{"TestE2EBinaryAggregates", "TestConditionalDefaults", "TestE2ECountsAndExec", "TestE2EExcludedTable", "TestE2EDefaultConflictTarget"} {
 		if !bytes.Contains(output, []byte("--- PASS: "+name+" (")) {
 			t.Fatalf("missing SQLite result for %s\n%s", name, output)
 		}
@@ -420,6 +427,39 @@ func openTestSQLiteClient(t *testing.T) *client.Client {
 	c := client.New(db, client.WithDialect("sqlite"))
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+func TestE2EBinaryAggregates(t *testing.T) {
+	c := openTestSQLiteClient(t)
+	ctx := t.Context()
+	for _, stmt := range []string{
+		"CREATE TABLE payloads(id INTEGER PRIMARY KEY, body_bytes BLOB, label TEXT)",
+		"INSERT INTO payloads VALUES (1,x'00ff','a'), (2,x'fe00','b')",
+	} {
+		if _, err := c.RawExec(ctx, stmt); err != nil { t.Fatal(err) }
+	}
+	const col = query.PayloadBodyColumn
+	opts := []query.PayloadAggregateOption{{Fn:"min",Field:col},{Fn:"max",Field:col},{Fn:"min",Field:"label"}}
+	agg, err := c.Payload.Aggregate(ctx, opts...)
+	if err != nil { t.Fatal(err) }
+	check := func(value any, want string) {
+		t.Helper()
+		b, ok := value.([]byte)
+		if !ok || string(b) != want { t.Fatalf("got %T %v, want binary %q", value, value, want) }
+	}
+	check(agg.Min[col], "\x00\xff")
+	check(agg.Max[col], "\xfe\x00")
+	if agg.Min["label"] != "a" { t.Fatal(agg.Min) }
+	groups, err := c.Payload.GroupBy(ctx, []string{col}, opts...)
+	if err != nil || len(groups) != 2 { t.Fatal(groups, err) }
+	for _, group := range groups {
+		label, ok := group.Min["label"].(string)
+		if !ok { t.Fatalf("label = %T", group.Min["label"]) }
+		want := map[string]string{"a":"\x00\xff", "b":"\xfe\x00"}[label]
+		check(group.Group[col], want)
+		check(group.Min[col], want)
+		check(group.Max[col], want)
+	}
 }
 
 func TestConditionalDefaults(t *testing.T) {
