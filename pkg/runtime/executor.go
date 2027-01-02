@@ -178,9 +178,6 @@ func (db *DB) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx
 		if !completed && !tx.done.Load() {
 			_ = tx.Rollback()
 		}
-		if p := recover(); p != nil {
-			panic(p)
-		}
 	}()
 
 	if err := fn(tx); err != nil {

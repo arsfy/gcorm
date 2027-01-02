@@ -339,10 +339,14 @@ func TestTxRollbackOnPanic(t *testing.T) {
 	defer rawDB.Close()
 
 	dialect := &mockDialect{name: "test"}
-	db := NewDB(rawDB, dialect)
+	spy := &atomicSpyLogger{}
+	db := NewDB(rawDB, dialect, WithLogger(spy))
 
 	defer func() {
 		r := recover()
+		if spy.calls.Load() != 2 {
+			t.Errorf("expected begin and one rollback, got %d log calls", spy.calls.Load())
+		}
 		if r == nil {
 			t.Error("expected panic to be re-raised")
 		}
