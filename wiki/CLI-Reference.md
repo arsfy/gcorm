@@ -81,12 +81,12 @@ gco db push --schema schema --force
 
 ### `gco introspect`
 
-Export a live database catalog to `<output>/schema.gcorm` and verify that the
+Export a live database catalog to a directory or `.gcorm` file and verify that the
 exported schema compiles. Does not accept `--config`. See
 [Reverse export](DB-Push.md#reverse-export).
 
 ```sh
-gco introspect --url "$DATABASE_URL" [--provider <p>] [--schema <path>] [--output <dir>]
+gco introspect --url "$DATABASE_URL" [--provider <p>] [--schema <path>] [--output <path>]
 ```
 
 | Flag | Default | Description |
@@ -94,7 +94,7 @@ gco introspect --url "$DATABASE_URL" [--provider <p>] [--schema <path>] [--outpu
 | `--url <dsn>` | *(required)* | Database connection string |
 | `--provider <p>` | auto-detected | `postgresql`, `mysql`, or `sqlite` |
 | `--schema <path>` | — | Prior project supplying logical names, `@@unmanagedIndex`, `sqlFile()`, and `seed` definitions |
-| `--output <dir>` | `schema` | Output directory (use a fresh directory) |
+| `--output <path>` | `schema` | Directory (writes `schema.gcorm`) or explicit `.gcorm` file. Existing schema files are replaced. |
 
 **Preserved catalog features:** scalar/native types (`@db.*`), arrays, enums
 with `@map`/`@@map`, defaults (`autoincrement()`, `uuid()`, `now()`,

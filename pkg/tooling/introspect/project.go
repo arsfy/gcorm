@@ -14,10 +14,19 @@ import (
 	"github.com/arsfy/gcorm/pkg/schema/parser"
 )
 
+// Keep directory semantics for existing directories and trailing separators.
+func schemaOutput(output string) (dir, filename string) {
+	if strings.EqualFold(filepath.Ext(output), ".gcorm") {
+		if info, err := os.Stat(output); err != nil || !info.IsDir() {
+			return filepath.Dir(output), filepath.Base(output)
+		}
+	}
+	return output, "schema.gcorm"
+}
+
 // Verify the exact output in memory before writing it. Only references in
 // the new project may copy bytes from the original, trusted source set.
-func writeProject(dir, content string, sources map[string][]byte) error {
-	const filename = "schema.gcorm"
+func writeProject(dir, filename, content string, sources map[string][]byte) error {
 	ds, err := parser.ParseMulti(map[string][]byte{filename: []byte(content)})
 	if err != nil {
 		return fmt.Errorf("parse generated project: %w", err)

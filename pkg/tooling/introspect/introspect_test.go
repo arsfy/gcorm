@@ -972,7 +972,7 @@ func TestProjectReservesSQLNamesAndFiltersSeedDependencies(t *testing.T) {
 		Name: "Initial", Mode: "Once", Source: "seed.sql", DependsOn: []string{"Note", "Missing", "Count"},
 	}}}
 	source := GenerateProject("postgresql", "public", live, prior)
-	if err := writeProject(t.TempDir(), source, map[string][]byte{"seed.sql": []byte("INSERT INTO notes VALUES(1);")}); err != nil {
+	if err := writeProject(t.TempDir(), "schema.gcorm", source, map[string][]byte{"seed.sql": []byte("INSERT INTO notes VALUES(1);")}); err != nil {
 		t.Fatalf("%s\n%v", source, err)
 	}
 	for _, want := range []string{"model Count2", "model Initial2", "dependsOn = [Note, Count]", `cannot reconstruct dependency "Missing" of Initial`} {
@@ -1010,5 +1010,42 @@ func TestFunctionVolatilityExport(t *testing.T) {
 	src := GenerateProject("postgresql", "public", live, &ir.Schema{Functions: []*ir.Function{&prev}})
 	if !strings.Contains(src, `sqlFile("score.sql")`) || !strings.Contains(src, "volatility = Immutable") {
 		t.Fatal(src)
+	}
+}
+
+func TestIntrospectOutputPath(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "test.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE notes(id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "existing.gcorm"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ output, want string }{
+		{"schema.gcorm", "schema.gcorm"},
+		{"sub/inventory.gcorm", "sub/inventory.gcorm"},
+		{"directory", "directory/schema.gcorm"},
+		{"existing.gcorm", "existing.gcorm/schema.gcorm"},
+		{"new.gcorm/", "new.gcorm/schema.gcorm"},
+	} {
+		t.Run(tc.output, func(t *testing.T) {
+			out := root + string(filepath.Separator) + filepath.FromSlash(tc.output)
+			if err := Run([]string{"--url", path, "--output", out}); err != nil {
+				t.Fatal(err)
+			}
+			src, err := os.ReadFile(filepath.Join(root, tc.want))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result := compiler.CompileFile(filepath.Base(tc.want), src); result.HasErrors() || len(result.Schema.Models) != 1 {
+				t.Fatalf("bad export: %v\n%s", result.Errors, src)
+			}
+		})
 	}
 }

@@ -191,7 +191,7 @@ seed Init {
 	const file = "sql/init.sql"
 	sources := map[string][]byte{file: []byte(`INSERT INTO "Item" VALUES (1);`), "unused.sql": []byte("unused")}
 	dir := t.TempDir()
-	if err := writeProject(dir, content, sources); err != nil {
+	if err := writeProject(dir, "schema.gcorm", content, sources); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "unused.sql")); !os.IsNotExist(err) {
@@ -202,7 +202,7 @@ seed Init {
 	if err := os.WriteFile(dst, edited, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeProject(dir, content, sources); err == nil || !strings.Contains(err.Error(), "overwrite") {
+	if err := writeProject(dir, "schema.gcorm", content, sources); err == nil || !strings.Contains(err.Error(), "overwrite") {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(dst)
@@ -212,7 +212,7 @@ seed Init {
 	dir = t.TempDir()
 	outside := t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(dir, "sql")); err == nil {
-		if err := writeProject(dir, content, sources); err == nil {
+		if err := writeProject(dir, "schema.gcorm", content, sources); err == nil {
 			t.Fatal("followed symlink")
 		}
 		if _, err := os.Stat(filepath.Join(outside, "init.sql")); !os.IsNotExist(err) {

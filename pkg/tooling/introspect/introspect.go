@@ -161,10 +161,11 @@ func Run(args []string) error {
 		dbSchema = schema.Datasource.Schema
 	}
 	content := GenerateProject(provider, dbSchema, schema, target)
-	if err := writeProject(output, content, sqlSources); err != nil {
+	dir, filename := schemaOutput(output)
+	if err := writeProject(dir, filename, content, sqlSources); err != nil {
 		return err
 	}
-	fmt.Printf("Introspected %d table(s) into %s\n", len(schema.Models), filepath.Join(output, "schema.gcorm"))
+	fmt.Printf("Introspected %d table(s) into %s\n", len(schema.Models), filepath.Join(dir, filename))
 	return nil
 }
 
