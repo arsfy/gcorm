@@ -376,6 +376,12 @@ func TestPostgresLockedScriptSessionCommands(t *testing.T) {
 		"SELECT pg_advisory_unlock(2824262875)", "RESET /* settings */ ALL",
 		"SET ROLE other", "SET LOCAL ROLE other", "SET SESSION ROLE other", "RESET ROLE",
 		"SET SESSION AUTHORIZATION other",
+		"DO $$ BEGIN PERFORM pg_advisory_unlock_all(); END $$",
+		`do language plpgsql $body$ BEGIN IF true THEN PERFORM pg_catalog."pg_advisory_unlock"(2824262875); END IF; END $body$`,
+		"DO 'BEGIN PERFORM pg_advisory_unlock_all /* comment */ (); END' LANGUAGE plpgsql",
+		"DO $$ BEGIN SET ROLE other; END $$",
+		"DO $$ BEGIN NULL; RESET ALL; END $$",
+		"DO $$ BEGIN IF true THEN DISCARD ALL; END IF; END $$",
 	} {
 		if _, _, err := splitPostgresScript("VACUUM; "+stmt, true); err == nil {
 			t.Errorf("accepted %s", stmt)
@@ -386,6 +392,12 @@ func TestPostgresLockedScriptSessionCommands(t *testing.T) {
 		"SELECT 1 /* pg_advisory_unlock_all() */", "SET LOCAL lock_timeout = '1s'",
 		"ALTER SYSTEM RESET ALL", "SELECT pg_advisory_unlock_all FROM logs",
 		"CREATE FUNCTION f() RETURNS text AS $$SELECT 'SET ROLE'$$ LANGUAGE sql",
+		"DO $$ BEGIN RAISE NOTICE 'pg_advisory_unlock_all()'; /* SET ROLE other */ END $$",
+		"DO $fn$ BEGIN PERFORM $q$pg_advisory_unlock_all()$q$; END $fn$ LANGUAGE plpgsql",
+		"DO 'BEGIN RAISE NOTICE ''RESET ALL''; END'",
+		"DO $$ BEGIN UPDATE t SET role = 'admin'; END $$",
+		"DO $$ BEGIN -- pg_advisory_unlock_all()\n NULL; END $$",
+		"DO $$ # don't parse as SQL $$ LANGUAGE plpython3u",
 	} {
 		if _, _, err := splitPostgresScript(stmt, true); err != nil {
 			t.Errorf("%s: %v", stmt, err)
@@ -414,4 +426,24 @@ func TestPostgresRestoreDeploymentSession(t *testing.T) {
 		p.check(path, "SHOW search_path")
 		p.check("0", "SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'")
 	}
+}
+
+func TestPostgresMigrationDOUnlockPreflight(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	ctx := t.Context()
+	conn, release, err := lockDeployment(ctx, p.db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	script := "CREATE TABLE started(id int); VACUUM started; DO $$ BEGIN PERFORM pg_advisory_unlock_all(); END $$"
+	err = applyPostgresScript(ctx, conn, script, func(migrationRunner, string) error {
+		t.Fatal("history written before preflight completed")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "migration lock") {
+		t.Fatalf("expected lock guard, got %v", err)
+	}
+	p.check("true", "SELECT (to_regclass('started') IS NULL)::text")
+	p.check("false", "SELECT pg_try_advisory_xact_lock(2824262875)::text")
 }

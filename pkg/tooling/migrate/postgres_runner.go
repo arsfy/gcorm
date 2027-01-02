@@ -83,12 +83,17 @@ func splitPostgresScript(src string, locked bool) ([]string, int, error) {
 	start, commit := -1, 0
 	first, second, _ := strings.Cut(requiresCommitStartComment, "\n")
 	sawFirst, prelude := false, false
-	finish := func(end int) {
+	finish := func(end int) error {
 		if start < 0 {
-			return
+			return nil
+		}
+		if err := guard.checkDO(); err != nil {
+			return err
 		}
 		statements = append(statements, strings.TrimSpace(src[start:end]))
 		start = -1
+		guard = postgresSessionGuard{}
+		return nil
 	}
 	err := pgsql.Scan(src, func(t pgsql.Token) error {
 		if t.Comment {
@@ -105,9 +110,7 @@ func splitPostgresScript(src string, locked bool) ([]string, int, error) {
 			return nil
 		}
 		if t.Text == ";" {
-			finish(t.Start)
-			guard = postgresSessionGuard{}
-			return nil
+			return finish(t.Start)
 		}
 		if start < 0 {
 			start = t.Start
@@ -120,19 +123,60 @@ func splitPostgresScript(src string, locked bool) ([]string, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	finish(len(src))
+	if err := finish(len(src)); err != nil {
+		return nil, 0, err
+	}
 	return statements, commit, nil
 }
 
-// Only command prefixes and direct function calls in executable SQL matter.
-// pgsql.Scan keeps string literals and function bodies as individual tokens.
+// Inspect executable SQL, including anonymous blocks. CREATE FUNCTION
+// bodies and ordinary literals are data at the time the statement runs.
 type postgresSessionGuard struct {
-	prev string
-	head [3]string
-	n    int
+	prev           string
+	head           [3]string
+	n              int
+	body, language string
+}
+
+// LANGUAGE can follow the body. Wait for the entire DO statement before
+// scanning it, and don't apply SQL lexical rules to other languages.
+// This checks direct calls, not dynamically constructed queries or callees.
+func (g *postgresSessionGuard) checkDO() error {
+	if g.body == "" || g.language != "" && !strings.EqualFold(g.language, "plpgsql") {
+		return nil
+	}
+	var inner postgresSessionGuard
+	return pgsql.Scan(g.body, func(t pgsql.Token) error {
+		if t.Comment {
+			return nil
+		}
+		// A PL/pgSQL statement can also start immediately after a
+		// control-flow keyword, without a preceding semicolon.
+		switch {
+		case t.Text == ";", strings.EqualFold(t.Text, "BEGIN"), strings.EqualFold(t.Text, "THEN"),
+			strings.EqualFold(t.Text, "ELSE"), strings.EqualFold(t.Text, "LOOP"):
+			inner = postgresSessionGuard{}
+			return nil
+		}
+		return inner.check(t.Text)
+	})
 }
 
 func (g *postgresSessionGuard) check(token string) error {
+	if g.head[0] == "DO" {
+		switch {
+		case strings.EqualFold(g.prev, "LANGUAGE"):
+			g.language = strings.Trim(token, `"'`)
+		case token[0] == '$' && len(token) > 1:
+			// Scan already matched the opening and closing tags.
+			n := strings.IndexByte(token[1:], '$') + 2
+			g.body = token[n : len(token)-n]
+		case token[0] == '\'':
+			g.body = strings.ReplaceAll(token[1:len(token)-1], "''", "'")
+		}
+		g.prev = token
+		return nil
+	}
 	if token == "(" && (strings.EqualFold(g.prev, "pg_advisory_unlock_all") || strings.EqualFold(g.prev, "pg_advisory_unlock") ||
 		g.prev == `"pg_advisory_unlock_all"` || g.prev == `"pg_advisory_unlock"`) {
 		return fmt.Errorf("%s would compromise the PostgreSQL migration lock", g.prev)
