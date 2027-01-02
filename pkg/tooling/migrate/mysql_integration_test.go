@@ -319,3 +319,55 @@ func TestMySQLMigrateRestoresAutocommitBetweenScripts(t *testing.T) {
 		t.Fatal(rows, applied, err)
 	}
 }
+
+func TestMySQLMigrateEnumColumnAttributes(t *testing.T) {
+	for _, mode := range []string{"STRICT_TRANS_TABLES", "NO_BACKSLASH_ESCAPES"} {
+		t.Run(mode, func(t *testing.T) {
+			db, _, _ := openTestMySQLMigrationDB(t)
+			db.SetMaxOpenConns(1)
+			old := compileMigrateSchema(t, `datasource db { provider="mysql" url="unused" }
+enum Role {
+ USER
+ ADMIN
+}
+model Item {
+ id Int @id
+ role Role @default(USER)
+ @@map("items")
+}`)
+			next := compileMigrateSchema(t, `datasource db { provider="mysql" url="unused" }
+enum Role {
+ USER
+ ADMIN
+ OWNER
+}
+model Item {
+ id Int @id
+ role Role? @default(USER)
+ @@map("items")
+}`)
+			const comment = "it's \\ a; note"
+			if _, err := db.Exec("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("CREATE TABLE items(id INT PRIMARY KEY, role ENUM('USER','ADMIN') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'USER' COMMENT 'it''s \\ a; note')"); err != nil {
+				t.Fatal(err)
+			}
+			gen := DDLGenerator{Dialect: "mysql", Schema: next}
+			cs := Diff(old, next)
+			for i, script := range []string{gen.GenerateUp(cs), gen.GenerateDown(cs)} {
+				if _, err := db.Exec("SET SESSION sql_mode='" + mode + "'"); err != nil {
+					t.Fatal(err)
+				}
+				if err := applyMigrationSQL(t.Context(), db, "mysql", script); err != nil {
+					t.Fatal(err, script)
+				}
+				var coll, note, typ, nullable, def string
+				err := db.QueryRow("SELECT collation_name,column_comment,column_type,is_nullable,column_default FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='items' AND column_name='role'").Scan(&coll, &note, &typ, &nullable, &def)
+				if err != nil || coll != "utf8mb4_bin" || note != comment || strings.Contains(typ, "OWNER") != (i == 0) || (nullable == "YES") != (i == 0) || def != "USER" {
+					t.Fatal(coll, note, typ, nullable, def, err)
+				}
+			}
+		})
+	}
+}

@@ -192,7 +192,7 @@ func runDiff(args []string) error {
 			}
 			destructiveOps = append(destructiveOps, desc)
 		}
-		if c.Rollback == ReviewRequired {
+		if c.Rollback == ReviewRequired || dialect == "mysql" && c.Type == AlterEnum {
 			reviewRequired = true
 		}
 	}
@@ -240,6 +240,9 @@ func runDiff(args []string) error {
 		}
 		if c.Field != "" {
 			fmt.Printf(".%s", c.Field)
+		}
+		if dialect == "mysql" && c.Type == AlterEnum {
+			fmt.Print(" [REVIEW REQUIRED: MODIFY reads live COLLATE and COMMENT; verify other column attributes]")
 		}
 		if c.Rollback == DestructiveRollback {
 			fmt.Printf(" [DESTRUCTIVE]")

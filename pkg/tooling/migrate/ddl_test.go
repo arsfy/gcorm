@@ -174,8 +174,8 @@ func TestDDLAlterEnumMySQLRefreshesColumns(t *testing.T) {
 	change := Change{Type: AlterEnum, Model: "Role"}
 
 	got := DDLGenerator{Dialect: "mysql", Schema: schema}.changeToUp(change, &Changeset{})
-	want := "ALTER TABLE `users` MODIFY COLUMN `role` ENUM('USER', 'ADMIN') NOT NULL;"
-	if got != want {
+	want := "ALTER TABLE \x60users\x60 MODIFY COLUMN \x60role\x60 ENUM(''USER'', ''ADMIN'')"
+	if !strings.Contains(got, want) || !strings.Contains(got, " NOT NULL") || !strings.Contains(got, "COLLATION_NAME") || !strings.Contains(got, "COLUMN_COMMENT") {
 		t.Fatalf("mysql alter enum SQL = %q, want %q", got, want)
 	}
 
@@ -850,8 +850,8 @@ func TestDDLChangeToDownEnums(t *testing.T) {
 			Enums:  []*ir.Enum{{Name: "Role", Values: []*ir.EnumValue{{Name: "USER"}, {Name: "LEGACY"}}}},
 		}}
 		got := DDLGenerator{Dialect: "mysql"}.changeToDown(Change{Type: AlterEnum, Model: "Role"}, cs)
-		want := "ALTER TABLE `users` MODIFY COLUMN `role` ENUM('USER', 'LEGACY') NOT NULL;"
-		if got != want {
+		want := "ALTER TABLE \x60users\x60 MODIFY COLUMN \x60role\x60 ENUM(''USER'', ''LEGACY'')"
+		if !strings.Contains(got, want) || !strings.Contains(got, " NOT NULL") {
 			t.Fatalf("changeToDown(AlterEnum) = %q, want %q", got, want)
 		}
 	})
@@ -924,7 +924,7 @@ func TestDDLMySQLRollbackKeepsOldEnumValues(t *testing.T) {
 	newSchema := testSchema(testModel("users", testField("id", "Int"), &newField))
 	newSchema.Enums = []*ir.Enum{{Name: "Role", Values: []*ir.EnumValue{{Name: "USER"}, {Name: "ADMIN"}}}}
 	down := (DDLGenerator{Dialect: "mysql", Schema: newSchema}).GenerateDown(Diff(old, newSchema))
-	if strings.Contains(down, "'ADMIN'") || !strings.Contains(down, "ENUM('USER')") {
+	if strings.Contains(down, "'ADMIN'") || !strings.Contains(down, "ENUM(''USER'')") {
 		t.Fatalf("rollback must not reintroduce new enum values when restoring nullability:\n%s", down)
 	}
 }

@@ -3,6 +3,7 @@ package dbpush
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -498,6 +499,14 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 		return nil, fmt.Errorf("acquire mysql connection: %w", err)
 	}
 	defer conn.Close()
+	// Failed enum DDL may leave a prepared statement and SQL text on the
+	// session. Release the advisory lock before discarding that connection.
+	var enumDDL bool
+	defer func() {
+		if enumDDL && err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
 
 	if !opts.DisableLock {
 		lockName, lockErr := acquireMySQLPushLock(ctx, conn)
@@ -561,6 +570,7 @@ func pushCompiledMySQL(ctx context.Context, db *sql.DB, targetSchema *ir.Schema,
 		return nil, err
 	}
 	for _, stmt := range stmts {
+		enumDDL = enumDDL || strings.HasPrefix(stmt, "SET @gco_enum_ddl")
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			return result, fmt.Errorf("execute SQL %s after applying %d MySQL statement(s); earlier DDL may be committed: %w", statementSummary(stmt), len(result.AppliedStatements), err)
 		}

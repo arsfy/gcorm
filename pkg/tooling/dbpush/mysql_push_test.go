@@ -272,3 +272,26 @@ model Post {
 	})
 	requireEmbeddedRefusal(t, err, "DropColumn users.bio [destructive]")
 }
+
+func TestPushMySQLEnumAttributes(t *testing.T) {
+	db, dsn := openTestMySQLPushDB(t)
+	const schema = `datasource db {provider="mysql" url="unused"}
+enum Role {
+ USER
+ ADMIN
+}
+model Item {
+ id Int @id
+ role Role @default(USER)
+ @@map("items")
+}`
+	pushTriggerSchema(t, db, dsn, schema, false)
+	execTriggerSQL(t, db, "ALTER TABLE items MODIFY role ENUM('USER','ADMIN') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'USER' COMMENT 'do not lose'")
+	next := strings.Replace(schema, " ADMIN", " ADMIN\n OWNER", 1)
+	pushTriggerSchema(t, db, dsn, next, true)
+	requireTriggerNoop(t, db, dsn, next)
+	var got string
+	if err := db.QueryRow("SELECT CONCAT(collation_name,'/',column_comment) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='items' AND column_name='role'").Scan(&got); err != nil || got != "utf8mb4_bin/do not lose" {
+		t.Fatal(got, err)
+	}
+}

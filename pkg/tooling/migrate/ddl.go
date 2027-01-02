@@ -394,14 +394,6 @@ func (g DDLGenerator) mysqlRefreshEnumColumnsFrom(schema *ir.Schema, enumName st
 	if schema == nil {
 		return ""
 	}
-	enumType := "TEXT"
-	if enum := findEnum(schema, enumName); enum != nil {
-		values := make([]string, len(enum.Values))
-		for i, value := range enum.Values {
-			values[i] = quoteSQLString(enumValueLabel(value))
-		}
-		enumType = "ENUM(" + strings.Join(values, ", ") + ")"
-	}
 	g.Schema = schema
 	var statements []string
 	for _, m := range schema.Models {
@@ -409,14 +401,7 @@ func (g DDLGenerator) mysqlRefreshEnumColumnsFrom(schema *ir.Schema, enumName st
 			if f.Type != ir.FieldKindEnum || f.EnumType != enumName {
 				continue
 			}
-			parts := []string{g.quoteID(columnName(f)), enumType}
-			if !f.IsOptional {
-				parts = append(parts, "NOT NULL")
-			}
-			if g.hasDatabaseDefault(f) {
-				parts = append(parts, "DEFAULT "+g.defaultExprForField(f))
-			}
-			statements = append(statements, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", g.quoteID(m.TableName()), strings.Join(parts, " ")))
+			statements = append(statements, g.mysqlModifyColumn(m.TableName(), f))
 		}
 	}
 	return strings.Join(statements, "\n")
@@ -521,7 +506,7 @@ func (g DDLGenerator) alterTypeSQL(c Change) string {
 		return g.postgresAlterTypeSQL(tbl, col, newType, c)
 	case "mysql":
 		if c.NewField != nil {
-			return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", tbl, g.columnDefForModify(c.NewField))
+			return g.mysqlModifyColumn(c.Model, c.NewField)
 		}
 		return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s %s;", tbl, col, newType)
 	default: // sqlite
@@ -671,7 +656,7 @@ func (g DDLGenerator) alterNullSQL(c Change) string {
 		return fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET NOT NULL;", tbl, col)
 	case "mysql":
 		if c.NewField != nil {
-			return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", tbl, g.columnDefForModify(c.NewField))
+			return g.mysqlModifyColumn(c.Model, c.NewField)
 		}
 		return fmt.Sprintf("-- MySQL: nullability change requires the full column definition for %s.%s", c.Model, c.Field)
 	default: // sqlite
