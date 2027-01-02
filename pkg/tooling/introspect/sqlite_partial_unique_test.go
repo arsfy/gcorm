@@ -60,3 +60,36 @@ func TestIntrospectSQLitePartialUniqueRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestIntrospectSQLiteForeignKeyRoundTrip(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "source.db")
+	db, err := sql.Open("sqlite", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE parents(id INTEGER PRIMARY KEY);
+CREATE TABLE children(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) ON DELETE SET NULL ON UPDATE NO ACTION);`); err != nil {
+		t.Fatal(err)
+	}
+	output := t.TempDir()
+	if err := Run([]string{"--url", source, "--output", output}); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "target.db")
+	fresh, err := sql.Open("sqlite", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	for _, noop := range []bool{false, true} {
+		result, err := dbpush.Push(t.Context(), fresh, dbpush.Options{SchemaFS: os.DirFS(output), DatabaseURL: target})
+		if err != nil || result.Noop != noop {
+			t.Fatalf("push: %+v, %v", result, err)
+		}
+	}
+	var del, update string
+	if err := fresh.QueryRow(`SELECT on_delete, on_update FROM pragma_foreign_key_list('children')`).Scan(&del, &update); err != nil || del != "SET NULL" || update != "NO ACTION" {
+		t.Fatal(del, update, err)
+	}
+}

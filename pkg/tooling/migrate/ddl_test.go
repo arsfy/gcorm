@@ -999,3 +999,18 @@ func TestDDLMySQLModifyColumnOmitsInlineUnique(t *testing.T) {
 		}
 	})
 }
+
+func TestDDLForeignKeyActions(t *testing.T) {
+	for _, dialect := range []string{"postgresql", "mysql"} {
+		g := DDLGenerator{Dialect: dialect}
+		sql := g.addFKSQL(Change{Model: "child", Details: map[string]string{
+			"fields": "parent_id", "references": "id", "toModel": "parent", "onDelete": "SetNull", "onUpdate": "NoAction",
+		}})
+		if !strings.Contains(sql, " ON DELETE SET NULL ON UPDATE NO ACTION;") {
+			t.Fatal(sql)
+		}
+	}
+	if got := foreignKeyActions("SetDefault", "Cascade"); got != " ON DELETE SET DEFAULT ON UPDATE CASCADE" {
+		t.Fatal(got)
+	}
+}

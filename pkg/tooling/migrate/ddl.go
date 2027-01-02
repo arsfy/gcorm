@@ -485,12 +485,7 @@ func (g DDLGenerator) createTableDefinitionSQL(model *ir.Model, schemaName, tabl
 			refFields := g.quoteIDs(normalizeFieldNames(target, rel.References))
 			fk := fmt.Sprintf("  FOREIGN KEY (%s) REFERENCES %s (%s)",
 				strings.Join(localFields, ", "), g.quoteID(refTable), strings.Join(refFields, ", "))
-			if onDelete := strings.TrimSpace(rel.OnDelete); onDelete != "" {
-				fk += " ON DELETE " + onDelete
-			}
-			if onUpdate := strings.TrimSpace(rel.OnUpdate); onUpdate != "" {
-				fk += " ON UPDATE " + onUpdate
-			}
+			fk += foreignKeyActions(rel.OnDelete, rel.OnUpdate)
 			cols = append(cols, fk)
 		}
 	}
@@ -1081,13 +1076,18 @@ func (g DDLGenerator) addFKSQL(c Change) string {
 	sql := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)",
 		tbl, constraintName, strings.Join(localFields, ", "),
 		refTable, strings.Join(refFields, ", "))
-	if onDelete := strings.TrimSpace(c.Details["onDelete"]); onDelete != "" {
-		sql += " ON DELETE " + onDelete
+	return sql + foreignKeyActions(c.Details["onDelete"], c.Details["onUpdate"]) + ";"
+}
+
+func foreignKeyActions(onDelete, onUpdate string) string {
+	var sql string
+	if action := normalizeReferentialAction(onDelete); action != "" {
+		sql += " ON DELETE " + action
 	}
-	if onUpdate := strings.TrimSpace(c.Details["onUpdate"]); onUpdate != "" {
-		sql += " ON UPDATE " + onUpdate
+	if action := normalizeReferentialAction(onUpdate); action != "" {
+		sql += " ON UPDATE " + action
 	}
-	return sql + ";"
+	return sql
 }
 
 func (g DDLGenerator) orderedChanges(cs *Changeset) []Change {
