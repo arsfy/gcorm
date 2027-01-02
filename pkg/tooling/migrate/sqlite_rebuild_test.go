@@ -220,3 +220,33 @@ func TestSQLiteReplayIndexPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteCheckRebuild(t *testing.T) {
+	plain := testSchema(testModel("items", testField("id", "Int")))
+	checked := testSchema(testModel("items", testField("id", "Int")))
+	checked.Models[0].Checks = []*ir.Check{{Name: "positive", Expression: "id > 0"}}
+	for _, add := range []bool{true, false} {
+		before, after := plain, checked
+		if !add {
+			before, after = checked, plain
+		}
+		db := openSQLiteMigrationDB(t)
+		gen := DDLGenerator{Dialect: "sqlite", Schema: before}
+		applySQLiteMigration(t, db, gen.GenerateUp(Diff(nil, before)))
+		applySQLiteMigration(t, db, "INSERT INTO items VALUES (1)")
+		cs := Diff(before, after)
+		gen.Schema = after
+		check := func(script string, enforced bool) {
+			t.Helper()
+			applySQLiteMigration(t, db, script)
+			checkSQLiteMigrationString(t, db, "SELECT count(*) FROM items WHERE id = 1", "1")
+			_, err := db.Exec("INSERT INTO items VALUES (-1)")
+			if (err != nil) != enforced || err != nil && !strings.Contains(err.Error(), "positive") {
+				t.Fatalf("expected positive check enforced=%t, got %v", enforced, err)
+			}
+			applySQLiteMigration(t, db, "DELETE FROM items WHERE id = -1")
+		}
+		check(gen.GenerateUp(cs), add)
+		check(gen.GenerateDown(cs), !add)
+	}
+}

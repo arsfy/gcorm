@@ -168,7 +168,7 @@ func sqliteRebuildTables(cs *Changeset) map[string]bool {
 
 func sqliteRequiresRebuild(c Change) bool {
 	switch c.Type {
-	case DropColumn, AlterType, AlterNull, AlterDefault, AddUnique, DropUnique, ChangePK, AddFK, DropFK:
+	case DropColumn, AlterType, AlterNull, AlterDefault, AddUnique, DropUnique, ChangePK, AddFK, DropFK, AddCheck, DropCheck:
 		return true
 	case AddColumn:
 		// SQLite only accepts constant defaults in ALTER TABLE ADD COLUMN.
@@ -445,7 +445,7 @@ func (g DDLGenerator) createTableDefinitionSQL(model *ir.Model, schemaName, tabl
 		cols = append(cols, fmt.Sprintf("  PRIMARY KEY (%s)", strings.Join(quoted, ", ")))
 	}
 
-	if g.Dialect == "postgresql" {
+	if g.Dialect == "postgresql" || g.Dialect == "sqlite" {
 		for _, check := range model.Checks {
 			cols = append(cols, fmt.Sprintf("  CONSTRAINT %s CHECK (%s)", g.quoteID(check.Name), check.Expression))
 		}
