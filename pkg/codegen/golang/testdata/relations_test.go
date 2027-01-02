@@ -85,6 +85,11 @@ func checkRelations(t *testing.T, db *sql.DB, dialect string) {
 		if len(rows) != 6 || rows[0].Author == nil || rows[0].Author.Profile == nil || rows[0].Author.Profile.Id != 11 || rows[2].Author == nil || rows[2].Author.Profile != nil {
 			return fmt.Errorf("incorrect nested result: %v", rows)
 		}
+		rows[0].Author.Id = 99
+		rows[0].Author.Profile.Id = 100
+		if a := rows[1].Author; a == nil || a.Id != 1 || a.Profile == nil || a.Profile.Id != 11 {
+			return fmt.Errorf("shared author or profile after mutation: %+v", a)
+		}
 		return nil
 	})
 	if err != nil {

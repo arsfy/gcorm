@@ -322,8 +322,19 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 	var rowsOut []T
 	var owners []int
 	var totals []int64
+	var heads, links []int
 	if counts != nil {
 		totals = make([]int64, len(keys))
+	} else if len(keys) != len(parents) {
+		heads = make([]int, len(keys))
+		links = make([]int, len(parents))
+		for i := range parents {
+			if k, ok := key(&parents[i]); ok {
+				j := index[k]
+				links[i] = heads[j]
+				heads[j] = i + 1
+			}
+		}
 	}
 	var n int64
 	var ordinal int
@@ -389,12 +400,27 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 				totals[owner] = n
 			} else {
 				if rowsOut == nil {
-					hint := min(1024, len(keys))
+					hint := min(1024, len(parents))
 					rowsOut = make([]T, 0, hint)
 					owners = make([]int, 0, hint)
 				}
-				rowsOut = append(rowsOut, q.item)
-				owners = append(owners, owner)
+				if heads != nil {
+					owner = heads[owner] - 1
+				}
+				for {
+					rowsOut = append(rowsOut, q.item)
+					owners = append(owners, owner)
+					if links == nil || links[owner] == 0 {
+						break
+					}
+					owner = links[owner] - 1
+					var zero T
+					q.item = zero
+					if err := rows.Scan(dest...); err != nil {
+						rows.Close()
+						return q.c.dbError(err)
+					}
+				}
 			}
 		}
 		if err := rows.Close(); err != nil {
@@ -417,26 +443,8 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 			return err
 		}
 	}
-	if len(keys) == len(parents) {
-		for i, j := range owners {
-			attach(&parents[j], &rowsOut[i])
-		}
-		return nil
-	}
-	// A repeated foreign key may have many parents. Avoid a slice per key.
-	heads := make([]int, len(keys))
-	links := make([]int, len(parents))
-	for i := range parents {
-		if k, ok := key(&parents[i]); ok {
-			j := index[k]
-			links[i] = heads[j]
-			heads[j] = i + 1
-		}
-	}
 	for i, j := range owners {
-		for pos := heads[j]; pos != 0; pos = links[pos-1] {
-			attach(&parents[pos-1], &rowsOut[i])
-		}
+		attach(&parents[j], &rowsOut[i])
 	}
 	return nil
 }
