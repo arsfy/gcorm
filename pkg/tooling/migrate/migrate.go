@@ -405,6 +405,12 @@ func runDeploy(args []string) error {
 		}
 		manifestPath := filepath.Join(migrationDir, e.Name(), "manifest.json")
 		if _, err := os.Stat(manifestPath); err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			if err := checkMissingManifest(filepath.Dir(manifestPath)); err != nil {
+				return err
+			}
 			continue
 		}
 		count++
@@ -540,6 +546,9 @@ func loadPreviousSchema(migrationDir string) (*ir.Schema, error) {
 		data, err := os.ReadFile(manifestPath)
 		if err != nil {
 			if os.IsNotExist(err) {
+				if err := checkMissingManifest(filepath.Dir(manifestPath)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, fmt.Errorf("read migration manifest %s: %w", manifestPath, err)

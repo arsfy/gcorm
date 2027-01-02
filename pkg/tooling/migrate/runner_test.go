@@ -435,3 +435,26 @@ func TestDeploySQLiteHistoryFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestIncompleteMigrationRequiresManifest(t *testing.T) {
+	db := openSQLiteMigrationDB(t)
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "manual")
+	if err := os.Mkdir(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadLocalMigrations(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "up.sql"), []byte("CREATE TABLE t(v int);"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, deployErr := Deploy(t.Context(), db, "sqlite", dir)
+	_, diffErr := loadPreviousSchema(dir)
+	for _, err := range []error{deployErr, diffErr, runDeploy([]string{"--dir", dir})} {
+		if err == nil || !strings.Contains(err.Error(), "manifest.json") || !strings.Contains(err.Error(), "manual") {
+			t.Fatal(err)
+		}
+	}
+	checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='__gco_migrations'", "0")
+}

@@ -240,6 +240,18 @@ func Resolve(ctx context.Context, db *sql.DB, dialect, migrationDir, migrationID
 	})
 }
 
+// Ignore unrelated directories, but never hide an incomplete migration.
+func checkMissingManifest(dir string) error {
+	for _, name := range []string{"up.sql", "down.sql"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return fmt.Errorf("migration %q contains %s but is missing manifest.json", filepath.Base(dir), name)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func loadLocalMigrations(migrationDir string) ([]localMigration, error) {
 	entries, err := os.ReadDir(migrationDir)
 	if err != nil {
@@ -258,6 +270,9 @@ func loadLocalMigrations(migrationDir string) ([]localMigration, error) {
 		manifestPath := filepath.Join(dir, "manifest.json")
 		mData, err := os.ReadFile(manifestPath)
 		if os.IsNotExist(err) {
+			if err := checkMissingManifest(dir); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if err != nil {
