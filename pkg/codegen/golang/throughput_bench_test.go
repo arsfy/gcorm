@@ -52,9 +52,40 @@ func TestGeneratedClientThroughputBenchmarks(t *testing.T) {
 	}
 	testGeneratedClientFiles(t, throughputBenchSchema(), map[string]string{
 		"throughput_bench_test.go": throughputBenchSource,
+		"time_key_test.go":         timeKeyBenchSource,
 		"json_lists_test.go":       string(lists),
 	})
 }
+
+// Compare the generated time-key fast path to its reflective fallback on
+// the same runner. Box both values outside the timed loop.
+const timeKeyBenchSource = `package client
+
+import (
+	"reflect"
+	"testing"
+	"time"
+)
+
+func BenchmarkGeneratedTimeKey(b *testing.B) {
+	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var left, right any = stamp, stamp.Add(0)
+	b.Run("Same", func(b *testing.B) {
+		for b.Loop() {
+			if !sameKeyValue(left, right) {
+				b.Fatal("identical timestamps must match")
+			}
+		}
+	})
+	b.Run("Reflect", func(b *testing.B) {
+		for b.Loop() {
+			if !reflect.DeepEqual(left, right) {
+				b.Fatal("identical timestamps must match")
+			}
+		}
+	})
+}
+`
 
 const throughputBenchSource = `package client_test
 
@@ -649,6 +680,14 @@ func BenchmarkGeneratedRawRead100(b *testing.B) {
 		CreatedAt time.Time "db:\"created_at\""
 		UpdatedAt time.Time "db:\"updated_at\""
 	}
+	b.Run("RawRows", func(b *testing.B) {
+		for b.Loop() {
+			out, err := c.RawRows(ctx, statement)
+			if err != nil || len(out) != 100 || out[0]["id"] != "c0000" {
+				b.Fatal(len(out), err)
+			}
+		}
+	})
 	for _, mode := range []string{"Raw", "RawScan", "Direct"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()

@@ -77,20 +77,15 @@ jobs:
       - name: SQLite relations and live workload
         run: bash .github/scripts/test-live.sh sqlite
 
-      - name: Generated client runtime benchmark smoke check
+      - name: Generated client performance budgets
         env:
           GCO_RUN_GENERATED_BENCH: "1"
-          GCO_GENERATED_BENCHTIME: "1x"
+          GCO_GENERATED_BENCHTIME: "100ms"
         run: |
           set -o pipefail
           go test -v -count=1 ./pkg/codegen/golang \
             -run '^TestGeneratedClient(BulkCreateAndRawRuntime|ThroughputBenchmarks|Workload)$' | tee generated-bench.log
-          for bench in GeneratedFindManyEquals GeneratedJSONLists/Tags Optimized/Count40 Optimized/Exec4 Diag/LinkTyped; do
-            if ! grep -Eq "^[[:space:]]*Benchmark${bench}(-[0-9]+)?[[:space:]]" generated-bench.log; then
-              echo "Missing generated benchmark: $bench"
-              exit 1
-            fi
-          done
+          awk -f .github/scripts/check-generated-bench.awk generated-bench.log
 
   integration-postgres:
     name: integration (postgresql 17)
