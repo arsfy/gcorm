@@ -86,9 +86,10 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 		start := time.Now()
 		record := func(q migrationRunner, status string) error {
 			recordCtx := ctx
-			// SQLite history outside a transaction must survive cancellation
-			// during cleanup. Atomic writes use the transaction's own context.
-			if _, atomic := q.(*sql.Tx); dialect == "sqlite" && !atomic {
+			// Cleanup writes must survive caller cancellation. Atomic writes
+			// use the transaction's own context.
+			_, atomic := q.(*sql.Tx)
+			if !atomic && (dialect == "sqlite" || dialect == "postgresql" && status == "failed") {
 				var cancel context.CancelFunc
 				recordCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
@@ -99,7 +100,7 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 		}
 		switch dialect {
 		case "postgresql":
-			err = applyPostgresScript(ctx, session.conn, mig.UpSQL, func(q migrationRunner) error { return record(q, "applied") })
+			err = applyPostgresScript(ctx, session.conn, mig.UpSQL, record)
 		case "mysql":
 			// MySQL DDL commits implicitly and cancellation may destroy the
 			// locked connection. Persist a retry barrier before the first SQL.

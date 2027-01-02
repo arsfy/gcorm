@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -580,4 +581,68 @@ func TestPostgresMigrationEnumCRLFWithReviewComment(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.check("b", "INSERT INTO items DEFAULT VALUES RETURNING level::text")
+}
+
+func TestPostgresMigrationCanceledAfterCommit(t *testing.T) {
+	for _, tc := range []struct{ name, script string }{
+		{"enum", requiresCommitStartComment + "\nALTER TYPE tier ADD VALUE 'b';\n" + requiresCommitEndComment + "\nSELECT pg_sleep(3);"},
+		{"manual", "BEGIN; ALTER TYPE tier ADD VALUE 'b'; COMMIT; BEGIN; SELECT pg_sleep(3); COMMIT;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := openPostgresMigrationDB(t)
+			p.exec("CREATE TYPE tier AS ENUM ('a')")
+			dir := singleMigrationDir(t, tc.script)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := Deploy(ctx, p.db, "postgresql", dir)
+				done <- err
+			}()
+			for {
+				var visible bool
+				err := p.db.QueryRowContext(ctx, "SELECT 'b' = ANY(enum_range(NULL::tier)::text[])").Scan(&visible)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if visible {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("deploy ended before cancellation: %v", err)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled deploy: %v", err)
+			}
+			p.check("failed", "SELECT status FROM __gco_migrations WHERE id='rebuild'")
+			if _, err := Deploy(t.Context(), p.db, "postgresql", dir); err == nil || !strings.Contains(err.Error(), "failed state") {
+				t.Fatalf("retry was not blocked: %v", err)
+			}
+		})
+	}
+}
+
+func TestPostgresMigrationRollbackAfterCancellation(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	conn, err := p.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(t.Context(), "BEGIN; CREATE TABLE pending(id int)"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := applyPostgresScript(ctx, conn, "BEGIN; SELECT 1; COMMIT;", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled script: %v", err)
+	}
+	var rolledBack bool
+	if err := conn.QueryRowContext(t.Context(), "SELECT to_regclass('pending') IS NULL").Scan(&rolledBack); err != nil || !rolledBack {
+		t.Fatalf("rollback = %t, err=%v", rolledBack, err)
+	}
 }

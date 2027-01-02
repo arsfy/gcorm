@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -97,13 +98,18 @@ func postgresScript(src string) ([]string, int, error) {
 	return statements, commit, nil
 }
 
-func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mark func(migrationRunner) error) error {
+func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mark func(migrationRunner, string) error) error {
 	statements, commit, err := postgresScript(script)
 	if err != nil {
 		return err
 	}
 	exec := func(db migrationRunner, stmts []string) error {
 		for i, s := range stmts {
+			// Do not send an already-canceled operation to pgx. It can
+			// invalidate a session we still need for ROLLBACK.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(ctx, s); err != nil {
 				return fmt.Errorf("PostgreSQL statement %d: %w", i+1, err)
 			}
@@ -113,16 +119,27 @@ func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mar
 	// Leave hand-written transaction boundaries intact. Generated DO and
 	// function bodies are single statements and never enter this branch.
 	if scriptManagesOwnTx(statements) {
+		// A script can commit before a cancellation destroys the locked session.
+		if mark != nil {
+			if err := mark(conn, "failed"); err != nil {
+				return fmt.Errorf("mark PostgreSQL migration incomplete: %w", err)
+			}
+		}
 		if err := exec(conn, statements); err != nil {
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, rollbackErr := conn.ExecContext(cleanup, "ROLLBACK"); rollbackErr != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				return errors.Join(err, fmt.Errorf("rollback PostgreSQL script: %w", rollbackErr))
+			}
 			return err
 		}
 		if mark != nil {
-			return mark(conn)
+			return mark(conn, "applied")
 		}
 		return nil
 	}
-	phase := func(stmts []string, record bool) error {
+	phase := func(stmts []string, status string) error {
 		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -131,19 +148,21 @@ func applyPostgresScript(ctx context.Context, conn *sql.Conn, script string, mar
 		if err := exec(tx, stmts); err != nil {
 			return err
 		}
-		if record && mark != nil {
-			if err := mark(tx); err != nil {
+		if mark != nil {
+			if err := mark(tx, status); err != nil {
 				return err
 			}
 		}
 		return tx.Commit()
 	}
 	if commit > 0 {
-		if err := phase(statements[:commit], false); err != nil {
+		// Commit the retry barrier with the enum changes. A canceled pgx
+		// connection may no longer be available for a later history write.
+		if err := phase(statements[:commit], "failed"); err != nil {
 			return err
 		}
 	}
-	err = phase(statements[commit:], true)
+	err = phase(statements[commit:], "applied")
 	if err != nil && commit > 0 {
 		return fmt.Errorf("%w; enum changes were already committed", err)
 	}
