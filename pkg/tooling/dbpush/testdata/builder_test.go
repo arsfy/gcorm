@@ -324,8 +324,19 @@ func TestBuilderLocks(t *testing.T) {
 		_, err := tx.Ledger0.Query().Where(f.Id.Equals(1)).ForUpdate(query.NoWait).First(ctx)
 		return err
 	})
-	if err == nil || (!strings.Contains(err.Error(), "55P03") && !strings.Contains(err.Error(), "3572")) {
-		t.Fatalf("expected NOWAIT conflict: %v", err)
+	want := "55P03"
+	if os.Getenv("LEDGER_DRIVER") == "mysql" {
+		var version string
+		if e := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); e != nil {
+			t.Fatal(e)
+		}
+		want = "Error 3572"
+		if strings.Contains(version, "MariaDB") {
+			want = "Error 1205"
+		}
+	}
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected NOWAIT conflict %s: %v", want, err)
 	}
 	short, stop := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer stop()
