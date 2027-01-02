@@ -157,6 +157,58 @@ type predicateType interface {
 	}
 }
 
+// constantWhere returns 1 for true, -1 for false and 0 for row-dependent predicates.
+func constantWhere[W predicateType](clauses []W, or bool) int {
+	result := 1
+	if or {
+		result = -1
+	}
+	for _, clause := range clauses {
+		w := predicateData(clause)
+		val := 0
+		switch v := w.Value.(type) {
+		case []W:
+			val = constantWhere(v, w.Field == "__OR__")
+		case W:
+			val = -constantWhere([]W{v}, false)
+		case []any, []int64:
+			if reflect.ValueOf(v).Len() == 0 {
+				if w.Operator == "IN" {
+					val = -1
+				} else if w.Operator == "NOT IN" {
+					val = 1
+				}
+			}
+		}
+		if or && val == 1 || !or && val == -1 {
+			return val
+		}
+		if val == 0 {
+			result = 0
+		}
+	}
+	return result
+}
+
+func execMany[W predicateType](ctx context.Context, c *Client, op string, b *strings.Builder, wheres []W, idx int, args []any, quote func(*Client, string) (string, error), encode func(*Client, string, any) any) (int64, error) {
+	if len(wheres) == 1 && predicateData(wheres[0]) == (predicateData{Operator: "ALL"}) {
+		return c.execRowsAffected(ctx, op, b.String(), args)
+	}
+	if constantWhere(wheres, false) == 1 {
+		return 0, fmt.Errorf("%s: missing WHERE clause, use AllowAll() to write all rows", op)
+	}
+	b.WriteString(" WHERE ")
+	for i, w := range wheres {
+		if i > 0 {
+			b.WriteString(" AND ")
+		}
+		if err := appendPredicate(b, c, w, &idx, &args, quote, encode, false); err != nil {
+			return 0, fmt.Errorf("%s: %w", op, err)
+		}
+	}
+	return c.execRowsAffected(ctx, op, b.String(), args)
+}
+
 func appendPredicate[W predicateType](b *strings.Builder, c *Client, clause W, argIdx *int, args *[]any, quote func(*Client, string) (string, error), encode func(*Client, string, any) any, guard bool) error {
 	w := predicateData(clause)
 	switch w.Field {

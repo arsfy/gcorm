@@ -867,7 +867,7 @@ func toLowerFirst(s string) string {
 func queryMember(m *ir.Model, name string) string {
 	member := toUpperFirst(name)
 	switch member {
-	case "Where", "OrderBy", "Include", "Take", "Skip", "AND", "OR", "NOT", "Cursor":
+	case "Where", "OrderBy", "Include", "Take", "Skip", "AND", "OR", "NOT", "Cursor", "AllowAll":
 		for {
 			member += "Field"
 			if !slices.ContainsFunc(m.Fields, func(f *ir.Field) bool { return toUpperFirst(f.Name) == member }) {

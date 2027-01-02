@@ -131,8 +131,9 @@ func TestCodegenSizeBudgets(t *testing.T) {
 			t.Errorf("%s: %d bytes exceeds budget of %d", label, got, limit)
 		}
 	}
-	check("fixed", one-perModel, 52000)
-	check("per model", perModel, 61000)
+	// Batch write guards are shared across models. Keep the one-model budget unchanged.
+	check("fixed", one-perModel, 53500)
+	check("per model", perModel, 59500)
 	check("10 models", ten, 660000)
 	check("100 models", hundred, 6150000)
 	check("per field", (narrow-one+51)/52, 2200)

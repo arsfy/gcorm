@@ -157,6 +157,31 @@ func checkSingleWrite(t *testing.T, c *client.Client, dialect string) {
 			t.Fatal(err)
 		}
 	}
+	f := query.Entry
+	exec(t, c, "INSERT INTO guard_entries VALUES (1,'a',0),(2,'b',0)")
+	rejected := func(n int64, err error) {
+		t.Helper()
+		if err == nil || n != 0 {
+			t.Fatalf("unsafe batch write affected %d rows, err=%v", n, err)
+		}
+	}
+	rejected(c.Entry.UpdateMany(ctx, nil, f.Value.Set(9)))
+	rejected(c.Entry.DeleteMany(ctx))
+	rejected(c.Entry.Update().Set(f.Value.Set(9)).DoMany(ctx))
+	rejected(c.Entry.Delete().Where([]query.EntryWhereClause{}...).DoMany(ctx))
+	rejected(c.Entry.DeleteMany(ctx, f.OR(f.Id.Equals(1), f.AND())))
+	rejected(c.Entry.DeleteMany(ctx, f.Id.NotIn()))
+	rejected(c.Entry.DeleteMany(ctx, f.NOT(f.OR())))
+	rejected(c.Entry.DeleteMany(ctx, f.AllowAll(), f.Id.Equals(1)))
+	if n, err := c.Entry.Count(ctx, f.Value.Equals(0)); err != nil || n != 2 {
+		t.Fatalf("unchanged rows = %d, err=%v", n, err)
+	}
+	if n, err := c.Entry.UpdateMany(ctx, f.Where(f.AllowAll()), f.Value.Set(9)); err != nil || n != 2 {
+		t.Fatalf("explicit update all affected %d, err=%v", n, err)
+	}
+	if n, err := c.Entry.Delete().Where(f.AllowAll()).DoMany(ctx); err != nil || n != 2 {
+		t.Fatalf("explicit delete all affected %d, err=%v", n, err)
+	}
 }
 
 func checkDeferredPrimaryKey(t *testing.T, c *client.Client) {

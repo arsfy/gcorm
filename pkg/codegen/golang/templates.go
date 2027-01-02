@@ -190,6 +190,11 @@ func ({{.Model.Name}}Query) Where(clauses ...{{.Model.Name}}WhereClause) []{{.Mo
 	return clauses
 }
 
+// AllowAll explicitly permits a whole-table UpdateMany or DeleteMany.
+func ({{.Model.Name}}Query) AllowAll() {{.Model.Name}}WhereClause {
+	return {{.Model.Name}}WhereClause{Operator: "ALL"}
+}
+
 // OrderBy creates an ORDER BY clause.
 func ({{.Model.Name}}Query) OrderBy(clause {{.Model.Name}}OrderByClause) {{.Model.Name}}OrderByClause {
 	return clause
@@ -2086,24 +2091,9 @@ func (a {{$model.Name}}Actions) UpdateMany(ctx context.Context, wheres []query.{
 	if err != nil {
 		return 0, fmt.Errorf("{{$model.Name}}.UpdateMany: %w", err)
 	}
-	whereSQL, whereArgs, err := build{{$model.Name}}Where(a.client, wheres, &argIdx)
-	if err != nil {
-		return 0, fmt.Errorf("{{$model.Name}}.UpdateMany: %w", err)
-	}
-	args = append(args, whereArgs...)
-	q := "UPDATE " + quoted{{$model.Name}}Table(a.client) + " SET " + setSQL
-	if whereSQL != "" {
-		q += " WHERE " + whereSQL
-	}
-	result, err := a.client.executor.ExecContext(ctx, q, args...)
-	if err != nil {
-		return 0, fmt.Errorf("{{$model.Name}}.UpdateMany: %w", a.client.dbError(err))
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("{{$model.Name}}.UpdateMany rows affected: %w", a.client.dbError(err))
-	}
-	return n, nil
+	var b strings.Builder
+	b.WriteString("UPDATE " + quoted{{$model.Name}}Table(a.client) + " SET " + setSQL)
+	return execMany(ctx, a.client, "{{$model.Name}}.UpdateMany", &b, wheres, argIdx, args, quote{{$model.Name}}Field, encode{{$model.Name}}Value)
 }
 
 // UpsertOne creates or updates a single {{$model.Name}} record. where must be an
@@ -2266,24 +2256,9 @@ func (a {{$model.Name}}Actions) DeleteOne(ctx context.Context, where query.{{$mo
 
 // DeleteMany deletes multiple {{$model.Name}} records matching the where clauses.
 func (a {{$model.Name}}Actions) DeleteMany(ctx context.Context, wheres ...query.{{$model.Name}}WhereClause) (int64, error) {
-	argIdx := 0
-	whereSQL, args, err := build{{$model.Name}}Where(a.client, wheres, &argIdx)
-	if err != nil {
-		return 0, fmt.Errorf("{{$model.Name}}.DeleteMany: %w", err)
-	}
-	q := "DELETE FROM "+quoted{{$model.Name}}Table(a.client)
-	if whereSQL != "" {
-		q += " WHERE " + whereSQL
-	}
-	result, err := a.client.executor.ExecContext(ctx, q, args...)
-	if err != nil {
-		return 0, fmt.Errorf("{{$model.Name}}.DeleteMany: %w", a.client.dbError(err))
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("{{$model.Name}}.DeleteMany rows affected: %w", a.client.dbError(err))
-	}
-	return n, nil
+	var b strings.Builder
+	b.WriteString("DELETE FROM " + quoted{{$model.Name}}Table(a.client))
+	return execMany(ctx, a.client, "{{$model.Name}}.DeleteMany", &b, wheres, 0, nil, quote{{$model.Name}}Field, encode{{$model.Name}}Value)
 }
 
 // Count returns the number of {{$model.Name}} records matching the where clauses.

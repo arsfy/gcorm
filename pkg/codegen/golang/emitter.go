@@ -810,6 +810,12 @@ func emitQuery(mm *modelMeta, modelImport string, p generationPlan) []byte {
 	w.line("")
 	w.str("func (")
 	w.str(name)
+	w.str("Query) AllowAll() " + name + "WhereClause")
+	w.shortBody("return " + name + "WhereClause{Operator: \"ALL\"}")
+
+	w.line("")
+	w.str("func (")
+	w.str(name)
 	w.str("Query) OrderBy(clause ")
 	w.str(name)
 	w.str("OrderByClause) ")
@@ -3715,11 +3721,11 @@ func emitClientModel(w *codeWriter, mm *modelMeta, incSpecs []includeSpec, p gen
 		emitRelationSource(w, mm, incSpecs)
 	}
 	emitModelLookups(w, mm, len(incSpecs) > 0)
-	emitModelWrites(w, mm, p, writableQuoteFn)
+	emitModelWrites(w, mm, p, writableQuoteFn, encodeFn)
 	if p.Upsert {
 		emitUpsert(w, mm, writableQuoteFn, encodeFn)
 	}
-	emitDeleteAndCount(w, mm)
+	emitDeleteAndCount(w, mm, encodeFn)
 	if p.Aggregate {
 		emitAggregate(w, mm)
 	}
@@ -4870,7 +4876,7 @@ func emitModelLookups(w *codeWriter, mm *modelMeta, hasIncludes bool) {
 	w.line("}")
 }
 
-func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuoteFn string) {
+func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuoteFn, encodeFn string) {
 	name := mm.model.Name
 	hasLists := len(mm.listFields) > 0
 	// CreateOne
@@ -5084,16 +5090,7 @@ func emitModelWrites(w *codeWriter, mm *modelMeta, p generationPlan, writableQuo
 	w.str(name)
 	w.line(".UpdateMany: %w\", err)")
 	w.line("\t}")
-	w.str("\tif err := append")
-	w.str(name)
-	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
-	w.str("\t\treturn 0, fmt.Errorf(\"")
-	w.str(name)
-	w.line(".UpdateMany: %w\", err)")
-	w.line("\t}")
-	w.str("\treturn a.client.execRowsAffected(ctx, \"")
-	w.str(name)
-	w.line(".UpdateMany\", qb.String(), args)")
+	w.line("\treturn execMany(ctx, a.client, \"" + name + ".UpdateMany\", &qb, wheres, argIdx, args, quote" + name + "Field, " + encodeFn + ")")
 	w.line("}")
 }
 
@@ -5365,7 +5362,7 @@ func emitUpsert(w *codeWriter, mm *modelMeta, writableQuoteFn, encodeFn string) 
 	w.line("}")
 }
 
-func emitDeleteAndCount(w *codeWriter, mm *modelMeta) {
+func emitDeleteAndCount(w *codeWriter, mm *modelMeta, encodeFn string) {
 	name := mm.model.Name
 	// DeleteOne
 	w.str("\n// DeleteOne deletes at most one ")
@@ -5408,18 +5405,7 @@ func emitDeleteAndCount(w *codeWriter, mm *modelMeta) {
 	w.str("\twritePair(&qb, \"DELETE FROM \", quoted")
 	w.str(name)
 	w.line("Table(a.client))")
-	w.line("\targIdx := 0")
-	w.line("\tvar args []any")
-	w.str("\tif err := append")
-	w.str(name)
-	w.line("Where(&qb, a.client, \" WHERE \", wheres, &argIdx, &args); err != nil {")
-	w.str("\t\treturn 0, fmt.Errorf(\"")
-	w.str(name)
-	w.line(".DeleteMany: %w\", err)")
-	w.line("\t}")
-	w.str("\treturn a.client.execRowsAffected(ctx, \"")
-	w.str(name)
-	w.line(".DeleteMany\", qb.String(), args)")
+	w.line("\treturn execMany(ctx, a.client, \"" + name + ".DeleteMany\", &qb, wheres, 0, nil, quote" + name + "Field, " + encodeFn + ")")
 	w.line("}")
 
 	// Count
