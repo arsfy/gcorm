@@ -735,3 +735,18 @@ func TestRepeatedTopLevelWhere(t *testing.T) {
 		}
 	}
 }
+
+func TestMySQLConflictColumnParts(t *testing.T) {
+	for _, tc := range []struct{ insert, target, want string }{
+		{"   ", " users.id ", "`users`.`id`"},
+		{"users.id", "email", "`users`.`id`"},
+		{"`db`.`users`.`a``b`", "", "`db`.`users`.`a``b`"},
+		{"`users.id`", "", "`users.id`"},
+	} {
+		b := New("mysql").Insert("users").Columns(tc.insert).Values(1).OnConflictDoNothing(tc.target)
+		q, _ := b.Build()
+		if b.Err() != nil || strings.Contains(q, "(   )") || !strings.HasSuffix(q, "UPDATE "+tc.want+" = "+tc.want) {
+			t.Errorf("insert=%q target=%q: %s (%v)", tc.insert, tc.target, q, b.Err())
+		}
+	}
+}

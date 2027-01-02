@@ -381,7 +381,10 @@ func (b *Builder) Insert(table string) *Builder {
 // Columns adds a parenthesized column list.
 func (b *Builder) Columns(cols ...string) *Builder {
 	if b.dialect == "mysql" && len(cols) != 0 {
-		b.insertCol = cols[0]
+		b.insertCol = strings.TrimSpace(cols[0])
+		if len(cols) == 1 && b.insertCol == "" {
+			return b
+		}
 	}
 	b.inSet = false
 	b.writeSep()
@@ -448,6 +451,34 @@ func (b *Builder) Delete(table string) *Builder {
 	return b
 }
 
+// Split only on dots outside backticks. A quoted column may itself contain
+// dots or doubled backticks.
+func mysqlAssignmentColumn(col string) string {
+	var parts []string
+	start := 0
+	quoted := false
+	for i := 0; i <= len(col); i++ {
+		if i < len(col) {
+			if col[i] == '`' {
+				quoted = !quoted
+			}
+			if quoted || col[i] != '.' {
+				continue
+			}
+		}
+		part := strings.TrimSpace(col[start:i])
+		if len(part) >= 2 && part[0] == '`' && part[len(part)-1] == '`' {
+			part = strings.ReplaceAll(part[1:len(part)-1], "``", "`")
+		}
+		if part == "" {
+			return ""
+		}
+		parts = append(parts, part)
+		start = i + 1
+	}
+	return QuoteIdent("mysql", parts...)
+}
+
 // OnConflictDoNothing skips conflicting inserts. MySQL handles any unique
 // key via a self-assignment, which can fire UPDATE triggers. Supply at least
 // one writable insert column. A conflict target may be a generated column,
@@ -455,21 +486,17 @@ func (b *Builder) Delete(table string) *Builder {
 func (b *Builder) OnConflictDoNothing(columns ...string) *Builder {
 	b.inSet = false
 	if b.dialect == "mysql" {
-		col := b.insertCol
+		col := strings.TrimSpace(b.insertCol)
 		if col == "" && len(columns) != 0 {
-			col = columns[0]
+			col = strings.TrimSpace(columns[0])
 		}
-		if strings.TrimSpace(col) == "" {
+		col = mysqlAssignmentColumn(col)
+		if col == "" {
 			if b.err == nil {
 				b.err = errors.New("MySQL OnConflictDoNothing requires an insert or conflict column")
 			}
 			return b
 		}
-		col = strings.TrimSpace(col)
-		if len(col) >= 2 && col[0] == '`' && col[len(col)-1] == '`' {
-			col = strings.ReplaceAll(col[1:len(col)-1], "``", "`")
-		}
-		col = QuoteIdent("mysql", col)
 		b.writeSep()
 		b.writeString("ON DUPLICATE KEY UPDATE ")
 		b.writeString(col)
