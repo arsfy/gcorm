@@ -3189,6 +3189,8 @@ func setPGArrayElement(dst reflect.Value, text string) error {
 }
 `
 
+// Rows.Scan into *any copies driver-owned []byte, so each map can retain its
+// binary values even though the scan destinations are reused across rows.
 const mapScanHelper = `
 func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	cols, err := rows.Columns()

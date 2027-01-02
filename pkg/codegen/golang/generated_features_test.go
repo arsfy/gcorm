@@ -1534,6 +1534,48 @@ func TestPostgresFastPathRegressions(t *testing.T) {
 	}
 }
 
+// A driver may recycle its storage after Next and invalidate it on Close.
+type recyclingBlobRows struct {
+	buf [2]byte
+	n byte
+}
+
+func (*recyclingBlobRows) Columns() []string { return []string{"body"} }
+func (*recyclingBlobRows) ColumnTypeDatabaseTypeName(int) string { return "BLOB" }
+func (r *recyclingBlobRows) Close() error {
+	clear(r.buf[:])
+	return nil
+}
+func (r *recyclingBlobRows) Next(dest []driver.Value) error {
+	if r.n == 2 {
+		return io.EOF
+	}
+	r.n++
+	r.buf = [2]byte{r.n, 0xff}
+	dest[0] = r.buf[:]
+	return nil
+}
+
+func TestMapRowsOwnDriverBytes(t *testing.T) {
+	db := sql.OpenDB(&stubRowsConnector{onQuery: func(string, []driver.NamedValue) (driver.Rows, error) {
+		return &recyclingBlobRows{}, nil
+	}})
+	defer db.Close()
+	c := New(db, WithDialect("sqlite"))
+	check := func(rows []map[string]any, err error) {
+		t.Helper()
+		if err != nil || len(rows) != 2 || !reflect.DeepEqual(rows[0]["body"], []byte{1, 0xff}) || !reflect.DeepEqual(rows[1]["body"], []byte{2, 0xff}) {
+			t.Fatalf("map rows after Close: %#v, err=%v", rows, err)
+		}
+		rows[1]["body"].([]byte)[0] = 9
+		if rows[0]["body"].([]byte)[0] != 1 {
+			t.Fatal("rows share binary storage")
+		}
+	}
+	check(c.RawRows(t.Context(), "SELECT body FROM files"))
+	check(c.Event.BulkCreate(make([]query.EventCreateInput, 2)).DoReturningValues(t.Context()))
+}
+
 type closeFailRows struct{
  stubRows
  err error
