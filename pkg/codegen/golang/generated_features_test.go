@@ -184,6 +184,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"example.com/gentest/gen/client"
 	"example.com/gentest/gen/model"
 	"example.com/gentest/gen/query"
@@ -849,6 +850,55 @@ func TestAggregateProjectionAndValidation(t *testing.T) {
 		if len(got) != 1 || !strings.HasPrefix(got[0].query, "SELECT "+projection+", COUNT(*), MIN(") ||
 			!strings.HasSuffix(got[0].query, " GROUP BY "+projection) {
 			t.Fatalf("%s: unexpected projection: %#v", dialect, got)
+		}
+	}
+}
+
+type retryConn struct {
+	featureConn
+	fail error
+	inserts, reads int
+}
+
+type retryConnector struct{ *retryConn }
+func (c retryConnector) Connect(context.Context) (driver.Conn, error) { return c.retryConn, nil }
+func (retryConnector) Driver() driver.Driver { return featureDriver{} }
+func (c *retryConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	c.reads++
+	return &emptyRows{}, nil
+}
+func (c *retryConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if strings.HasPrefix(q, "INSERT") {
+		c.inserts++
+		if c.inserts == 1 {
+			return nil, c.fail
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func TestMySQLInsertRetry(t *testing.T) {
+	for _, tc := range []struct{code uint16; nested bool; reads, inserts int}{
+		{1213, false, 2, 2}, {1062, false, 2, 1}, {1213, true, 1, 1}, {1146, false, 1, 1},
+	} {
+		failure := fmt.Errorf("insert: %w", &mysql.MySQLError{Number:tc.code})
+		conn := &retryConn{fail: errors.Join(errors.New("write"), failure)}
+		db := sql.OpenDB(retryConnector{conn})
+		c := client.New(db, client.WithDialect("mysql"))
+		write := func(c *client.Client) error {
+			f := query.Account
+			_, err := c.Account.UpsertOneExec(t.Context(), f.Code.Equals("a"), []query.AccountSetClause{f.Code.Set("a"), f.Email.Set("a@b")}, nil)
+			return err
+		}
+		var err error
+		if tc.nested {
+			err = c.Tx(t.Context(), write)
+		} else {
+			err = write(c)
+		}
+		db.Close()
+		if conn.inserts != tc.inserts || conn.reads != tc.reads || (tc.inserts == 2 && err != nil) || (tc.inserts == 1 && !errors.Is(err, failure)) {
+			t.Fatalf("%+v: reads=%d inserts=%d err=%v", tc, conn.reads, conn.inserts, err)
 		}
 	}
 }

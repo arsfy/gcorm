@@ -93,7 +93,7 @@ var mysqlReadCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 // MySQL's ON DUPLICATE KEY UPDATE can select a different unique key. Lock
 // the requested row and read the result in the same transaction instead.
 func (c *Client) mysqlUpsert(ctx context.Context, table, columns, insert, update, predicate string, createArgs, updateArgs, keyArgs []any, guard string, guardArgs []any, zeroAuto bool, affected *int64, dest ...any) (bool, error) {
-	var skipped bool
+	var skipped, retry bool
 	var conflict error
 	where := " WHERE " + predicate + " LIMIT 1"
 	fromWhere := " FROM " + table + where
@@ -161,9 +161,15 @@ const mysqlCheckZero = `			if zeroAuto {
 			}
 `
 const mysqlUpsertEnd = `			if result, err = exec.ExecContext(ctx, observe(insert), createArgs...); err != nil {
-				if c.tx == nil && mysqlInsertConflict(err) {
-					conflict = err
-					return err
+				if c.tx == nil && !retry {
+					switch mysqlInsertConflict(err) {
+					case 1062:
+						conflict = err
+						fallthrough
+					case 1213:
+						retry = true
+						return err
+					}
 				}
 				return c.dbError(err)
 			}
@@ -183,23 +189,29 @@ const mysqlUpsertEnd = `			if result, err = exec.ExecContext(ctx, observe(insert
 		return c.dbError(exec.QueryRowContext(ctx, observe(readQ), keyArgs...).Scan(dest...))
 	}
 	err := c.runTx(ctx, mysqlReadCommitted, run)
-	if conflict != nil && ctx.Err() == nil {
+	if retry {
+		if ctx.Err() != nil {
+			return false, c.dbError(err)
+		}
 		err = c.runTx(ctx, mysqlReadCommitted, run)
-	} else if conflict != nil {
-		err = c.dbError(conflict)
 	}
 	return !skipped && err == nil, err
 }
 
-func mysqlInsertConflict(err error) bool {
-	if err == nil {
-		return false
+func mysqlInsertConflict(err error) uint64 {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if group, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, e := range group.Unwrap() {
+				if n := mysqlInsertConflict(e); n != 0 {
+					return n
+				}
+			}
+		}
+		v := reflect.Indirect(reflect.ValueOf(err))
+		if v.Kind() == reflect.Struct && v.Type().Name() == "MySQLError" && v.Type().PkgPath() == "github.com/go-sql-driver/mysql" {
+			return v.FieldByName("Number").Uint()
+		}
 	}
-	v := reflect.Indirect(reflect.ValueOf(err))
-	if v.Kind() != reflect.Struct || v.Type().Name() != "MySQLError" {
-		return false
-	}
-	n := v.FieldByName("Number")
-	return n.CanUint() && (n.Uint() == 1062 || n.Uint() == 1213)
+	return 0
 }
 `
