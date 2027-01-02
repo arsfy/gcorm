@@ -3,8 +3,12 @@ package main
 import "regexp"
 
 var (
-	databaseURL    = regexp.MustCompile(`(?i)\b(postgres(?:ql)?|mysql|mariadb|sqlite3?):/{1,2}\S+`)
-	mysqlDSN       = regexp.MustCompile(`(?im)(^|[\s"'=])[^:\s@]*:\S[^\r\n]*?@((?:tcp[46]?|unix)\(|/)`)
+	// A malformed URL can contain spaces in userinfo. Match through the
+	// last @ in the authority, without consuming the next line or path.
+	databaseURL = regexp.MustCompile(`(?i)\b(postgres(?:ql)?|mysql|mariadb|sqlite3?):/{1,2}(?:[^/\r\n]*@)?\S+`)
+	// Keep a diagnostic prefix such as "connect: " when the password
+	// itself can start with whitespace.
+	mysqlDSN       = regexp.MustCompile(`(?im)((?:^|[\s"'=])(?:[^:\s@]+:[ \t]+)?)[^:\s@]*:[^\r\n]*?@((?:tcp[46]?|unix)\(|/)`)
 	passwordOption = regexp.MustCompile(`(?i)\b((?:ssl)?password|passwd|pwd)\s*=\s*(?:'(?:\\.|[^'\\])*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|(?:\\.|[^\s&])+)`)
 )
 

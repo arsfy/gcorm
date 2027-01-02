@@ -425,6 +425,14 @@ func TestRedactCredentials(t *testing.T) {
 		"user:secret:p@ss@tcp(localhost:3306)/db",
 		"user:secret@unix(/tmp/db.sock)/db",
 		"user:secret@/db",
+		"user: secret@tcp(localhost:3306)/db",
+		"user: secret:another@tcp6([::1]:3306)/db",
+		"user: secret@/db",
+		"user:  secret with spaces@unix(/tmp/db.sock)/db",
+		"postgres://user: secret@localhost/db",
+		"mysql://user:pass word secret@localhost/db",
+		"mariadb://user:pass @extra secret@localhost/db",
+		"postgresql://user:pass%20secret@localhost/db",
 		"host=localhost password='with spaces and \\'secret' user=u",
 		"host=localhost PASSWORD=with\\ secret sslpassword=secret",
 		"host=localhost password=\"with spaces secret\"",
@@ -433,6 +441,10 @@ func TestRedactCredentials(t *testing.T) {
 		if !strings.HasPrefix(got, "connect: ") || strings.Contains(got, "secret") || !strings.Contains(got, "[redacted]") || !strings.Contains(got, "failed") {
 			t.Errorf("redacted message = %q", got)
 		}
+	}
+	const multi = "connect: postgres://user: secret@host/db failed\nretry: user: secret@tcp(host)/db failed"
+	if got := redactCredentials(multi); got != "connect: postgres://[redacted] failed\nretry: [redacted]@tcp(host)/db failed" {
+		t.Errorf("multiline redaction = %q", got)
 	}
 	const plain = "schema.gcorm:10:2: invalid field password"
 	if got := redactCredentials(plain); got != plain {
