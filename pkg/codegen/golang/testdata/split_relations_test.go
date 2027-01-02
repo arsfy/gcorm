@@ -3,11 +3,15 @@ package client
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
 
+	"example.com/gentest/gen/model"
 	"example.com/gentest/gen/query"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -175,5 +179,46 @@ func TestPostgresTextArray(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A driver with another result set keeps rows open at the first EOF.
+type relationRows struct {
+	next, closeErr error
+	closed         int
+}
+
+type relationConnector struct{ rows *relationRows }
+
+func (c relationConnector) Connect(context.Context) (driver.Conn, error) {
+	return relationConn{rows: c.rows}, nil
+}
+func (relationConnector) Driver() driver.Driver { return nil }
+
+type relationConn struct {
+	driver.Conn
+	rows *relationRows
+}
+
+func (c relationConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return c.rows, nil
+}
+func (relationConn) Close() error                 { return nil }
+func (r *relationRows) Columns() []string         { return []string{"id"} }
+func (r *relationRows) Close() error              { r.closed++; return r.closeErr }
+func (r *relationRows) Next([]driver.Value) error { return r.next }
+func (*relationRows) HasNextResultSet() bool      { return true }
+func (*relationRows) NextResultSet() error        { return io.EOF }
+
+func TestRelationClosesRows(t *testing.T) {
+	failure := errors.New("driver error")
+	for _, rows := range []*relationRows{{next: io.EOF}, {next: io.EOF, closeErr: failure}, {next: failure}} {
+		db := sql.OpenDB(relationConnector{rows})
+		c := New(db)
+		_, err := c.Owner.CountChildren(t.Context(), []model.Owner{{Id: 1, Code: "a"}})
+		db.Close()
+		if rows.closed != 1 || errors.Is(err, failure) != (rows.next == failure || rows.closeErr == failure) || err != nil && !errors.Is(err, failure) {
+			t.Fatalf("rows=%+v err=%v", rows, err)
+		}
 	}
 }

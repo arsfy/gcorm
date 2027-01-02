@@ -397,6 +397,9 @@ func loadRelation[P, T any, K comparable](ctx context.Context, parents []P, q *r
 				owners = append(owners, owner)
 			}
 		}
+		if err := rows.Close(); err != nil {
+			return q.c.dbError(err)
+		}
 		if err := rows.Err(); err != nil {
 			return q.c.dbError(err)
 		}
