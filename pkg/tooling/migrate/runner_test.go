@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,6 +139,44 @@ func setMigrationAuthorizer(t *testing.T, db *sql.DB, fn sqlite.AuthorizerFn) {
 		return c.(sqlite.AuthorizerRegisterer).RegisterAuthorizer(fn)
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDeploySQLiteCleanupAfterCommit(t *testing.T) {
+	for _, fail := range []string{"legacy_alter_table", "foreign_keys", "probe", "readback"} {
+		t.Run(fail, func(t *testing.T) {
+			db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "app.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			dir := sqliteRebuildDir(t, "CREATE TABLE probe(v INTEGER); INSERT INTO probe VALUES (1);")
+			committed := false
+			setMigrationAuthorizer(t, db, func(action sqlite.AuthorizerActionCode, name, value, _, _ string) sqlite.AuthorizerReturnCode {
+				if action == sqlite.AuthTransaction && name == "COMMIT" {
+					committed = true
+				}
+				if committed && ((action == sqlite.AuthPragma && name == fail && value != "") ||
+					(fail == "probe" && action == sqlite.AuthTransaction && name == "BEGIN") ||
+					(fail == "readback" && action == sqlite.AuthPragma && value == "")) {
+					return sqlite.AuthorizerDeny
+				}
+				return sqlite.AuthorizerOK
+			})
+			res, err := Deploy(t.Context(), db, "sqlite", dir)
+			if !errors.Is(err, errSQLiteCommitted) || len(res.Applied) != 1 {
+				t.Fatalf("deploy = %+v, err=%v", res, err)
+			}
+			if db.Stats().OpenConnections != 0 {
+				t.Fatal("pooled failed cleanup session")
+			}
+			checkSQLiteMigrationString(t, db, "SELECT status FROM __gco_migrations", "applied")
+			checkSQLiteMigrationString(t, db, "SELECT count(*) FROM probe", "1")
+			if res, err := Deploy(t.Context(), db, "sqlite", dir); err != nil || len(res.Skipped) != 1 {
+				t.Fatalf("retry = %+v, err=%v", res, err)
+			}
+		})
 	}
 }
 

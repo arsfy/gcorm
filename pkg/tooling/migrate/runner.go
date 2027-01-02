@@ -115,6 +115,10 @@ func Deploy(ctx context.Context, db *sql.DB, dialect, migrationDir string) (resu
 		default:
 			err = applyMigrationSQL(ctx, db, dialect, mig.UpSQL)
 		}
+		if errors.Is(err, errSQLiteCommitted) {
+			res.Applied = append(res.Applied, mig.ID)
+			return res, fmt.Errorf("migration %q: %w", mig.ID, err)
+		}
 		if err != nil {
 			if recordErr := record(session, "failed"); recordErr != nil {
 				err = errors.Join(err, fmt.Errorf("record failed migration: %w", recordErr))
@@ -481,6 +485,8 @@ func sqliteHistoryCommit(stmts []string) int {
 	return commit
 }
 
+var errSQLiteCommitted = errors.New("SQLite migration committed but session cleanup failed")
+
 func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string, record func(migrationRunner, string) error) error {
 	commit := -1
 	if record != nil {
@@ -498,12 +504,17 @@ func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string, reco
 		}
 	}
 	var err error
+	committed := false
 	if commit >= 0 {
 		err = execMigrationStatements(ctx, conn, stmts[:commit])
 		if err == nil {
 			err = record(conn, "applied")
 		}
-		stmts = stmts[commit:]
+		if err == nil {
+			err = execMigrationStatements(ctx, conn, stmts[commit:commit+1])
+			committed = err == nil
+		}
+		stmts = stmts[commit+1:]
 	}
 	if err == nil {
 		err = execMigrationStatements(ctx, conn, stmts)
@@ -517,9 +528,15 @@ func applySQLiteScript(ctx context.Context, conn *sql.Conn, stmts []string, reco
 			err = fmt.Errorf("verify SQLite migration ended its transaction: %w", probeErr)
 		}
 	}
-	if restoreErr := rollbackSQLiteScript(cleanup, conn, settings); restoreErr != nil {
+	restoreErr := rollbackSQLiteScript(cleanup, conn, settings)
+	if restoreErr != nil {
+		err = errors.Join(err, fmt.Errorf("clean up SQLite migration: %w", restoreErr))
+	}
+	if restoreErr != nil || (committed && err != nil) {
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		return errors.Join(err, fmt.Errorf("clean up SQLite migration: %w", restoreErr))
+	}
+	if committed && err != nil {
+		return errors.Join(errSQLiteCommitted, err)
 	}
 	if err == nil && record != nil && commit < 0 {
 		return record(conn, "applied")
