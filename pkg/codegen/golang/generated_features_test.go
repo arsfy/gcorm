@@ -130,9 +130,11 @@ func record(queryText string, args []driver.NamedValue) bool {
 
 type featureDriver struct{}
 
-func (featureDriver) Open(string) (driver.Conn, error) { return featureConn{}, nil }
+func (featureDriver) Open(name string) (driver.Conn, error) {
+	return featureConn{failRollback: name == "rollback"}, nil
+}
 
-type featureConn struct{}
+type featureConn struct{ failRollback bool }
 
 func (featureConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("prepare not supported") }
 func (featureConn) Close() error                        { return nil }
@@ -149,8 +151,8 @@ func (featureConn) QueryContext(ctx context.Context, queryText string, args []dr
 	return &emptyRows{}, nil
 }
 
-func (featureConn) ExecContext(ctx context.Context, queryText string, args []driver.NamedValue) (driver.Result, error) {
-	if record(queryText, args) {
+func (c featureConn) ExecContext(ctx context.Context, queryText string, args []driver.NamedValue) (driver.Result, error) {
+	if record(queryText, args) || c.failRollback && strings.HasPrefix(queryText, "ROLLBACK TO SAVEPOINT") {
 		return nil, errCaptureFail
 	}
 	return driver.RowsAffected(1), nil
@@ -933,6 +935,35 @@ func TestNestedTxOptions(t *testing.T) {
 	if err != nil || len(captured()) != 2 {
 		t.Fatal(err, captured())
 	}
+}
+
+func TestSavepointRollbackFailure(t *testing.T) {
+	db, err := sql.Open("capture_features", "rollback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	calls := 0
+	c := client.New(db, client.WithErrorHandler(func(err error) error {
+		calls++
+		return err
+	}))
+	cause := errors.New("nested failure")
+	err = c.Tx(ctx, func(tx *client.Client) error {
+		return tx.Tx(ctx, func(*client.Client) error { return cause })
+	})
+	if !errors.Is(err, cause) || !errors.Is(err, errCaptureFail) || calls != 1 {
+		t.Fatalf("rollback error = %v, handler calls = %d", err, calls)
+	}
+	defer func() {
+		if p := recover(); p != cause || calls != 1 {
+			t.Fatalf("panic = %v, handler calls = %d", p, calls)
+		}
+	}()
+	_ = c.Tx(ctx, func(tx *client.Client) error {
+		return tx.Tx(ctx, func(*client.Client) error { panic(cause) })
+	})
 }
 
 func TestNestedTxUsesSavepoints(t *testing.T) {

@@ -1286,9 +1286,10 @@ func (c *Client) savepointTx(ctx context.Context, fn func(*clientTx) error) (err
 		}
 		// A canceled or failed RELEASE must undo the nested writes too.
 		if _, rbErr := {{if .Models}}c.executor{{else}}c.tx.sqlTx{{end}}.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+name); rbErr != nil {
-			// The outer callback may handle the error and attempt to commit.
 			_ = c.tx.sqlTx.Rollback()
-			err = fmt.Errorf("%w (rollback to savepoint: %w)", err, {{if .Models}}c.dbError(rbErr){{else}}rbErr{{end}})
+			if err != nil {
+				err = fmt.Errorf("%w (rollback to savepoint: %w)", err, {{if .Models}}c.dbError(rbErr){{else}}rbErr{{end}})
+			}
 			return
 		}
 		_, _ = {{if .Models}}c.executor{{else}}c.tx.sqlTx{{end}}.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+name)

@@ -3668,13 +3668,15 @@ func emitClient(metas []*modelMeta, includes map[string][]includeSpec, baseImpor
 	w.line("\t\t}")
 	w.line("\t\t// A canceled or failed RELEASE must undo the nested writes too.")
 	w.line("\t\tif _, rbErr := " + exec + ".ExecContext(cleanupCtx, \"ROLLBACK TO SAVEPOINT \"+name); rbErr != nil {")
-	w.line("\t\t\t// The outer callback may handle the error and attempt to commit.")
+	// Abort the outer transaction even during panic unwinding.
 	w.line("\t\t\t_ = c.tx.sqlTx.Rollback()")
+	w.line("\t\t\tif err != nil {")
 	if hasModels {
-		w.line("\t\t\terr = fmt.Errorf(\"%w (rollback to savepoint: %w)\", err, c.dbError(rbErr))")
+		w.line("\t\t\t\terr = fmt.Errorf(\"%w (rollback to savepoint: %w)\", err, c.dbError(rbErr))")
 	} else {
-		w.line("\t\t\terr = fmt.Errorf(\"%w (rollback to savepoint: %w)\", err, rbErr)")
+		w.line("\t\t\t\terr = fmt.Errorf(\"%w (rollback to savepoint: %w)\", err, rbErr)")
 	}
+	w.line("\t\t\t}")
 	w.line("\t\t\treturn")
 	w.line("\t\t}")
 	w.line("\t\t_, _ = " + exec + ".ExecContext(cleanupCtx, \"RELEASE SAVEPOINT \"+name)")
