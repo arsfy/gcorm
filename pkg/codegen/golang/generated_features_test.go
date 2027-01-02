@@ -1586,15 +1586,39 @@ func(*closeFailRows) HasNextResultSet()bool{return true}
 func(*closeFailRows) NextResultSet()error{return io.EOF}
 
 func TestReadCloseErrors(t *testing.T) {
- for _,group:=range []bool{false,true}{
-  rows:=&closeFailRows{err:errors.New("close failed")}
-  db:=sql.OpenDB(&stubRowsConnector{onQuery:func(string,[]driver.NamedValue)(driver.Rows,error){return rows,nil}})
-  c:=New(db)
-  var err error
-  if group {_,err=c.Account.GroupBy(t.Context(),[]string{"id"})} else {_,err=c.Account.FindMany(t.Context())}
-  db.Close()
-  if rows.closed!=1||!errors.Is(err,rows.err){t.Fatalf("group=%v closed=%d err=%v",group,rows.closed,err)}
- }
+	for _, op := range []string{"FindMany", "GroupBy", "Raw", "RawRows", "RawInvalid"} {
+		t.Run(op, func(t *testing.T) {
+			rows := &closeFailRows{err: errors.New("close failed")}
+			db := sql.OpenDB(&stubRowsConnector{onQuery: func(string, []driver.NamedValue) (driver.Rows, error) {
+				return rows, nil
+			}})
+			defer db.Close()
+			c := New(db)
+			var err error
+			switch op {
+			case "FindMany":
+				_, err = c.Account.FindMany(t.Context())
+			case "GroupBy":
+				_, err = c.Account.GroupBy(t.Context(), []string{"id"})
+			case "Raw":
+				_, err = Raw[struct{}](t.Context(), c, "SELECT 1")
+			case "RawRows":
+				_, err = c.RawRows(t.Context(), "SELECT 1")
+			case "RawInvalid":
+				_, err = Raw[int](t.Context(), c, "SELECT 1")
+			}
+			if rows.closed != 1 {
+				t.Fatalf("closed %d times", rows.closed)
+			}
+			if op == "RawInvalid" {
+				if err == nil || !strings.Contains(err.Error(), "must be a struct") {
+					t.Fatalf("scan error lost: %v", err)
+				}
+			} else if !errors.Is(err, rows.err) {
+				t.Fatalf("close error lost: %v", err)
+			}
+		})
+	}
 }
 
 type stubRowsConnector struct {

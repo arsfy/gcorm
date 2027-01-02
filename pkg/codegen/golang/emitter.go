@@ -3378,7 +3378,13 @@ func Raw[T any](ctx context.Context, c *Client, query string, args ...any) ([]T,
 	}
 	defer rows.Close()
 	results, err := scanRowsToStructs[T](rows, c.dialect)
-	return results, c.dbError(err)
+	if err != nil {
+		return nil, c.dbError(err)
+	}
+	if err := finishRows(rows); err != nil {
+		return nil, c.dbError(err)
+	}
+	return results, nil
 }
 
 // RawRows executes a custom SELECT query and returns row maps keyed by column name.
@@ -3389,7 +3395,13 @@ func (c *Client) RawRows(ctx context.Context, query string, args ...any) ([]map[
 	}
 	defer rows.Close()
 	results, err := scanRowsToMaps(rows)
-	return results, c.dbError(err)
+	if err != nil {
+		return nil, c.dbError(err)
+	}
+	if err := finishRows(rows); err != nil {
+		return nil, c.dbError(err)
+	}
+	return results, nil
 }
 
 // RawExec executes custom SQL and returns affected rows.

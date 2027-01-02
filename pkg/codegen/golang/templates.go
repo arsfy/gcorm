@@ -1153,37 +1153,7 @@ func escapeLikePattern(s string) string {
 	return likePatternReplacer.Replace(s)
 }
 
-// Raw executes a custom SELECT query and scans rows into T using db tags.
-func Raw[T any](ctx context.Context, c *Client, query string, args ...any) ([]T, error) {
-	rows, err := c.executor.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, c.dbError(err)
-	}
-	defer rows.Close()
-	results, err := scanRowsToStructs[T](rows, c.dialect)
-	return results, c.dbError(err)
-}
-
-// RawRows executes a custom SELECT query and returns row maps keyed by column name.
-func (c *Client) RawRows(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
-	rows, err := c.executor.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, c.dbError(err)
-	}
-	defer rows.Close()
-	results, err := scanRowsToMaps(rows)
-	return results, c.dbError(err)
-}
-
-// RawExec executes custom SQL and returns affected rows.
-func (c *Client) RawExec(ctx context.Context, query string, args ...any) (int64, error) {
-	result, err := c.executor.ExecContext(ctx, query, args...)
-	if err != nil {
-		return 0, c.dbError(err)
-	}
-	n, err := result.RowsAffected()
-	return n, c.dbError(err)
-}
+` + rawMethods + `
 {{- end}}
 
 // Tx commits on success and rolls back on error. Nested calls use savepoints.
