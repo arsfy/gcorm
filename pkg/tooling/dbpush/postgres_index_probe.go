@@ -24,7 +24,7 @@ func newProbeTableName() string {
 
 // A pooled connection can already own temporary tables. Use a fresh name
 // for each probe and surface setup errors instead of planning a rebuild.
-func createProbeTable(ctx context.Context, tx *sql.Tx, source string) (string, error) {
+func createProbeTable(ctx context.Context, tx sqlRunner, source string) (string, error) {
 	name := newProbeTableName()
 	stmt := "CREATE TEMP TABLE " + quotePostgresIdent(name) + " (LIKE " + source + ")"
 	if _, err := tx.ExecContext(ctx, stmt); err != nil {

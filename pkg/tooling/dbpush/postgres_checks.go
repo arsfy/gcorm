@@ -3,6 +3,7 @@ package dbpush
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -85,7 +86,7 @@ ORDER BY ns.nspname,t.relname,c.conname`, postgresTextArray(schemas))
 	return nil
 }
 
-func probeChecks(ctx context.Context, tx *sql.Tx, table string, live map[string]*ir.Check, target map[string]string) (err error) {
+func probeChecks(ctx context.Context, tx sqlRunner, table string, live map[string]*ir.Check, target map[string]string) (err error) {
 	if _, err = tx.ExecContext(ctx, "SAVEPOINT gco_check_probe"); err != nil {
 		return err
 	}
@@ -115,15 +116,24 @@ func probeChecks(ctx context.Context, tx *sql.Tx, table string, live map[string]
 		if probeAccessError(batchErr) {
 			return fmt.Errorf("create temporary probe table for %s: %w", table, batchErr)
 		}
+		// No siblings need probing. Leave the changed CHECK for review and
+		// let the deferred rollback restore the transaction.
+		if len(target) == 1 {
+			var state interface{ SQLState() string }
+			if errors.As(batchErr, &state) {
+				code := state.SQLState()
+				if code != "42P01" && (strings.HasPrefix(code, "42") || strings.HasPrefix(code, "22")) {
+					return ctx.Err()
+				}
+			}
+			return fmt.Errorf("probe CHECK on %s: %w", table, batchErr)
+		}
 		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT gco_check_probe"); err != nil {
 			return err
 		}
 		probe, err = createProbeTable(ctx, tx, table)
 		if err != nil {
 			return err
-		}
-		if len(target) == 1 {
-			return nil
 		}
 		ref = "pg_temp." + quotePostgresIdent(probe)
 		for name, expr := range target {

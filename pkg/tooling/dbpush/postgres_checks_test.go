@@ -1,8 +1,12 @@
 package dbpush
 
 import (
+	"context"
+	"database/sql"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestPostgresPushChecks(t *testing.T) {
@@ -144,5 +148,40 @@ func TestPostgresPreviewUsesProjectNamespaceAndIsolatesProbes(t *testing.T) {
 	}
 	if r := push(next, true, false); !r.Noop {
 		t.Fatal(r.Statements)
+	}
+}
+
+type failedCheckProbe struct {
+	stubRunner
+	statements []string
+	code       string
+}
+
+func (p *failedCheckProbe) ExecContext(_ context.Context, stmt string, _ ...any) (sql.Result, error) {
+	p.statements = append(p.statements, stmt)
+	if strings.HasPrefix(stmt, "CREATE TEMP TABLE") {
+		return nil, &pgconn.PgError{Code: p.code}
+	}
+	return stubResult{}, nil
+}
+
+func TestPostgresSingleCheckProbeFailure(t *testing.T) {
+	probe := &failedCheckProbe{code: "42703"}
+	if err := probeChecks(t.Context(), probe, "items", nil, map[string]string{"positive": "new_column > 0"}); err != nil {
+		t.Fatal(err)
+	}
+	got := probe.statements
+	if len(got) != 4 || got[0] != "SAVEPOINT gco_check_probe" || !strings.HasPrefix(got[1], "CREATE TEMP TABLE") ||
+		got[2] != "ROLLBACK TO SAVEPOINT gco_check_probe" || got[3] != "RELEASE SAVEPOINT gco_check_probe" {
+		t.Fatalf("unexpected probe statements: %v", got)
+	}
+}
+
+func TestPostgresSingleCheckProbeSetupError(t *testing.T) {
+	for _, code := range []string{"42P01", "42501", "25006", "57014"} {
+		probe := &failedCheckProbe{code: code}
+		if err := probeChecks(t.Context(), probe, "items", nil, map[string]string{"positive": "id > 0"}); err == nil || !strings.Contains(err.Error(), code) {
+			t.Errorf("SQLSTATE %s: %v", code, err)
+		}
 	}
 }
