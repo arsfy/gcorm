@@ -32,8 +32,8 @@ func pushCompiledSQLite(ctx context.Context, db *sql.DB, target *ir.Schema, hash
 		// when cancellation has already caused the transaction to roll back.
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, fkErr := conn.ExecContext(restoreCtx, sqliteSetPragma("foreign_keys", foreignKeys))
-		_, alterErr := conn.ExecContext(restoreCtx, sqliteSetPragma("legacy_alter_table", legacyAlterTable))
+		fkErr := restoreSQLitePragma(restoreCtx, conn, "foreign_keys", foreignKeys)
+		alterErr := restoreSQLitePragma(restoreCtx, conn, "legacy_alter_table", legacyAlterTable)
 		if restoreErr := errors.Join(fkErr, alterErr); restoreErr != nil {
 			// Prevent another borrower from receiving altered connection state.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
@@ -50,6 +50,21 @@ func pushCompiledSQLite(ctx context.Context, db *sql.DB, target *ir.Schema, hash
 		return nil, fmt.Errorf("configure SQLite table rename: %w", err)
 	}
 	return pushTransactional(ctx, conn, "sqlite", target, hash, dsn, opts, foreignKeys)
+}
+
+func restoreSQLitePragma(ctx context.Context, conn *sql.Conn, name string, want bool) error {
+	if _, err := conn.ExecContext(ctx, sqliteSetPragma(name, want)); err != nil {
+		return err
+	}
+	// SQLite silently ignores changes to foreign_keys during a transaction.
+	var got bool
+	if err := conn.QueryRowContext(ctx, "PRAGMA "+name).Scan(&got); err != nil {
+		return fmt.Errorf("read back %s: %w", name, err)
+	}
+	if got != want {
+		return fmt.Errorf("%s is %t, want %t", name, got, want)
+	}
+	return nil
 }
 
 func sqliteSetPragma(name string, on bool) string {

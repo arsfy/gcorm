@@ -6,7 +6,39 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 )
+
+func TestPushSQLiteDiscardsIgnoredPragmaRestore(t *testing.T) {
+	for _, name := range []string{"foreign_keys", "legacy_alter_table"} {
+		t.Run(name, func(t *testing.T) {
+			db, dsn := openTestSQLite(t)
+			db.SetMaxOpenConns(1)
+			execTriggerSQL(t, db, "PRAGMA foreign_keys = ON")
+			conn, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = conn.Raw(func(c any) error {
+				return c.(sqlite.AuthorizerRegisterer).RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, key, value, _, _ string) sqlite.AuthorizerReturnCode {
+					if action == sqlite.AuthPragma && key == name && value != "" && (value == "ON") == (name == "foreign_keys") {
+						return sqlite.AuthorizerIgnore
+					}
+					return sqlite.AuthorizerOK
+				})
+			})
+			conn.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = Push(t.Context(), db, Options{SchemaFS: triggerFS(sqliteParentSchema("note String?", true)), DatabaseURL: dsn})
+			if err == nil || !strings.Contains(err.Error(), name+" is") || db.Stats().OpenConnections != 0 {
+				t.Fatalf("restore error=%v, pool=%+v", err, db.Stats())
+			}
+		})
+	}
+}
 
 func TestPushSQLiteRebuildKeepsChildrenSequenceAndView(t *testing.T) {
 	db, dsn := openTestSQLite(t)
