@@ -853,6 +853,26 @@ func TestAggregateProjectionAndValidation(t *testing.T) {
 	}
 }
 
+func TestNestedTxOptions(t *testing.T) {
+	ctx := t.Context()
+	c := openFeatureClient(t, "postgresql")
+	opts := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	err := c.TxWithOptions(ctx, opts, func(tx *client.Client) error {
+		for _, bad := range []*sql.TxOptions{{ReadOnly: true}, {Isolation: sql.LevelSerializable}} {
+			if err := tx.TxWithOptions(ctx, bad, func(*client.Client) error {
+				t.Fatal("unexpected callback")
+				return nil
+			}); err == nil || len(captured()) != 0 {
+				t.Fatalf("nested opts %+v: %v, SQL=%v", bad, err, captured())
+			}
+		}
+		return tx.TxWithOptions(ctx, opts, func(*client.Client) error { return nil })
+	})
+	if err != nil || len(captured()) != 2 {
+		t.Fatal(err, captured())
+	}
+}
+
 func TestNestedTxUsesSavepoints(t *testing.T) {
 	ctx := context.Background()
 	c := openFeatureClient(t, "postgresql")

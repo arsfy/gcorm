@@ -450,7 +450,7 @@ type Client struct {
 type clientTx struct {
 	sqlTx      *sql.Tx
 	savepoints atomic.Int64
-	readOnly   bool
+	opts       sql.TxOptions
 }
 
 // New creates a new Client from a database connection.
@@ -1223,19 +1223,16 @@ func (c *Client) RawExec(ctx context.Context, query string, args ...any) (int64,
 }
 {{- end}}
 
-// Tx executes a function within a database transaction.
-// If the function returns nil, the transaction is committed.
-// If the function returns an error, the transaction is rolled back.
-// Calling Tx on a transaction client runs fn inside a SAVEPOINT of the
-// enclosing transaction, so an error rolls back only the nested work.
+// Tx commits on success and rolls back on error. Nested calls use savepoints.
 func (c *Client) Tx(ctx context.Context, fn func(tx *Client) error) error {
 	return c.TxWithOptions(ctx, nil, fn)
 }
 
-// TxWithOptions executes a function within a database transaction configured
-// with opts (isolation level, read-only). When called on an active transaction
-// client, it opens a nested SAVEPOINT instead.
+// TxWithOptions rejects options that conflict with the enclosing transaction.
 func (c *Client) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Client) error) error {
+	if c.tx != nil && opts != nil && (opts.ReadOnly && !c.tx.opts.ReadOnly || opts.Isolation != sql.LevelDefault && opts.Isolation != c.tx.opts.Isolation) {
+		return fmt.Errorf("a savepoint cannot change transaction options")
+	}
 	return c.runTx(ctx, opts, func(state *clientTx) error {
 		return fn(c.withTx(state))
 	})
@@ -1249,7 +1246,10 @@ func (c *Client) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*client
 	if err != nil {
 		return {{if .Models}}c.dbError(err){{else}}err{{end}}
 	}
-	state := &clientTx{sqlTx: sqlTx, readOnly: opts != nil && opts.ReadOnly}
+	state := &clientTx{sqlTx: sqlTx}
+	if opts != nil {
+		state.opts = *opts
+	}
 	completed := false
 	defer func() {
 		if !completed {

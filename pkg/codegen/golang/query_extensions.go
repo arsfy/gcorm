@@ -71,7 +71,7 @@ func (c *Client) lockClause(lock rowLock, includes int) (string, error) {
 	switch {
 	case c.dialect != "postgresql" && c.dialect != "mysql":
 		return "", fmt.Errorf("ForUpdate unsupported on %s", c.dialect)
-	case c.tx == nil || c.tx.readOnly:
+	case c.tx == nil || c.tx.opts.ReadOnly:
 		return "", fmt.Errorf("ForUpdate requires a writable transaction")
 	case includes != 0:
 		return "", fmt.Errorf("ForUpdate cannot be combined with Include")
