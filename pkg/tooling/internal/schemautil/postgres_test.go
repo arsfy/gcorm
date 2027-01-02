@@ -39,3 +39,18 @@ func TestImplicitPostgresNameScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestImplicitSequenceCollision(t *testing.T) {
+	f := &ir.Field{Name: "id", DBName: "key", Default: &ir.DefaultValue{IsFunction: true, FuncName: "autoincrement"}}
+	s := &ir.Schema{Models: []*ir.Model{{Name: "A", DBName: "records", Fields: []*ir.Field{f}}, {Name: "records_key_seq"}}}
+	if err := ValidateImplicitPostgresNames(s); err == nil || !strings.Contains(err.Error(), "records_key_seq") {
+		t.Fatal(err)
+	}
+	s.Models[1].Schema = "other"
+	if err := ValidateImplicitPostgresNames(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := postgresSequenceName(strings.Repeat("a", 63), "id"); len(got) != 63 || !strings.HasSuffix(got, "_id_seq") {
+		t.Fatal(got)
+	}
+}

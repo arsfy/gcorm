@@ -150,6 +150,9 @@ func ValidateImplicitPostgresNames(schema *ir.Schema) error {
 			col := cmp.Or(f.DBName, sqlname.SnakeCase(f.Name))
 			check("column", "column", ns, table, col)
 			columns[f.Name] = col
+			if f.Identity != "" || f.Default != nil && f.Default.IsFunction && f.Default.FuncName == "autoincrement" {
+				check("sequence", "relation", ns, "", postgresSequenceName(table, col))
+			}
 		}
 		physical := func(fields []string) []string {
 			out := make([]string, len(fields))
@@ -190,4 +193,17 @@ func ValidateImplicitPostgresNames(schema *ir.Schema) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// PostgreSQL balances the longer identifier first, reserving "_<column>_seq".
+func postgresSequenceName(table, column string) string {
+	a, b := len(table), len(column)
+	for a+b > sqlname.MaxIdentifierBytes-len("__seq") {
+		if a > b {
+			a--
+		} else {
+			b--
+		}
+	}
+	return sqlname.ClipUTF8(table, a) + "_" + sqlname.ClipUTF8(column, b) + "_seq"
 }
