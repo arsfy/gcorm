@@ -555,7 +555,7 @@ func sameKeyValue(a, b any) bool {
 	}
 	// Optional keys pair Equals(*T) with Set(T).
 	switch a.(type) {
-	case string, int, int16, int32, int64, uint64, bool:
+	case string, int, int16, int32, int64, uint64, bool, time.Time:
 		if a == b {
 			return true
 		}

@@ -1097,6 +1097,26 @@ func roundTripList[T any](t *testing.T, dialect string, in []T) []T {
 	return out
 }
 
+func TestTimeConflictKeyComparison(t *testing.T) {
+	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("east", 3600))
+	// Different location pointers can still be structurally equal.
+	copyZone := stamp.In(time.FixedZone("east", 3600))
+	if stamp == copyZone || !reflect.DeepEqual(stamp, copyZone) {
+		t.Fatal("invalid location fixture")
+	}
+	for _, other := range []any{stamp, &stamp, copyZone, &copyZone} {
+		if !sameKeyValue(stamp, other) || !sameKeyValue(other, stamp) {
+			t.Fatalf("rejected matching time key %v", other)
+		}
+	}
+	// Equal instants alone never implied equal conflict keys.
+	for _, other := range []any{stamp.UTC(), stamp.Add(time.Nanosecond), (*time.Time)(nil), nil, []byte("east")} {
+		if sameKeyValue(stamp, other) || sameKeyValue(other, stamp) {
+			t.Fatalf("accepted mismatched time key %v", other)
+		}
+	}
+}
+
 func TestGroupProjectionBuffer(t *testing.T) {
 	quote := func(_ *Client, field string) (string, error) { return field, nil }
 	var empty strings.Builder
