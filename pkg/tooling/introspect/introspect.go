@@ -694,7 +694,7 @@ func mapSQLType(provider, sqlType string) string {
 	upper := strings.ToUpper(strings.TrimSpace(sqlType))
 
 	switch {
-	case strings.Contains(upper, "UUID"), strings.Contains(upper, "CHAR(36)"):
+	case upper == "UUID", provider == "mysql" && upper == "CHAR(36)":
 		return "UUID"
 	case strings.HasPrefix(upper, "BIGINT"), strings.HasPrefix(upper, "BIGSERIAL"):
 		return "BigInt"

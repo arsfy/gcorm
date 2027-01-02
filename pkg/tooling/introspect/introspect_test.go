@@ -896,6 +896,11 @@ func TestMapSQLTypeAdditional(t *testing.T) {
 		want     string
 	}{
 		{"mysql", "CHAR(36)", "UUID"},
+		{"mysql", "VARCHAR(36)", "String"},
+		{"postgresql", "CHAR(36)", "String"},
+		{"postgresql", "VARCHAR(36)", "String"},
+		{"sqlite", "CHAR(36)", "String"},
+		{"sqlite", "VARCHAR(36)", "String"},
 		{"postgresql", "BIGSERIAL", "BigInt"},
 		{"postgresql", "SERIAL", "Int"},
 		{"postgresql", "TINYINT(1)", "Int"}, // Boolean mapping is mysql-only
