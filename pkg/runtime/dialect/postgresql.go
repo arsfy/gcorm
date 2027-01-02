@@ -10,6 +10,7 @@ import (
 
 	"github.com/arsfy/gcorm/pkg/runtime"
 	gcoerr "github.com/arsfy/gcorm/pkg/runtime/errors"
+	"github.com/arsfy/gcorm/pkg/runtime/sqlbuilder"
 )
 
 // PostgreSQL implements the runtime.Dialect interface for PostgreSQL databases.
@@ -20,11 +21,7 @@ func (PostgreSQL) Name() string { return "postgresql" }
 func (PostgreSQL) Placeholder(n int) string { return "$" + strconv.Itoa(n) }
 
 func (PostgreSQL) QuoteIdent(parts ...string) string {
-	quoted := make([]string, len(parts))
-	for i, p := range parts {
-		quoted[i] = `"` + strings.ReplaceAll(p, `"`, `""`) + `"`
-	}
-	return strings.Join(quoted, ".")
+	return sqlbuilder.QuoteIdent("postgresql", parts...)
 }
 
 func (PostgreSQL) SupportsReturning() bool { return true }

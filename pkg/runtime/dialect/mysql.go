@@ -11,6 +11,7 @@ import (
 
 	"github.com/arsfy/gcorm/pkg/runtime"
 	gcoerr "github.com/arsfy/gcorm/pkg/runtime/errors"
+	"github.com/arsfy/gcorm/pkg/runtime/sqlbuilder"
 )
 
 // MySQL implements the runtime.Dialect interface for MySQL databases.
@@ -21,11 +22,7 @@ func (MySQL) Name() string { return "mysql" }
 func (MySQL) Placeholder(_ int) string { return "?" }
 
 func (MySQL) QuoteIdent(parts ...string) string {
-	quoted := make([]string, len(parts))
-	for i, p := range parts {
-		quoted[i] = "`" + strings.ReplaceAll(p, "`", "``") + "`"
-	}
-	return strings.Join(quoted, ".")
+	return sqlbuilder.QuoteIdent("mysql", parts...)
 }
 
 func (MySQL) SupportsReturning() bool { return false }

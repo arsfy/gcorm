@@ -329,3 +329,13 @@ func TestContract_SupportsFeatureConsistency(t *testing.T) {
 		})
 	}
 }
+
+func TestContract_QuoteIdentNUL(t *testing.T) {
+	for name, d := range contractDialects() {
+		got := d.QuoteIdent("s\x00", "a\x00\"`\x00b")
+		want := d.QuoteIdent("s", "a\"`b")
+		if got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/arsfy/gcorm/pkg/runtime"
 	gcoerr "github.com/arsfy/gcorm/pkg/runtime/errors"
+	"github.com/arsfy/gcorm/pkg/runtime/sqlbuilder"
 )
 
 // SQLite implements the runtime.Dialect interface for SQLite databases.
@@ -21,11 +22,7 @@ func (SQLite) Name() string { return "sqlite" }
 func (SQLite) Placeholder(_ int) string { return "?" }
 
 func (SQLite) QuoteIdent(parts ...string) string {
-	quoted := make([]string, len(parts))
-	for i, p := range parts {
-		quoted[i] = `"` + strings.ReplaceAll(p, `"`, `""`) + `"`
-	}
-	return strings.Join(quoted, ".")
+	return sqlbuilder.QuoteIdent("sqlite", parts...)
 }
 
 func (SQLite) SupportsReturning() bool { return false }
