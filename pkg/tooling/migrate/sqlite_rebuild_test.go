@@ -112,3 +112,24 @@ func checkSQLiteMigrationString(t *testing.T, db *sql.DB, query, want string) {
 		t.Fatalf("%s returned %q, error = %v, want %q", query, got, err, want)
 	}
 }
+
+func TestSQLiteForeignKeyDown(t *testing.T) {
+	schema := compileSQLiteRebuildSchema(t, "label String?", "old", true)
+	gen := DDLGenerator{Dialect: "sqlite", Schema: schema}
+	for _, old := range []*ir.Schema{nil, compileSQLiteRebuildSchema(t, "label String?", "old", false)} {
+		db := openSQLiteMigrationDB(t)
+		if old != nil {
+			applySQLiteMigration(t, db, (DDLGenerator{Dialect: "sqlite", Schema: old}).GenerateUp(Diff(nil, old)))
+		}
+		cs := Diff(old, schema)
+		applySQLiteMigration(t, db, gen.GenerateUp(cs))
+		checkSQLiteMigrationString(t, db, "SELECT count(*) FROM pragma_foreign_key_list('children')", "1")
+		applySQLiteMigration(t, db, gen.GenerateDown(cs))
+		checkSQLiteMigrationString(t, db, "SELECT count(*) FROM pragma_foreign_key_list('children')", "0")
+		want := "0"
+		if old != nil {
+			want = "1"
+		}
+		checkSQLiteMigrationString(t, db, "SELECT count(*) FROM sqlite_schema WHERE name='children'", want)
+	}
+}

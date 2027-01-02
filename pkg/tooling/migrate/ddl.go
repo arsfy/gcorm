@@ -1318,10 +1318,13 @@ func topoSortTables(schema *ir.Schema, tables []string) []string {
 	return append(ordered, remaining...)
 }
 
-// dropFKSQL drops a foreign key. Without an explicit name, PostgreSQL and
-// SQLite also drop the names older versions generated: comma-joined fields
-// and full names longer than the identifier limit.
+// dropFKSQL also handles legacy PostgreSQL constraint names.
 func (g DDLGenerator) dropFKSQL(c Change) string {
+	// Existing SQLite tables use the reverse rebuild. Newly created
+	// tables lose their inline foreign keys with the table itself.
+	if g.Dialect == "sqlite" {
+		return ""
+	}
 	tbl := g.tableRef(c.Schema, c.Model)
 	fields := splitDetailList(c.Details["fields"])
 	name := c.Details["name"]
