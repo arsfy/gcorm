@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	stderrors "errors"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -68,12 +69,24 @@ func (SQLite) ClassifyError(err error) *runtime.DBError {
 
 	msg := err.Error()
 
-	// Prefer structured SQLite driver error codes (e.g. modernc.org/sqlite *sqlite.Error).
-	var coder interface{ Code() int }
-	if stderrors.As(err, &coder) {
-		if classified := classifySQLiteCode(err, coder.Code(), msg); classified != nil {
-			return classified
+	// Code() alone is also common on business errors. Recognize the
+	// driver without pulling SQLite into every runtime user's binary.
+	var classified *runtime.DBError
+	walkErrorChain(err, func(e error) bool {
+		coder, ok := e.(interface{ Code() int })
+		if !ok {
+			return false
 		}
+		v := reflect.Indirect(reflect.ValueOf(e))
+		if !v.IsValid() || v.Type().PkgPath() != "modernc.org/sqlite" || v.Type().Name() != "Error" {
+			return false
+		}
+		msg = e.Error()
+		classified = classifySQLiteCode(err, coder.Code(), msg)
+		return true
+	})
+	if classified != nil {
+		return classified
 	}
 
 	switch {

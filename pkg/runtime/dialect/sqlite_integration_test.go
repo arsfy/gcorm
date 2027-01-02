@@ -10,6 +10,12 @@ import (
 	gcoerr "github.com/arsfy/gcorm/pkg/runtime/errors"
 )
 
+type sqliteWrapper struct{ error }
+
+func (sqliteWrapper) Error() string   { return "write failed" }
+func (sqliteWrapper) Code() int       { return 5 }
+func (w sqliteWrapper) Unwrap() error { return w.error }
+
 // TestSQLiteClassifyErrorAgainstServer runs real statements through
 // modernc.org/sqlite and checks structured error classification.
 func TestSQLiteClassifyErrorAgainstServer(t *testing.T) {
@@ -55,7 +61,7 @@ func TestSQLiteClassifyErrorAgainstServer(t *testing.T) {
 			if execErr == nil {
 				t.Fatalf("expected error from %s", tc.stmt)
 			}
-			got := SQLite{}.ClassifyError(execErr)
+			got := SQLite{}.ClassifyError(sqliteWrapper{execErr})
 			if got == nil {
 				t.Fatalf("ClassifyError(%v) = nil", execErr)
 			}

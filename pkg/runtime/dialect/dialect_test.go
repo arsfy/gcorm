@@ -686,10 +686,10 @@ func (e fakeSQLiteCodedErr) Code() int     { return e.code }
 
 func TestSQLiteClassifyStructuredCode(t *testing.T) {
 	sl := SQLite{}
-	if got := sl.ClassifyError(fakeSQLiteCodedErr{code: 1555, msg: "pk violation"}); got == nil || got.Code != gcoerr.CodeUniqueViolation {
-		t.Errorf("code 1555 -> %+v, want CodeUniqueViolation", got)
-	}
-	if got := sl.ClassifyError(fakeSQLiteCodedErr{code: 5, msg: "busy"}); got == nil || got.Code != gcoerr.CodeDeadlock {
-		t.Errorf("code 5 -> %+v, want CodeDeadlock", got)
+	for _, code := range []int{5, 6, 9, 10, 14, 275, 787, 1299, 1555, 2067} {
+		err := fmt.Errorf("checkout: %w", fakeSQLiteCodedErr{code: code, msg: "order rejected"})
+		if got := sl.ClassifyError(err); got != nil {
+			t.Errorf("business code %d misclassified as %+v", code, got)
+		}
 	}
 }
