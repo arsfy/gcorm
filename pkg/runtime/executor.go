@@ -186,9 +186,8 @@ func (db *DB) TxWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx
 	if err := fn(tx); err != nil {
 		completed = true
 		if !tx.done.Load() {
-			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && tx.logger != nil {
-				logTxAction(ctx, tx.logger, "rollback", 0, rbErr)
-			}
+			// Rollback logs its own outcome. Keep the callback error primary.
+			_ = tx.Rollback()
 		}
 		return err
 	}

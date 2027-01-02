@@ -23,23 +23,28 @@ import (
 
 type fakeDriver struct{}
 
-func (d *fakeDriver) Open(_ string) (driver.Conn, error) {
-	return &fakeConn{}, nil
+func (d *fakeDriver) Open(name string) (driver.Conn, error) {
+	c := &fakeConn{}
+	if name == "rollback-failure" {
+		c.rollbackErr = errors.New("rollback failed")
+	}
+	return c, nil
 }
 
-type fakeConn struct{}
+type fakeConn struct{ rollbackErr error }
 
 func (c *fakeConn) Prepare(_ string) (driver.Stmt, error) { return &fakeStmt{}, nil }
 func (c *fakeConn) Close() error                          { return nil }
-func (c *fakeConn) Begin() (driver.Tx, error)             { return &fakeTx{}, nil }
+func (c *fakeConn) Begin() (driver.Tx, error)             { return &fakeTx{rollbackErr: c.rollbackErr}, nil }
 
 type fakeTx struct {
-	committed  bool
-	rolledBack bool
+	committed   bool
+	rolledBack  bool
+	rollbackErr error
 }
 
 func (t *fakeTx) Commit() error   { t.committed = true; return nil }
-func (t *fakeTx) Rollback() error { t.rolledBack = true; return nil }
+func (t *fakeTx) Rollback() error { t.rolledBack = true; return t.rollbackErr }
 
 type fakeStmt struct{}
 
@@ -592,6 +597,21 @@ type atomicSpyLogger struct {
 
 func (l *atomicSpyLogger) Log(_ context.Context, _ LogLevel, _ string, _ ...any) {
 	l.calls.Add(1)
+}
+
+func TestRollbackFailureLoggedOnce(t *testing.T) {
+	raw, err := sql.Open("fakedb", "rollback-failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	spy := &atomicSpyLogger{}
+	db := NewDB(raw, &mockDialect{name: "test"}, WithLogger(spy))
+	want := errors.New("callback")
+	err = db.Tx(t.Context(), func(*Tx) error { return want })
+	if !errors.Is(err, want) || spy.calls.Load() != 2 {
+		t.Fatalf("want begin and one rollback, got %d calls, error=%v", spy.calls.Load(), err)
+	}
 }
 
 func TestLoggerInvokedOnDBAndTx(t *testing.T) {
