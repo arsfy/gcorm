@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ast"
 	"github.com/arsfy/gcorm/pkg/schema/formatter"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
@@ -535,35 +536,23 @@ func indexSchemaFields(table TableInfo, idx IndexInfo, mapping map[string]string
 				break
 			}
 		}
-		if len(out) == i && strings.TrimSpace(expression) != "" && len(table.Columns) > 0 {
-			out = append(out, mapping[table.Columns[0].Name])
+		if len(out) == i || out[i] == "" {
+			return nil
 		}
 	}
 	return out
 }
 
 func postgresExpressionReferencesColumn(expression, column string) bool {
-	for _, candidate := range []string{column, `"` + strings.ReplaceAll(column, `"`, `""`) + `"`} {
-		for start := 0; ; {
-			i := strings.Index(expression[start:], candidate)
-			if i < 0 {
-				break
-			}
-			i += start
-			beforeOK := i == 0 || !isIdentifierByte(expression[i-1])
-			end := i + len(candidate)
-			afterOK := end == len(expression) || !isIdentifierByte(expression[end])
-			if beforeOK && afterOK {
-				return true
-			}
-			start = end
+	quoted := `"` + strings.ReplaceAll(column, `"`, `""`) + `"`
+	found := false
+	err := pgsql.Scan(expression, func(t pgsql.Token) error {
+		if !t.Comment && (t.Text == quoted || t.Text == column) {
+			found = true
 		}
-	}
-	return false
-}
-
-func isIdentifierByte(b byte) bool {
-	return b == '_' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
+		return nil
+	})
+	return err == nil && found
 }
 
 func hasIndexExpressions(expressions []string) bool {

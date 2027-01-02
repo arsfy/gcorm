@@ -160,7 +160,7 @@ func TestGenerateSchemaWithExpressionUniqueIndex(t *testing.T) {
 	}
 }
 
-func TestGenerateSchemaPreservesConstantExpressionIndex(t *testing.T) {
+func TestGenerateSchemaMarksConstantExpressionIndexExternal(t *testing.T) {
 	tables := []TableInfo{{
 		Name:    "events",
 		Columns: []ColumnInfo{{Name: "id", DataType: "INT", IsPrimaryKey: true}},
@@ -172,7 +172,7 @@ func TestGenerateSchemaPreservesConstantExpressionIndex(t *testing.T) {
 	}}
 
 	schema := GenerateSchema("postgresql", tables)
-	want := `@@index([id], name: "idx_events_constant", expression: "1")`
+	want := `@@unmanagedIndex("idx_events_constant")`
 	if !strings.Contains(schema, want) {
 		t.Fatalf("constant expression index was not preserved:\n%s", schema)
 	}
@@ -821,6 +821,9 @@ func TestSanitizeNameFallbacks(t *testing.T) {
 }
 
 func TestPostgresExpressionReferencesColumn(t *testing.T) {
+	if postgresExpressionReferencesColumn("lower('id') /* id */", "id") {
+		t.Fatal("matched column inside literal or comment")
+	}
 	tests := []struct {
 		expression string
 		column     string
