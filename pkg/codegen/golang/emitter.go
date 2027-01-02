@@ -2112,8 +2112,15 @@ func (c *Client) queryBulkMaps(ctx context.Context, op string, n int, retCols, d
 }
 `
 
+// Finish explicitly to report close errors before loading includes. Clearing
+// the pointer keeps the deferred cleanup safe on both success and early exit.
 const executionHelpers = `
-func finishRows(rows *sql.Rows) error {
+func finishRows(p **sql.Rows) error {
+	rows := *p
+	if rows == nil {
+		return nil
+	}
+	*p = nil
 	err := rows.Err()
 	closeErr := rows.Close()
 	if err != nil {
@@ -2579,7 +2586,7 @@ func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fiel
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, c.dbError(err))
 	}
-	defer rows.Close()
+	defer finishRows(&rows)
 	groupVals := make([]any, len(fields))
 	aggDest := make([]any, len(fns))
 	scanDest := make([]any, 0, len(fields)+1+len(fns))
@@ -2609,7 +2616,7 @@ func (c *Client) scanGroupBy(ctx context.Context, op, q string, args []any, fiel
 		}
 		onRow(group, count, avg, sum, minVals, maxVals)
 	}
-	if err := finishRows(rows); err != nil {
+	if err := finishRows(&rows); err != nil {
 		return fmt.Errorf("%s: %w", op, c.dbError(err))
 	}
 	return nil
@@ -3383,12 +3390,12 @@ func Raw[T any](ctx context.Context, c *Client, query string, args ...any) ([]T,
 	if err != nil {
 		return nil, c.dbError(err)
 	}
-	defer rows.Close()
+	defer finishRows(&rows)
 	results, err := scanRowsToStructs[T](rows, c.dialect)
 	if err != nil {
 		return nil, c.dbError(err)
 	}
-	if err := finishRows(rows); err != nil {
+	if err := finishRows(&rows); err != nil {
 		return nil, c.dbError(err)
 	}
 	return results, nil
@@ -3400,12 +3407,12 @@ func (c *Client) RawRows(ctx context.Context, query string, args ...any) ([]map[
 	if err != nil {
 		return nil, c.dbError(err)
 	}
-	defer rows.Close()
+	defer finishRows(&rows)
 	results, err := scanRowsToMaps(rows)
 	if err != nil {
 		return nil, c.dbError(err)
 	}
-	if err := finishRows(rows); err != nil {
+	if err := finishRows(&rows); err != nil {
 		return nil, c.dbError(err)
 	}
 	return results, nil
@@ -4714,7 +4721,7 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.str(name)
 	w.line(".FindMany: %w\", a.client.dbError(err))")
 	w.line("\t}")
-	w.line("\tdefer rows.Close()")
+	w.line("\tdefer finishRows(&rows)")
 	w.str("\tresults := []model.")
 	w.str(name)
 	w.line("{}")
@@ -4741,7 +4748,7 @@ func emitModelReads(w *codeWriter, mm *modelMeta, p generationPlan, hasIncludes 
 	w.line("\t\t}")
 	w.line("\t\tresults = append(results, item)")
 	w.line("\t}")
-	w.line("\tif err := finishRows(rows); err != nil {")
+	w.line("\tif err := finishRows(&rows); err != nil {")
 	w.str("\t\treturn nil, fmt.Errorf(\"")
 	w.str(name)
 	w.line(".FindMany: %w\", a.client.dbError(err))")

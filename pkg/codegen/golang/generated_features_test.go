@@ -1604,6 +1604,29 @@ func(r *closeFailRows) Close()error{r.closed++;return r.err}
 func(*closeFailRows) HasNextResultSet()bool{return true}
 func(*closeFailRows) NextResultSet()error{return io.EOF}
 
+func TestReadCleanupOnPanic(t *testing.T) {
+	rows := &closeFailRows{
+		stubRows: stubRows{cols: []string{"Value"}, rows: [][]driver.Value{{int64(1)}}},
+		err: errors.New("close failed"),
+	}
+	db := sql.OpenDB(&stubRowsConnector{onQuery: func(string, []driver.NamedValue) (driver.Rows, error) {
+		return rows, nil
+	}})
+	defer db.Close()
+	defer func() {
+		if got := recover(); got != "handler panic" {
+			t.Fatalf("lost handler panic: %v", got)
+		}
+		if rows.closed != 1 || db.Stats().InUse != 0 {
+			t.Fatalf("closed %d times, connections in use %d", rows.closed, db.Stats().InUse)
+		}
+	}()
+	// The driver returns one column for a multi-column model. Handle the
+	// resulting scan error while rows are still open.
+	c := New(db, WithErrorHandler(func(error) error { panic("handler panic") }))
+	_, _ = c.Account.FindMany(t.Context())
+}
+
 func TestReadCloseErrors(t *testing.T) {
 	for _, op := range []string{"FindMany", "GroupBy", "Raw", "RawRows", "RawInvalid"} {
 		t.Run(op, func(t *testing.T) {

@@ -1790,7 +1790,7 @@ func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, incl
 	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.FindMany: %w", a.client.dbError(err))
 	}
-	defer rows.Close()
+	defer finishRows(&rows)
 	results := []model.{{$model.Name}}{}
 	for rows.Next() {
 		var item model.{{$model.Name}}
@@ -1799,7 +1799,7 @@ func (a {{$model.Name}}Actions) findMany(ctx context.Context, lock rowLock, incl
 		}
 		results = append(results, item)
 	}
-	if err := finishRows(rows); err != nil {
+	if err := finishRows(&rows); err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.FindMany: %w", a.client.dbError(err))
 	}
 	if len(includes) > 0 && len(results) > 0 {
@@ -2283,7 +2283,7 @@ func (a {{$model.Name}}Actions) GroupByWhere(ctx context.Context, fields []strin
 	if err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.GroupBy: %w", a.client.dbError(err))
 	}
-	defer rows.Close()
+	defer finishRows(&rows)
 	results := []query.{{$model.Name}}GroupByResult{}
 	for rows.Next() {
 		r := query.{{$model.Name}}GroupByResult{
@@ -2315,7 +2315,7 @@ func (a {{$model.Name}}Actions) GroupByWhere(ctx context.Context, fields []strin
 		}
 		results = append(results, r)
 	}
-	if err := finishRows(rows); err != nil {
+	if err := finishRows(&rows); err != nil {
 		return nil, fmt.Errorf("{{$model.Name}}.GroupBy: %w", a.client.dbError(err))
 	}
 	return results, nil
