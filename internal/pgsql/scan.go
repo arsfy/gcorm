@@ -12,6 +12,8 @@ type Token struct {
 	Text       string
 	Start, End int
 	Comment    bool
+	Continued  bool // single-quoted continuation after a newline
+	escape     bool // E'...' or one of its continuations
 }
 
 func wordStart(c byte) bool {
@@ -24,11 +26,12 @@ func Scan(src string, visit func(Token) error) error {
 	if strings.IndexByte(src, 0) >= 0 {
 		return fmt.Errorf("SQL contains NUL")
 	}
+	quoteEnd, wasEscape := -1, false
 	for i := 0; i < len(src); {
 		start := i
 		c := src[i]
 		i++
-		comment := false
+		comment, continued, escape := false, false, false
 		switch {
 		case strings.ContainsRune(" \t\r\n\f", rune(c)):
 			continue
@@ -57,8 +60,11 @@ func Scan(src string, visit func(Token) error) error {
 				return fmt.Errorf("unclosed SQL comment at byte %d", start)
 			}
 		case c == '\'' || c == '"' || (c == 'E' || c == 'e') && i < len(src) && src[i] == '\'':
-			escape := c == 'E' || c == 'e'
-			if escape {
+			// PostgreSQL carries E-string semantics into plain quoted
+			// continuations separated by a newline, including -- comments.
+			continued = c == '\'' && quoteEnd >= 0 && strings.ContainsAny(src[quoteEnd:start], "\r\n")
+			escape = c == 'E' || c == 'e' || continued && wasEscape
+			if c == 'E' || c == 'e' {
 				c = '\''
 				i++
 			}
@@ -97,7 +103,12 @@ func Scan(src string, visit func(Token) error) error {
 				i++
 			}
 		}
-		if err := visit(Token{Text: src[start:i], Start: start, End: i, Comment: comment}); err != nil {
+		if c == '\'' {
+			quoteEnd, wasEscape = i, escape
+		} else if !comment || c != '-' {
+			quoteEnd = -1
+		}
+		if err := visit(Token{Text: src[start:i], Start: start, End: i, Comment: comment, Continued: continued, escape: escape}); err != nil {
 			return err
 		}
 	}

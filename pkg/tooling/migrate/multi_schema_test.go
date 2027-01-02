@@ -9,6 +9,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/arsfy/gcorm/internal/pgsql"
 	"github.com/arsfy/gcorm/pkg/schema/ir"
 	"github.com/arsfy/gcorm/pkg/tooling/internal/schemautil"
 	"github.com/arsfy/gcorm/testdata/multischema"
@@ -379,6 +380,17 @@ func TestPostgresLockedScriptSessionCommands(t *testing.T) {
 		"DO $$ BEGIN PERFORM pg_advisory_unlock_all(); END $$",
 		`do language plpgsql $body$ BEGIN IF true THEN PERFORM pg_catalog."pg_advisory_unlock"(2824262875); END IF; END $body$`,
 		"DO 'BEGIN PERFORM pg_advisory_unlock_all /* comment */ (); END' LANGUAGE plpgsql",
+		`DO E'BEGIN PERFORM pg_advisory_unlock_all(); END';`,
+		`DO e'BEGIN PERFORM pg_advisory_unlock_all(); END';`,
+		`DO E'BEGIN RESET ALL; END';`,
+		`DO E'BEGIN -- comment\nPERFORM pg_advisory_unlock_all(); END'`,
+		`DO E'BEGIN PERFORM pg_advisory_\x75\156\u006cock_all(); END'`,
+		"DO 'BEGIN RESET ALL;'\n' END'",
+		"DO 'BEGIN RE'\r\n'SET ALL; END'",
+		"DO 'BEGIN PERFORM pg_advisory_' -- continuation\n'unlock_all(); END'",
+		`DO LANGUAGE E'plpg'
+'sql' e'BEGIN PERFORM pg_advisory_'
+'unlock_all(); END'`,
 		"DO $$ BEGIN SET ROLE other; END $$",
 		"DO $$ BEGIN NULL; RESET ALL; END $$",
 		"DO $$ BEGIN IF true THEN DISCARD ALL; END IF; END $$",
@@ -395,6 +407,11 @@ func TestPostgresLockedScriptSessionCommands(t *testing.T) {
 		"DO $$ BEGIN RAISE NOTICE 'pg_advisory_unlock_all()'; /* SET ROLE other */ END $$",
 		"DO $fn$ BEGIN PERFORM $q$pg_advisory_unlock_all()$q$; END $fn$ LANGUAGE plpgsql",
 		"DO 'BEGIN RAISE NOTICE ''RESET ALL''; END'",
+		`DO E'BEGIN RAISE NOTICE \'pg_advisory_unlock_all()\\\'; END'`,
+		`DO e'BEGIN RAISE NOTICE ''RESET ALL''; END' LANGUAGE plpgsql`,
+		`DO 'BEGIN RAISE NOTICE ''pg_advisory_'
+'unlock_all()''; END'`,
+		`DO E'BEGIN -- pg_advisory_unlock_all()\nNULL; END'`,
 		"DO $$ BEGIN UPDATE t SET role = 'admin'; END $$",
 		"DO $$ BEGIN -- pg_advisory_unlock_all()\n NULL; END $$",
 		"DO $$ # don't parse as SQL $$ LANGUAGE plpython3u",
@@ -436,14 +453,62 @@ func TestPostgresMigrationDOUnlockPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	script := "CREATE TABLE started(id int); VACUUM started; DO $$ BEGIN PERFORM pg_advisory_unlock_all(); END $$"
-	err = applyPostgresScript(ctx, conn, script, func(migrationRunner, string) error {
-		t.Fatal("history written before preflight completed")
-		return nil
-	})
-	if err == nil || !strings.Contains(err.Error(), "migration lock") {
-		t.Fatalf("expected lock guard, got %v", err)
+	for _, stmt := range []string{
+		"DO $$ BEGIN PERFORM pg_advisory_unlock_all(); END $$",
+		`DO E'BEGIN PERFORM pg_advisory_unlock_all(); END'`,
+		`DO e'BEGIN -- note\nPERFORM pg_advisory_' -- continuation
+'unlock_all(); END'`,
+		"DO 'BEGIN PERFORM pg_advisory_unlock_all();'\n' END'",
+	} {
+		script := "CREATE TABLE started(id int); VACUUM started; " + stmt
+		err = applyPostgresScript(ctx, conn, script, func(migrationRunner, string) error {
+			t.Fatal("history written before preflight completed")
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "migration lock") {
+			t.Fatalf("%s: expected lock guard, got %v", stmt, err)
+		}
 	}
 	p.check("true", "SELECT (to_regclass('started') IS NULL)::text")
 	p.check("false", "SELECT pg_try_advisory_xact_lock(2824262875)::text")
+}
+
+func TestPostgresDOStringBoundaries(t *testing.T) {
+	const stmt = `DO E'BEGIN ' -- continuation
+'RAISE NOTICE \'ok; pg_advisory_unlock_all()\'; END'`
+	for _, locked := range []bool{false, true} {
+		got, _, err := splitPostgresScript(stmt+"; SELECT 1;", locked)
+		if err != nil || !reflect.DeepEqual(got, []string{stmt, "SELECT 1"}) {
+			t.Fatalf("locked=%t: %q, %v", locked, got, err)
+		}
+	}
+}
+
+func TestPostgresMigrationLiteralDecoding(t *testing.T) {
+	p := openPostgresMigrationDB(t)
+	for _, literal := range []string{
+		`E'it\'s ''quoted'' \\ \b\f\n\r\t\v \x \a'`,
+		`e'\x41\101\x7\77\7\u0041\U0001F642\uD83D\uDE42'`,
+		`E'begin ' -- newline
+'\'escaped; quotes\''
+'\nend'`,
+		"'with ''quotes'' and '\n'plain \\n'",
+		`$tag$'no escapes' \n$tag$`,
+	} {
+		var b strings.Builder
+		err := pgsql.Scan(literal, func(tok pgsql.Token) error {
+			if tok.Comment {
+				return nil
+			}
+			v, err := tok.StringValue()
+			b.WriteString(v)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := p.query("SELECT " + literal); b.String() != want {
+			t.Errorf("%s: decoded %q, PostgreSQL returned %q", literal, b.String(), want)
+		}
+	}
 }

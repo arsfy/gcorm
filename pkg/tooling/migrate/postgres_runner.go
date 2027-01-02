@@ -116,6 +116,9 @@ func splitPostgresScript(src string, locked bool) ([]string, int, error) {
 			start = t.Start
 		}
 		if locked {
+			if guard.head[0] == "DO" {
+				return guard.doToken(t)
+			}
 			return guard.check(t.Text)
 		}
 		return nil
@@ -136,12 +139,45 @@ type postgresSessionGuard struct {
 	head           [3]string
 	n              int
 	body, language string
+	inLanguage     bool
+	bodyParts      []string
+}
+
+// DO accepts LANGUAGE before or after the code. Both may be quoted
+// strings, including newline-separated continuations.
+func (g *postgresSessionGuard) doToken(t pgsql.Token) error {
+	if !t.Continued {
+		g.inLanguage = strings.EqualFold(g.prev, "LANGUAGE")
+	}
+	g.prev = t.Text
+	if strings.EqualFold(t.Text, "LANGUAGE") {
+		return nil
+	}
+	value, err := t.StringValue()
+	if err != nil {
+		return err
+	}
+	switch {
+	case g.inLanguage:
+		g.language += value
+	case t.Continued:
+		if g.bodyParts == nil {
+			g.bodyParts = append(g.bodyParts, g.body)
+		}
+		g.bodyParts = append(g.bodyParts, value)
+	default:
+		g.body = value
+	}
+	return nil
 }
 
 // LANGUAGE can follow the body. Wait for the entire DO statement before
 // scanning it, and don't apply SQL lexical rules to other languages.
 // This checks direct calls, not dynamically constructed queries or callees.
 func (g *postgresSessionGuard) checkDO() error {
+	if len(g.bodyParts) > 0 {
+		g.body = strings.Join(g.bodyParts, "")
+	}
 	if g.body == "" || g.language != "" && !strings.EqualFold(g.language, "plpgsql") {
 		return nil
 	}
@@ -163,20 +199,6 @@ func (g *postgresSessionGuard) checkDO() error {
 }
 
 func (g *postgresSessionGuard) check(token string) error {
-	if g.head[0] == "DO" {
-		switch {
-		case strings.EqualFold(g.prev, "LANGUAGE"):
-			g.language = strings.Trim(token, `"'`)
-		case token[0] == '$' && len(token) > 1:
-			// Scan already matched the opening and closing tags.
-			n := strings.IndexByte(token[1:], '$') + 2
-			g.body = token[n : len(token)-n]
-		case token[0] == '\'':
-			g.body = strings.ReplaceAll(token[1:len(token)-1], "''", "'")
-		}
-		g.prev = token
-		return nil
-	}
 	if token == "(" && (strings.EqualFold(g.prev, "pg_advisory_unlock_all") || strings.EqualFold(g.prev, "pg_advisory_unlock") ||
 		g.prev == `"pg_advisory_unlock_all"` || g.prev == `"pg_advisory_unlock"`) {
 		return fmt.Errorf("%s would compromise the PostgreSQL migration lock", g.prev)
