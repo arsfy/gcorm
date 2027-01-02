@@ -3057,3 +3057,14 @@ func TestCompositeUUIDDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestMariaDBTemporalDefault(t *testing.T) {
+	for _, v := range []string{"CURRENT_TIMESTAMP", "current_timestamp()", "current_timestamp(3)"} {
+		if got := mysqlColumnDefault("datetime", v, ""); got == nil || got.FuncName != "now" {
+			t.Fatal(v, got)
+		}
+		if got := mysqlColumnDefault("varchar", v, ""); got == nil || !got.IsString {
+			t.Fatal(v, got)
+		}
+	}
+}

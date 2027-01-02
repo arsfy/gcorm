@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -1572,7 +1573,7 @@ ORDER BY c.table_name, c.ordinal_position`)
 			Type:       ir.FieldKindScalar,
 			ScalarType: mysqlScalarType(dataType, columnType),
 			IsOptional: isNullable == "YES",
-			Default:    mysqlDefaultValue(columnDefault.String, extra),
+			Default:    mysqlColumnDefault(dataType, columnDefault.String, extra),
 		}
 		if strings.EqualFold(dataType, "enum") && targetField != nil && targetField.Type == ir.FieldKindEnum {
 			field.Type = ir.FieldKindEnum
@@ -2548,6 +2549,17 @@ func uuidColumnDefault(def string) *ir.DefaultValue {
 		return &ir.DefaultValue{IsFunction: true, FuncName: "uuid"}
 	}
 	return &ir.DefaultValue{IsFunction: true, FuncName: "dbgenerated", FuncArgs: []string{def}}
+}
+
+var mysqlTimestamp = regexp.MustCompile(`(?i)^current_timestamp(\([0-6]?\))?$`)
+
+// MariaDB omits DEFAULT_GENERATED on temporal CURRENT_TIMESTAMP defaults.
+// A character column can contain the same text as a plain string.
+func mysqlColumnDefault(dataType, def, extra string) *ir.DefaultValue {
+	if (dataType == "datetime" || dataType == "timestamp") && mysqlTimestamp.MatchString(strings.TrimSpace(def)) {
+		return &ir.DefaultValue{IsFunction: true, FuncName: "now"}
+	}
+	return mysqlDefaultValue(def, extra)
 }
 
 func mysqlDefaultValue(def, extra string) *ir.DefaultValue {
