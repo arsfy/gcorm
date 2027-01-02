@@ -2310,7 +2310,7 @@ func (c *Client) appendLeafCondition(b *strings.Builder, field, rawField, operat
 		b.WriteString(" LIKE ")
 		c.appendPlaceholder(b, *argIdx)
 		if c.dialect == "mysql" {
-			b.WriteString(" ESCAPE '\\\\'")
+			b.WriteString(" ESCAPE X'5C'")
 		} else {
 			b.WriteString(" ESCAPE '\\'")
 		}

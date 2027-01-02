@@ -204,6 +204,25 @@ func openTestMySQLClient(t *testing.T, opts ...client.Option) *client.Client {
 	return client.New(db, append([]client.Option{client.WithDialect("mysql")}, opts...)...)
 }
 
+func TestMySQLGeneratedClientLikeNoBackslashEscapes(t *testing.T) {
+	c := openTestMySQLClient(t)
+	c.DB().SetMaxOpenConns(1)
+	ctx := t.Context()
+	if _, err := c.DB().ExecContext(ctx, "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DB().ExecContext(ctx, "INSERT INTO posts(id,title) VALUES (?,?),(?,?)", "1", "50%_off\\sale", "2", "50XYoff\\sale"); err != nil {
+		t.Fatal(err)
+	}
+	f := query.Post.Title
+	for _, filter := range []query.PostWhereClause{f.Contains("%_off\\"), f.StartsWith("50%_"), f.EndsWith("_off\\sale")} {
+		hits, err := c.Post.Query().Where(filter).Do(ctx)
+		if err != nil || len(hits) != 1 || hits[0].Id != "1" {
+			t.Fatalf("LIKE %v = %+v, err=%v", filter, hits, err)
+		}
+	}
+}
+
 func TestMySQLGeneratedClientExecRowsAffected(t *testing.T) {
 	for _, found := range []bool{false, true} {
 		t.Run(fmt.Sprintf("clientFoundRows=%t", found), func(t *testing.T) {
@@ -368,7 +387,7 @@ func TestMySQLGeneratedClient(t *testing.T) {
 		t.Fatalf("CreateOne post: (%#v, %v)", p1, err)
 	}
 
-	// LIKE escape on MySQL (ESCAPE '\\' under default NO_BACKSLASH_ESCAPES=OFF).
+	// LIKE escapes in the server's default SQL mode.
 	hits, err := c.Post.Query().Where(query.Post.Title.Contains("50%_off\\")).Do(ctx)
 	if err != nil || len(hits) != 1 || hits[0].Id != p1.Id {
 		t.Fatalf("MySQL Contains escaped = (%#v, %v)", hits, err)

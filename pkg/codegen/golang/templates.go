@@ -646,7 +646,7 @@ func (c *Client) buildLeafCondition(field, operator string, value any, encode fu
 		}
 		*argIdx++
 		if c.dialect == "mysql" {
-			return field + " LIKE " + c.placeholder(*argIdx) + " ESCAPE '\\\\'", []any{pattern}, nil
+			return field + " LIKE " + c.placeholder(*argIdx) + " ESCAPE X'5C'", []any{pattern}, nil
 		}
 		return field + " LIKE " + c.placeholder(*argIdx) + " ESCAPE '\\'", []any{pattern}, nil
 	case "=", "!=", "<>", "<", "<=", ">", ">=":
