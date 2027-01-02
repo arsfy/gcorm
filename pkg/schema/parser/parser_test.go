@@ -876,3 +876,33 @@ func TestParseUnicodeStringLiteralSpan(t *testing.T) {
 		t.Fatalf("span=%+v, attribute=%+v; want end column 31, byte offset 50, attribute end column 32", span, attr.Span)
 	}
 }
+
+func TestMissingSeparators(t *testing.T) {
+	for _, expr := range []string{"[1 2]", "fn(1 2)", "1 name: 2", "a: 1 b: 2"} {
+		_, err := Parse("bad.gcorm", []byte("model T { id Int @default("+expr+") }"))
+		if err == nil || !strings.Contains(err.Error(), "expected ','") {
+			t.Errorf("%q: %v", expr, err)
+		}
+	}
+	if _, err := Parse("ok.gcorm", []byte(`model T { id Int @default(fn([1, // next
+ 2,], 3,), name: "x",) }`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseReportsAllFilesInOrder(t *testing.T) {
+	ds, err := ParseMulti(map[string][]byte{
+		"z.gcorm":  []byte("generator g { x = [1 2] }"),
+		"a.gcorm":  []byte("generator g { x = [3 4]\n y = fn(1 2) }"),
+		"ok.gcorm": []byte("model Ok { id Int }"),
+	})
+	if err == nil || len(ds.Files) != 1 || ds.Files[0] != "ok.gcorm" {
+		t.Fatal(ds, err)
+	}
+	lines := strings.Split(err.Error(), "\n")
+	for i, prefix := range []string{"a.gcorm:1:", "a.gcorm:2:", "z.gcorm:1:"} {
+		if i >= len(lines) || !strings.HasPrefix(lines[i], prefix) {
+			t.Fatalf("expected diagnostic %s, got %v", prefix, err)
+		}
+	}
+}

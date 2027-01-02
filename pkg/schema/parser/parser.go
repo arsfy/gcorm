@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -52,7 +53,19 @@ func Parse(filename string, src []byte) (*ast.Document, error) {
 	}
 	doc := p.parseDocument()
 	if len(p.errors) > 0 {
-		return doc, p.errors[0]
+		// Keep the original *ParseError type and first location for callers
+		// that inspect Pos directly. Later diagnostics include their own spans.
+		first := p.errors[0]
+		if len(p.errors) > 1 {
+			var msg strings.Builder
+			msg.WriteString(first.Message)
+			for _, err := range p.errors[1:] {
+				msg.WriteByte('\n')
+				msg.WriteString(err.Error())
+			}
+			first.Message = msg.String()
+		}
+		return doc, first
 	}
 	return doc, nil
 }
@@ -82,13 +95,11 @@ func ParseMulti(files map[string][]byte) (*ast.DocumentSet, error) {
 		Documents: make([]*ast.Document, 0, len(files)),
 		Files:     make([]string, 0, len(files)),
 	}
-	var firstErr error
+	var errs []error
 	for _, name := range names {
 		doc, err := Parse(name, files[name])
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			errs = append(errs, err)
 			// Skip failed files: Parse may return a nil document (lexer
 			// errors) or a partial one, and neither is safe to compile.
 			continue
@@ -96,7 +107,10 @@ func ParseMulti(files map[string][]byte) (*ast.DocumentSet, error) {
 		ds.Documents = append(ds.Documents, doc)
 		ds.Files = append(ds.Files, name)
 	}
-	return ds, firstErr
+	if len(errs) == 1 {
+		return ds, errs[0]
+	}
+	return ds, errors.Join(errs...)
 }
 
 // ---------------------------------------------------------------------------
@@ -592,6 +606,19 @@ func (p *parser) parseAttribute(isModelLevel bool) ast.Attribute {
 	}
 }
 
+// A trailing comma is allowed. On a missing separator keep the next token
+// so the caller can parse the following item and report further errors.
+func (p *parser) expectSeparator(end TokenType) {
+	p.skipTrivia()
+	switch p.peek() {
+	case TokenComma:
+		p.advance()
+	case end, TokenEOF:
+	default:
+		p.addError(p.current().Pos, "expected ',' between items")
+	}
+}
+
 func (p *parser) parseAttributeArgs() []ast.AttributeArg {
 	var args []ast.AttributeArg
 	for {
@@ -600,10 +627,7 @@ func (p *parser) parseAttributeArgs() []ast.AttributeArg {
 			break
 		}
 		args = append(args, p.parseAttributeArg())
-		p.skipTrivia()
-		if p.peek() == TokenComma {
-			p.advance()
-		}
+		p.expectSeparator(TokenRParen)
 	}
 	return args
 }
@@ -699,10 +723,7 @@ func (p *parser) parseIdentOrFuncCall() ast.Expression {
 				break
 			}
 			args = append(args, p.parseExpression())
-			p.skipTrivia()
-			if p.peek() == TokenComma {
-				p.advance()
-			}
+			p.expectSeparator(TokenRParen)
 		}
 		rparen, _ := p.expect(TokenRParen)
 		return ast.FunctionCall{
@@ -734,10 +755,7 @@ func (p *parser) parseArrayLiteral() ast.Expression {
 			break
 		}
 		elements = append(elements, p.parseExpression())
-		p.skipTrivia()
-		if p.peek() == TokenComma {
-			p.advance()
-		}
+		p.expectSeparator(TokenRBracket)
 	}
 	rbracket, _ := p.expect(TokenRBracket)
 	return ast.ArrayLiteral{
