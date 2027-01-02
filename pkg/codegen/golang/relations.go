@@ -473,13 +473,29 @@ func emitRelationSource(w *codeWriter, mm *modelMeta, inc []includeSpec) {
 		w.line("		q.next = func(ctx context.Context, rows []model." + n + ") error {")
 		w.line("			return a.loadIncludes(ctx, rows, b.includes)")
 		w.line("		}")
-		var extra []string
-		for _, spec := range inc {
+		// Inverse relations often need the same local primary key.
+		keys := make([]string, len(inc))
+		same := true
+		for i, spec := range inc {
+			var extra []string
 			for _, f := range spec.Local {
 				extra = append(extra, strconv.Quote(columnName(f)))
 			}
+			keys[i] = strings.Join(extra, ", ")
+			same = same && keys[i] == keys[0]
 		}
-		w.line("		fields = append(fields, " + strings.Join(extra, ", ") + ")")
+		if same {
+			w.line("		fields = append(fields, " + keys[0] + ")")
+		} else {
+			w.line("		for _, inc := range b.includes {")
+			w.line("			switch inc.name {")
+			for i, spec := range inc {
+				w.line("			case " + strconv.Quote(spec.RelationName) + ":")
+				w.line("				fields = append(fields, " + keys[i] + ")")
+			}
+			w.line("			}")
+			w.line("		}")
+		}
 	} else {
 		w.line("		return nil, fmt.Errorf(\"unsupported include on " + n + "\")")
 	}

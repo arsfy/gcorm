@@ -1898,9 +1898,16 @@ func (b {{$model.Name}}QueryBuilder) relation(a {{$model.Name}}Actions, fields, 
 	q.dest = scan{{$model.Name}}Dest(c, &q.item)
 	if len(b.includes) > 0 {
 		q.next = func(ctx context.Context, rows []model.{{$model.Name}}) error { return a.loadIncludes(ctx, rows, b.includes) }
-		{{- range $spec := index $.Includes $model.Name}}{{range $key := $spec.Local}}
-		fields = append(fields, {{quote (columnName $key)}})
-		{{- end}}{{end}}
+		for _, inc := range b.includes {
+			switch inc.name {
+			{{- range $spec := index $.Includes $model.Name}}
+			case {{quote $spec.RelationName}}:
+				{{- range $key := $spec.Local}}
+				fields = append(fields, {{quote (columnName $key)}})
+				{{- end}}
+			{{- end}}
+			}
+		}
 	}
 	return q, q.project([]string{ {{scalarColNamesCSV $model}} }, columns, fields)
 }

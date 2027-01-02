@@ -122,4 +122,19 @@ model Document {
 			t.Fatalf("inverse %q must use %q", rel.RelationName, want)
 		}
 	}
+	testGeneratedClient(t, r.Schema, `package client
+
+import (
+ "testing"
+ "strings"
+ "example.com/gentest/gen/query"
+)
+func TestNestedProjection(t *testing.T){
+ c:=New(nil)
+ b:=c.Document.Query().Include(query.Document.Writer.Fetch())
+ q,err:=b.relation(c.Document,nil,[]string{"id"})
+ if err!=nil{t.Fatal(err)}
+ if !strings.Contains(q.cols,"writer_id") || strings.Contains(q.cols,"reviewer_id"){t.Fatal(q.cols)}
+}
+`)
 }
