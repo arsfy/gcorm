@@ -223,7 +223,7 @@ func (*relationRows) NextResultSet() error        { return io.EOF }
 
 func TestRelationClosesRows(t *testing.T) {
 	failure := errors.New("driver error")
-	for _, rows := range []*relationRows{{next: io.EOF}, {next: io.EOF, closeErr: failure}, {next: failure}} {
+	for _, rows := range []*relationRows{{next: io.EOF}, {next: io.EOF, closeErr: failure}, {next: failure}, {next: failure, closeErr: errors.New("secondary close error")}} {
 		db := sql.OpenDB(relationConnector{rows})
 		c := New(db)
 		_, err := c.Owner.CountChildren(t.Context(), []model.Owner{{Id: 1, Code: "a"}})
