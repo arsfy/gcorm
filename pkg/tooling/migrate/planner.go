@@ -470,7 +470,7 @@ func compareField(cs *Changeset, model string, of, nf *ir.Field) {
 			cs.add(Change{Type: AlterIdentity, Model: model, Field: columnName(nf), OldValue: oldMode, NewValue: nf.Identity, OldField: of, NewField: nf})
 		}
 	}
-	if od != nd && !equivalentJSONDefaults(of, nf) {
+	if (od != nd || emptyStringDefault(of) != emptyStringDefault(nf)) && !equivalentJSONDefaults(of, nf) {
 		cs.add(Change{
 			Type: AlterDefault, Model: model, Field: columnName(nf),
 			OldValue: od, NewValue: nd, OldField: of, NewField: nf,
@@ -483,6 +483,11 @@ func nullLabel(optional bool) string {
 		return "optional"
 	}
 	return "required"
+}
+
+// The serialized default is empty for both DEFAULT ” and no default.
+func emptyStringDefault(f *ir.Field) bool {
+	return f != nil && f.Default != nil && f.Default.IsString && f.Default.Value == ""
 }
 
 func formatDefault(d *ir.DefaultValue) string {

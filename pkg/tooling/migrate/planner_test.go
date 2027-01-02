@@ -2005,3 +2005,15 @@ func TestExplicitForeignKeyRename(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyStringDefaultMigration(t *testing.T) {
+	before := testSchema(testModel("items", testField("note", "String")))
+	after := testSchema(testModel("items", testFieldWithDefault("note", "String", &ir.DefaultValue{IsString: true})))
+	for _, dialect := range []string{"mysql", "postgresql"} {
+		gen := DDLGenerator{Dialect: dialect, Schema: after}
+		cs := Diff(before, after)
+		if up, down := gen.GenerateUp(cs), gen.GenerateDown(cs); !strings.Contains(up, "SET DEFAULT ''") || !strings.Contains(down, "DROP DEFAULT") {
+			t.Errorf("%s: up %q, down %q", dialect, up, down)
+		}
+	}
+}

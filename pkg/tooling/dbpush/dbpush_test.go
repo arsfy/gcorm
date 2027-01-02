@@ -651,17 +651,17 @@ func TestDatabaseScalarTypeMappings(t *testing.T) {
 }
 
 func TestDatabaseDefaultValueMappings(t *testing.T) {
-	mysqlAuto := mysqlDefaultValue("", "auto_increment", "Int")
+	mysqlAuto := mysqlDefaultValue(sql.NullString{}, "auto_increment", "Int")
 	if mysqlAuto == nil || !mysqlAuto.IsFunction || mysqlAuto.FuncName != "autoincrement" {
 		t.Fatalf("mysql auto increment default = %#v", mysqlAuto)
 	}
 
-	mysqlNow := mysqlDefaultValue("CURRENT_TIMESTAMP", "DEFAULT_GENERATED", "DateTime")
+	mysqlNow := mysqlDefaultValue(sql.NullString{String: "CURRENT_TIMESTAMP", Valid: true}, "DEFAULT_GENERATED", "DateTime")
 	if mysqlNow == nil || !mysqlNow.IsFunction || mysqlNow.FuncName != "now" {
 		t.Fatalf("mysql timestamp default = %#v", mysqlNow)
 	}
 
-	mysqlBool := mysqlDefaultValue("1", "", "Boolean")
+	mysqlBool := mysqlDefaultValue(sql.NullString{String: "1", Valid: true}, "", "Boolean")
 	if mysqlBool == nil || !mysqlBool.IsBool || mysqlBool.Value != "true" {
 		t.Fatalf("mysql bool default = %#v", mysqlBool)
 	}
@@ -2293,23 +2293,23 @@ func TestMySQLScalarTypeAdditionalMappings(t *testing.T) {
 }
 
 func TestMySQLDefaultValueUUID(t *testing.T) {
-	got := mysqlDefaultValue("(uuid())", "DEFAULT_GENERATED", "String")
+	got := mysqlDefaultValue(sql.NullString{String: "(uuid())", Valid: true}, "DEFAULT_GENERATED", "String")
 	if got == nil || !got.IsFunction || got.FuncName != "uuid" {
 		t.Fatalf("mysqlDefaultValue() = %#v, want uuid function", got)
 	}
-	if got := mysqlDefaultValue("", "", "String"); got != nil {
-		t.Fatalf("mysqlDefaultValue(empty) = %#v, want nil", got)
+	if got := mysqlDefaultValue(sql.NullString{}, "", "String"); got != nil {
+		t.Fatalf("mysqlDefaultValue(NULL) = %#v, want nil", got)
 	}
 }
 
 func TestMySQLDefaultValueUsesExpressionMetadata(t *testing.T) {
 	for _, value := range []string{"uuid()", "now()", "current_timestamp", "current_timestamp(3)", "(uuid())"} {
 		t.Run(value, func(t *testing.T) {
-			literal := mysqlDefaultValue(value, "", "String")
+			literal := mysqlDefaultValue(sql.NullString{String: value, Valid: true}, "", "String")
 			if literal == nil || literal.IsFunction || !literal.IsString || literal.Value != value {
 				t.Fatalf("literal COLUMN_DEFAULT %q = %#v", value, literal)
 			}
-			expression := mysqlDefaultValue(value, "DEFAULT_GENERATED", "String")
+			expression := mysqlDefaultValue(sql.NullString{String: value, Valid: true}, "DEFAULT_GENERATED", "String")
 			if expression == nil || !expression.IsFunction {
 				t.Fatalf("expression COLUMN_DEFAULT %q = %#v", value, expression)
 			}
@@ -2348,7 +2348,7 @@ func TestMySQLDefaultValueFunctionLookalikeLiterals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := mysqlDefaultValue(tt.def, tt.extra, "String"); !tt.check(got) {
+			if got := mysqlDefaultValue(sql.NullString{String: tt.def, Valid: true}, tt.extra, "String"); !tt.check(got) {
 				t.Fatalf("mysqlDefaultValue(%q) = %#v", tt.def, got)
 			}
 		})
@@ -3056,7 +3056,7 @@ func TestInvalidURLsDoNotExposeSecrets(t *testing.T) {
 }
 
 func TestCompositeUUIDDefaults(t *testing.T) {
-	for _, def := range []*ir.DefaultValue{mysqlDefaultValue("concat('id_', uuid())", "DEFAULT_GENERATED", "String"), postgresDefaultValue("concat('id_', gen_random_uuid())", false)} {
+	for _, def := range []*ir.DefaultValue{mysqlDefaultValue(sql.NullString{String: "concat('id_', uuid())", Valid: true}, "DEFAULT_GENERATED", "String"), postgresDefaultValue("concat('id_', gen_random_uuid())", false)} {
 		if def == nil || def.FuncName != "dbgenerated" || len(def.FuncArgs) != 1 || !strings.HasPrefix(def.FuncArgs[0], "concat") {
 			t.Fatal(def)
 		}
@@ -3065,11 +3065,20 @@ func TestCompositeUUIDDefaults(t *testing.T) {
 
 func TestMariaDBTemporalDefault(t *testing.T) {
 	for _, v := range []string{"CURRENT_TIMESTAMP", "current_timestamp()", "current_timestamp(3)"} {
-		if got := mysqlDefaultValue(v, "", "DateTime"); got == nil || got.FuncName != "now" {
+		if got := mysqlDefaultValue(sql.NullString{String: v, Valid: true}, "", "DateTime"); got == nil || got.FuncName != "now" {
 			t.Fatal(v, got)
 		}
-		if got := mysqlDefaultValue(v, "", "String"); got == nil || !got.IsString {
+		if got := mysqlDefaultValue(sql.NullString{String: v, Valid: true}, "", "String"); got == nil || !got.IsString {
 			t.Fatal(v, got)
+		}
+	}
+}
+
+func TestMySQLTextDefault(t *testing.T) {
+	for _, v := range []string{"", " ", " padded "} {
+		got := mysqlDefaultValue(sql.NullString{String: v, Valid: true}, "", "String")
+		if got == nil || !got.IsString || got.Value != v {
+			t.Errorf("default %q = %#v", v, got)
 		}
 	}
 }

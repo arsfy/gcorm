@@ -62,6 +62,7 @@ func TestIntrospectMySQLSchemaCompiles(t *testing.T) {
 		`CREATE TABLE counters (
 			id INT PRIMARY KEY,
 			total INT NOT NULL DEFAULT 0,
+			note VARCHAR(30) NOT NULL DEFAULT '',
 			quota BIGINT NOT NULL DEFAULT 1,
 			label VARCHAR(30) NOT NULL DEFAULT '0',
 			code VARCHAR(30) NOT NULL DEFAULT '1',
@@ -100,7 +101,7 @@ func TestIntrospectMySQLSchemaCompiles(t *testing.T) {
 	}
 	normalized := strings.Join(strings.Fields(content), " ")
 	for _, want := range []string{
-		"total Int @default(0)", "quota BigInt @default(1)",
+		`note String @default("")`, "total Int @default(0)", "quota BigInt @default(1)",
 		`label String @default("0")`, `code String @default("1")`,
 		"hidden Boolean @default(false)", "enabled Boolean @default(true)",
 	} {

@@ -1578,7 +1578,7 @@ ORDER BY c.table_name, c.ordinal_position`)
 		if !isEnum {
 			applyMySQLColumnType(field, columnType, targetField)
 		}
-		field.Default = mysqlDefaultValue(columnDefault.String, extra, field.ScalarType)
+		field.Default = mysqlDefaultValue(columnDefault, extra, field.ScalarType)
 		if isEnum {
 			field.Type = ir.FieldKindEnum
 			field.EnumType = targetField.EnumType
@@ -1616,7 +1616,7 @@ ORDER BY c.table_name, c.ordinal_position`)
 				}
 			}
 		}
-		if reviews != nil && (customAttributes || mysqlUnmodeledColumn(columnType, extra, columnDefault, field)) {
+		if reviews != nil && (customAttributes || mysqlUnmodeledColumn(columnType, extra, field)) {
 			reviews[field] = tableName + "." + columnName
 		}
 		model.Fields = append(model.Fields, field)
@@ -2555,15 +2555,16 @@ func uuidColumnDefault(def string) *ir.DefaultValue {
 
 var mysqlTimestamp = regexp.MustCompile(`(?i)^current_timestamp(\([0-6]?\))?$`)
 
-func mysqlDefaultValue(def, extra, scalarType string) *ir.DefaultValue {
-	def = strings.TrimSpace(def)
+func mysqlDefaultValue(columnDefault sql.NullString, extra, scalarType string) *ir.DefaultValue {
 	extra = strings.ToLower(strings.TrimSpace(extra))
 	if strings.Contains(extra, "auto_increment") {
 		return &ir.DefaultValue{IsFunction: true, FuncName: "autoincrement"}
 	}
-	if def == "" {
+	if !columnDefault.Valid {
 		return nil
 	}
+	// MySQL returns unquoted text, including empty and whitespace-only defaults.
+	def := columnDefault.String
 	// MariaDB omits DEFAULT_GENERATED on temporal CURRENT_TIMESTAMP defaults.
 	if scalarType == "DateTime" && mysqlTimestamp.MatchString(def) {
 		return &ir.DefaultValue{IsFunction: true, FuncName: "now"}

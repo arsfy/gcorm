@@ -675,7 +675,7 @@ func (g DDLGenerator) alterDefaultSQL(c Change) string {
 	tbl := g.tableRef(c.Schema, c.Model)
 	col := g.quoteID(c.Field)
 
-	if c.NewValue == "" {
+	if c.NewValue == "" && !emptyStringDefault(c.NewField) {
 		switch g.Dialect {
 		case "mysql":
 			return fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT;", tbl, col)
@@ -725,7 +725,7 @@ func (g DDLGenerator) postgresAlterDefaultSQL(c Change) string {
 		return ""
 	case oldIdentity:
 		statements = append(statements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP IDENTITY IF EXISTS;", tbl, col))
-		if c.NewValue != "" {
+		if c.NewValue != "" || emptyStringDefault(c.NewField) {
 			statements = append(statements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET DEFAULT %s;", tbl, col, g.defaultExprForChange(c)))
 		} else {
 			// serial columns (introspected as autoincrement) use a nextval()
@@ -738,14 +738,14 @@ func (g DDLGenerator) postgresAlterDefaultSQL(c Change) string {
 		if c.NewField != nil {
 			mode = c.NewField.Identity
 		}
-		if c.OldValue != "" {
+		if c.OldValue != "" || emptyStringDefault(c.OldField) {
 			statements = append(statements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT;", tbl, col))
 		}
 		statements = append(statements,
 			fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s ADD %s;", tbl, col, runtimedialect.PostgreSQL{}.IdentityClause(mode)),
 			fmt.Sprintf("SELECT setval(pg_get_serial_sequence(%s, %s), GREATEST(COALESCE(MAX(%s), 0), 0) + 1, false) FROM %s;",
 				quoteSQLString(tbl), quoteSQLString(c.Field), col, tbl))
-	case c.NewValue == "":
+	case c.NewValue == "" && !emptyStringDefault(c.NewField):
 		statements = append(statements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT;", tbl, col))
 	default:
 		statements = append(statements, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET DEFAULT %s;", tbl, col, g.defaultExprForChange(c)))

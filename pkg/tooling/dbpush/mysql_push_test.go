@@ -372,3 +372,21 @@ model Counter {
 	pushTriggerSchema(t, db, dsn, schema, false)
 	requireTriggerNoop(t, db, dsn, schema)
 }
+
+func TestPushMySQLEmptyDefault(t *testing.T) {
+	db, dsn := openTestMySQLPushDB(t)
+	const plain = `datasource db {provider="mysql" url="unused"}
+model Item {
+ id Int @id
+ note String?
+ @@map("items")
+}`
+	empty := strings.Replace(plain, "note String?", `note String? @default("")`, 1)
+	pushTriggerSchema(t, db, dsn, plain, false)
+	for _, schema := range []string{empty, plain} {
+		if pushTriggerSchema(t, db, dsn, schema, true).Noop {
+			t.Fatal("changing between no default and an empty default was ignored")
+		}
+		requireTriggerNoop(t, db, dsn, schema)
+	}
+}

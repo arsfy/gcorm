@@ -1,7 +1,6 @@
 package dbpush
 
 import (
-	"database/sql"
 	"strconv"
 	"strings"
 
@@ -214,7 +213,7 @@ func (reviews mysqlColumnReviews) modifiedColumns(cs *migrate.Changeset) []strin
 	return risks
 }
 
-func mysqlUnmodeledColumn(columnType, extra string, def sql.NullString, f *ir.Field) bool {
+func mysqlUnmodeledColumn(columnType, extra string, f *ir.Field) bool {
 	switch strings.ToLower(extra) {
 	case "", "auto_increment":
 	case "default_generated":
@@ -222,9 +221,6 @@ func mysqlUnmodeledColumn(columnType, extra string, def sql.NullString, f *ir.Fi
 			return true
 		}
 	default:
-		return true
-	}
-	if def.Valid && strings.TrimSpace(def.String) == "" {
 		return true
 	}
 	if f.Type == ir.FieldKindEnum {
