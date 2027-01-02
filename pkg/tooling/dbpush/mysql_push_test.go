@@ -355,3 +355,20 @@ model Item {
 		t.Fatalf("%+v", def)
 	}
 }
+
+func TestPushMySQLTypedDefaults(t *testing.T) {
+	db, dsn := openTestMySQLPushDB(t)
+	const schema = `datasource db {provider="mysql" url="unused"}
+model Counter {
+ id Int @id
+ total Int @default(0)
+ quota BigInt @default(1)
+ label String @default("0")
+ code String @default("1")
+ hidden Boolean @default(false)
+ enabled Boolean @default(true)
+ @@map("counters")
+}`
+	pushTriggerSchema(t, db, dsn, schema, false)
+	requireTriggerNoop(t, db, dsn, schema)
+}

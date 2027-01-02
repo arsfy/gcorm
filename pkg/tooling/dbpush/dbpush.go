@@ -1573,9 +1573,13 @@ ORDER BY c.table_name, c.ordinal_position`)
 			Type:       ir.FieldKindScalar,
 			ScalarType: mysqlScalarType(dataType, columnType),
 			IsOptional: isNullable == "YES",
-			Default:    mysqlColumnDefault(dataType, columnDefault.String, extra),
 		}
-		if strings.EqualFold(dataType, "enum") && targetField != nil && targetField.Type == ir.FieldKindEnum {
+		isEnum := strings.EqualFold(dataType, "enum") && targetField != nil && targetField.Type == ir.FieldKindEnum
+		if !isEnum {
+			applyMySQLColumnType(field, columnType, targetField)
+		}
+		field.Default = mysqlDefaultValue(columnDefault.String, extra, field.ScalarType)
+		if isEnum {
 			field.Type = ir.FieldKindEnum
 			field.EnumType = targetField.EnumType
 			field.ScalarType = ""
@@ -1611,8 +1615,6 @@ ORDER BY c.table_name, c.ordinal_position`)
 					}
 				}
 			}
-		} else {
-			applyMySQLColumnType(field, columnType, targetField)
 		}
 		if reviews != nil && (customAttributes || mysqlUnmodeledColumn(columnType, extra, columnDefault, field)) {
 			reviews[field] = tableName + "." + columnName
@@ -2553,16 +2555,7 @@ func uuidColumnDefault(def string) *ir.DefaultValue {
 
 var mysqlTimestamp = regexp.MustCompile(`(?i)^current_timestamp(\([0-6]?\))?$`)
 
-// MariaDB omits DEFAULT_GENERATED on temporal CURRENT_TIMESTAMP defaults.
-// A character column can contain the same text as a plain string.
-func mysqlColumnDefault(dataType, def, extra string) *ir.DefaultValue {
-	if (dataType == "datetime" || dataType == "timestamp") && mysqlTimestamp.MatchString(strings.TrimSpace(def)) {
-		return &ir.DefaultValue{IsFunction: true, FuncName: "now"}
-	}
-	return mysqlDefaultValue(def, extra)
-}
-
-func mysqlDefaultValue(def, extra string) *ir.DefaultValue {
+func mysqlDefaultValue(def, extra, scalarType string) *ir.DefaultValue {
 	def = strings.TrimSpace(def)
 	extra = strings.ToLower(strings.TrimSpace(extra))
 	if strings.Contains(extra, "auto_increment") {
@@ -2570,6 +2563,10 @@ func mysqlDefaultValue(def, extra string) *ir.DefaultValue {
 	}
 	if def == "" {
 		return nil
+	}
+	// MariaDB omits DEFAULT_GENERATED on temporal CURRENT_TIMESTAMP defaults.
+	if scalarType == "DateTime" && mysqlTimestamp.MatchString(def) {
+		return &ir.DefaultValue{IsFunction: true, FuncName: "now"}
 	}
 	lower := strings.ToLower(trimDefaultParens(def))
 	// COLUMN_DEFAULT omits quotes around string literals; EXTRA identifies
@@ -2582,7 +2579,7 @@ func mysqlDefaultValue(def, extra string) *ir.DefaultValue {
 			return &ir.DefaultValue{IsFunction: true, FuncName: "now"}
 		}
 	}
-	return literalDefaultValue(def)
+	return literalDefaultValue(def, scalarType)
 }
 
 func sqliteScalarType(dataType string) string {
@@ -2689,12 +2686,7 @@ func sqliteDefaultValueForScalar(def, scalarType string) *ir.DefaultValue {
 	case strings.Contains(lower, "datetime('now')"), strings.Contains(lower, "current_timestamp"):
 		return &ir.DefaultValue{IsFunction: true, FuncName: "now"}
 	default:
-		if scalarType != "Boolean" {
-			if value := numericLiteralDefaultValue(def); value != nil {
-				return value
-			}
-		}
-		return literalDefaultValue(def)
+		return literalDefaultValue(def, scalarType)
 	}
 }
 
@@ -2736,33 +2728,23 @@ func hasWrappingDefaultParens(s string) bool {
 	return depth == 0
 }
 
-func numericLiteralDefaultValue(def string) *ir.DefaultValue {
-	unquoted := strings.Trim(def, "'\"")
-	if isNumericLiteral(unquoted) {
-		return &ir.DefaultValue{Value: unquoted, IsNumber: true}
+// Catalogs can report the same literal for boolean, numeric and text columns.
+func literalDefaultValue(def, scalarType string) *ir.DefaultValue {
+	value := strings.Trim(def, "'\"")
+	switch scalarType {
+	case "Boolean":
+		switch strings.ToLower(value) {
+		case "true", "1":
+			return &ir.DefaultValue{Value: "true", IsBool: true}
+		case "false", "0":
+			return &ir.DefaultValue{Value: "false", IsBool: true}
+		}
+	case "Int", "SmallInt", "BigInt", "Float", "Decimal":
+		if isNumericLiteral(value) {
+			return &ir.DefaultValue{Value: value, IsNumber: true}
+		}
 	}
-	return nil
-}
-
-func literalDefaultValue(def string) *ir.DefaultValue {
-	unquoted := strings.Trim(def, "'\"")
-	lower := strings.ToLower(unquoted)
-	switch lower {
-	case "true":
-		return &ir.DefaultValue{Value: "true", IsBool: true}
-	case "false":
-		return &ir.DefaultValue{Value: "false", IsBool: true}
-	}
-	if lower == "1" {
-		return &ir.DefaultValue{Value: "true", IsBool: true}
-	}
-	if lower == "0" {
-		return &ir.DefaultValue{Value: "false", IsBool: true}
-	}
-	if isNumericLiteral(unquoted) {
-		return &ir.DefaultValue{Value: unquoted, IsNumber: true}
-	}
-	return &ir.DefaultValue{Value: unquoted, IsString: true}
+	return &ir.DefaultValue{Value: value, IsString: true}
 }
 
 func isNumericLiteral(s string) bool {

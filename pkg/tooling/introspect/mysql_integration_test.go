@@ -59,6 +59,15 @@ func TestIntrospectMySQLSchemaCompiles(t *testing.T) {
 			active TINYINT(1) NOT NULL DEFAULT 1,
 			created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
 		) ENGINE=InnoDB`,
+		`CREATE TABLE counters (
+			id INT PRIMARY KEY,
+			total INT NOT NULL DEFAULT 0,
+			quota BIGINT NOT NULL DEFAULT 1,
+			label VARCHAR(30) NOT NULL DEFAULT '0',
+			code VARCHAR(30) NOT NULL DEFAULT '1',
+			hidden TINYINT(1) NOT NULL DEFAULT 0,
+			enabled TINYINT(1) NOT NULL DEFAULT 1
+		) ENGINE=InnoDB`,
 		`CREATE TABLE posts (
 			id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			title VARCHAR(255) NOT NULL,
@@ -88,6 +97,16 @@ func TestIntrospectMySQLSchemaCompiles(t *testing.T) {
 	result := compiler.CompileFile("schema.gcorm", data)
 	if result.HasErrors() {
 		t.Fatalf("generated MySQL schema does not compile: %v\n%s", result.Errors, content)
+	}
+	normalized := strings.Join(strings.Fields(content), " ")
+	for _, want := range []string{
+		"total Int @default(0)", "quota BigInt @default(1)",
+		`label String @default("0")`, `code String @default("1")`,
+		"hidden Boolean @default(false)", "enabled Boolean @default(true)",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("introspected defaults missing %q", want)
+		}
 	}
 	for _, want := range []string{"model User", "model Post", "@relation("} {
 		if !strings.Contains(content, want) {

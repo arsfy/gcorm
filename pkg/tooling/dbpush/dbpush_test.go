@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -650,17 +651,17 @@ func TestDatabaseScalarTypeMappings(t *testing.T) {
 }
 
 func TestDatabaseDefaultValueMappings(t *testing.T) {
-	mysqlAuto := mysqlDefaultValue("", "auto_increment")
+	mysqlAuto := mysqlDefaultValue("", "auto_increment", "Int")
 	if mysqlAuto == nil || !mysqlAuto.IsFunction || mysqlAuto.FuncName != "autoincrement" {
 		t.Fatalf("mysql auto increment default = %#v", mysqlAuto)
 	}
 
-	mysqlNow := mysqlDefaultValue("CURRENT_TIMESTAMP", "DEFAULT_GENERATED")
+	mysqlNow := mysqlDefaultValue("CURRENT_TIMESTAMP", "DEFAULT_GENERATED", "DateTime")
 	if mysqlNow == nil || !mysqlNow.IsFunction || mysqlNow.FuncName != "now" {
 		t.Fatalf("mysql timestamp default = %#v", mysqlNow)
 	}
 
-	mysqlBool := mysqlDefaultValue("1", "")
+	mysqlBool := mysqlDefaultValue("1", "", "Boolean")
 	if mysqlBool == nil || !mysqlBool.IsBool || mysqlBool.Value != "true" {
 		t.Fatalf("mysql bool default = %#v", mysqlBool)
 	}
@@ -2292,11 +2293,11 @@ func TestMySQLScalarTypeAdditionalMappings(t *testing.T) {
 }
 
 func TestMySQLDefaultValueUUID(t *testing.T) {
-	got := mysqlDefaultValue("(uuid())", "DEFAULT_GENERATED")
+	got := mysqlDefaultValue("(uuid())", "DEFAULT_GENERATED", "String")
 	if got == nil || !got.IsFunction || got.FuncName != "uuid" {
 		t.Fatalf("mysqlDefaultValue() = %#v, want uuid function", got)
 	}
-	if got := mysqlDefaultValue("", ""); got != nil {
+	if got := mysqlDefaultValue("", "", "String"); got != nil {
 		t.Fatalf("mysqlDefaultValue(empty) = %#v, want nil", got)
 	}
 }
@@ -2304,11 +2305,11 @@ func TestMySQLDefaultValueUUID(t *testing.T) {
 func TestMySQLDefaultValueUsesExpressionMetadata(t *testing.T) {
 	for _, value := range []string{"uuid()", "now()", "current_timestamp", "current_timestamp(3)", "(uuid())"} {
 		t.Run(value, func(t *testing.T) {
-			literal := mysqlDefaultValue(value, "")
+			literal := mysqlDefaultValue(value, "", "String")
 			if literal == nil || literal.IsFunction || !literal.IsString || literal.Value != value {
 				t.Fatalf("literal COLUMN_DEFAULT %q = %#v", value, literal)
 			}
-			expression := mysqlDefaultValue(value, "DEFAULT_GENERATED")
+			expression := mysqlDefaultValue(value, "DEFAULT_GENERATED", "String")
 			if expression == nil || !expression.IsFunction {
 				t.Fatalf("expression COLUMN_DEFAULT %q = %#v", value, expression)
 			}
@@ -2347,7 +2348,7 @@ func TestMySQLDefaultValueFunctionLookalikeLiterals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := mysqlDefaultValue(tt.def, tt.extra); !tt.check(got) {
+			if got := mysqlDefaultValue(tt.def, tt.extra, "String"); !tt.check(got) {
 				t.Fatalf("mysqlDefaultValue(%q) = %#v", tt.def, got)
 			}
 		})
@@ -2449,23 +2450,27 @@ func TestIsNumericLiteral(t *testing.T) {
 }
 
 func TestLiteralDefaultValue(t *testing.T) {
-	tests := []struct {
-		name  string
-		def   string
-		check func(*ir.DefaultValue) bool
+	for _, tc := range []struct {
+		scalar, input string
+		want          ir.DefaultValue
 	}{
-		{name: "quoted string", def: "'draft'", check: func(d *ir.DefaultValue) bool { return d.IsString && d.Value == "draft" }},
-		{name: "double quoted string", def: `"x"`, check: func(d *ir.DefaultValue) bool { return d.IsString && d.Value == "x" }},
-		{name: "upper true", def: "TRUE", check: func(d *ir.DefaultValue) bool { return d.IsBool && d.Value == "true" }},
-		{name: "zero is false", def: "0", check: func(d *ir.DefaultValue) bool { return d.IsBool && d.Value == "false" }},
-		{name: "decimal number", def: "1.5", check: func(d *ir.DefaultValue) bool { return d.IsNumber && d.Value == "1.5" }},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := literalDefaultValue(tt.def); got == nil || !tt.check(got) {
-				t.Fatalf("literalDefaultValue(%q) = %#v", tt.def, got)
-			}
-		})
+		{"String", "'draft'", ir.DefaultValue{Value: "draft", IsString: true}},
+		{"String", `"x"`, ir.DefaultValue{Value: "x", IsString: true}},
+		{"String", "0", ir.DefaultValue{Value: "0", IsString: true}},
+		{"String", "'1'", ir.DefaultValue{Value: "1", IsString: true}},
+		{"String", "TRUE", ir.DefaultValue{Value: "TRUE", IsString: true}},
+		{"Boolean", "TRUE", ir.DefaultValue{Value: "true", IsBool: true}},
+		{"Boolean", "0", ir.DefaultValue{Value: "false", IsBool: true}},
+		{"Boolean", "'1'", ir.DefaultValue{Value: "true", IsBool: true}},
+		{"Int", "0", ir.DefaultValue{Value: "0", IsNumber: true}},
+		{"SmallInt", "'1'", ir.DefaultValue{Value: "1", IsNumber: true}},
+		{"BigInt", "1", ir.DefaultValue{Value: "1", IsNumber: true}},
+		{"Float", "0", ir.DefaultValue{Value: "0", IsNumber: true}},
+		{"Decimal", "1.5", ir.DefaultValue{Value: "1.5", IsNumber: true}},
+	} {
+		if got := literalDefaultValue(tc.input, tc.scalar); !reflect.DeepEqual(got, &tc.want) {
+			t.Errorf("%s %q = %#v, want %#v", tc.scalar, tc.input, got, tc.want)
+		}
 	}
 }
 
@@ -3051,7 +3056,7 @@ func TestInvalidURLsDoNotExposeSecrets(t *testing.T) {
 }
 
 func TestCompositeUUIDDefaults(t *testing.T) {
-	for _, def := range []*ir.DefaultValue{mysqlDefaultValue("concat('id_', uuid())", "DEFAULT_GENERATED"), postgresDefaultValue("concat('id_', gen_random_uuid())", false)} {
+	for _, def := range []*ir.DefaultValue{mysqlDefaultValue("concat('id_', uuid())", "DEFAULT_GENERATED", "String"), postgresDefaultValue("concat('id_', gen_random_uuid())", false)} {
 		if def == nil || def.FuncName != "dbgenerated" || len(def.FuncArgs) != 1 || !strings.HasPrefix(def.FuncArgs[0], "concat") {
 			t.Fatal(def)
 		}
@@ -3060,10 +3065,10 @@ func TestCompositeUUIDDefaults(t *testing.T) {
 
 func TestMariaDBTemporalDefault(t *testing.T) {
 	for _, v := range []string{"CURRENT_TIMESTAMP", "current_timestamp()", "current_timestamp(3)"} {
-		if got := mysqlColumnDefault("datetime", v, ""); got == nil || got.FuncName != "now" {
+		if got := mysqlDefaultValue(v, "", "DateTime"); got == nil || got.FuncName != "now" {
 			t.Fatal(v, got)
 		}
-		if got := mysqlColumnDefault("varchar", v, ""); got == nil || !got.IsString {
+		if got := mysqlDefaultValue(v, "", "String"); got == nil || !got.IsString {
 			t.Fatal(v, got)
 		}
 	}
